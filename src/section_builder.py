@@ -3,8 +3,10 @@
 
 분류된 기사를 10개 섹션으로 조직한다.
 같은 사건을 다룬 여러 언론사 기사는 하나의 묶음으로 합쳐서 보여준다.
-Phase 1에서는 6개 섹션 활성화 (노동, 기후, 경남정치, 정의당경남, 정의당전국, 연대정당).
-2026-08-19: 양산시 집중 섹션(10) 추가 — 양산 관련 기사는 이 섹션으로 모인다.
+2026-08-19: 양산시 집중 섹션(10) 추가.
+2026-11-29: 섹션 10을 '경남 시군 소식'으로 넓힘 — 안에 📍양산/김해/진주/창원/거제 소제목.
+  - 노동·기후처럼 주제가 분명한 지역 기사는 주제 섹션에 남긴다.
+  - 주제가 애매한 지역 생활·시정 기사만 시군 섹션으로 모은다.
 """
 
 from dataclasses import dataclass, field
@@ -36,18 +38,18 @@ class ArticleGroup:
 
 @dataclass
 class Section:
-    """브리핑 섹션"""
-
     number: int
     name: str
     emoji: str
     articles: list[Article]
     groups: list[ArticleGroup] = field(default_factory=list)
+    # 소제목별 묶음 (시군 섹션만 사용): [("양산", [묶음...]), ("김해", [...]), ...]
+    subsections: list[tuple[str, list[ArticleGroup]]] = field(default_factory=list)
 
 
 # ── 10개 섹션 정의 ───────────────────────────
 # (번호, 이름, 이모지, 카테고리, 스코프 필터)
-# 섹션 10(양산)은 category/scope_filter를 무시하고 is_yangsan_article()만 본다.
+# 섹션 10(시군)은 category/scope_filter를 무시하고 find_sigun_section_region()만 본다.
 SECTION_DEFS = [
     (1, "노동·파업·산재", "💼", "labor", None),
     (2, "기후·환경", "🌱", "climate", None),
@@ -58,11 +60,12 @@ SECTION_DEFS = [
     (7, "정의당 — 경남", "🟡", "justice_party", "gyeongnam"),
     (8, "정의당 — 전국", "🟨", "justice_party", "national"),
     (9, "노동당·녹색당·진보당 동향", "🤝🌿", "allied_parties", None),
-    (10, "양산시 집중 소식", "📍", "regional_politics", "gyeongnam"),
+    (10, "경남 시군 소식", "🏘", "regional_politics", "gyeongnam"),
 ]
 
-# 양산 전용 섹션 번호
-YANGSAN_SECTION_NUMBER = 10
+# 시군 섹션 번호 (예전 이름 YANGSAN_SECTION_NUMBER도 같은 번호로 남겨 둔다)
+SIGUN_SECTION_NUMBER = 10
+YANGSAN_SECTION_NUMBER = SIGUN_SECTION_NUMBER
 
 # 양산 관련 판정 키워드 (제목/요약에 하나라도 포함되면 양산 기사로 판정)
 # 2026-08-19: 양산시 집중 프로토타입 — 세부 지명 + 시청·의회 등 기관명
@@ -80,15 +83,38 @@ YANGSAN_KEYWORDS = [
     "웅상출장소",
 ]
 
+# 시군 섹션의 소제목(지역)과 판정 단어 — 순서가 곧 브리핑에 보이는 소제목 순서.
+# keywords.yaml의 sigun_regions로 바꿀 수 있다 (없으면 이 기본값).
+DEFAULT_SIGUN_REGIONS: dict[str, list[str]] = {
+    "양산": YANGSAN_KEYWORDS,
+    "김해": ["김해"],
+    "진주": ["진주"],
+    "창원": ["창원", "마산", "진해"],
+    "거제": ["거제"],
+}
+
+# 주제가 분명한 카테고리 — 지역 기사여도 시군 섹션이 아니라 주제 섹션에 남긴다.
+# 여기 없는 카테고리(지역 정치·시정 regional_politics, 기타 other)의 지역 기사만 시군 섹션으로 간다.
+TOPIC_CATEGORIES = {
+    "labor",
+    "climate",
+    "gender_minority",
+    "youth",
+    "welfare_care",
+    "justice_party",
+    "allied_parties",
+}
+
 # Phase 1 활성화 섹션 번호 (2026-07-03: 연대정당 섹션 9 활성화)
-# 2026-08-19: 양산시 집중 섹션 10 추가
+# 2026-08-19: 양산시 집중 섹션 10 추가 (2026-11-29 경남 시군 소식으로 확대)
 PHASE1_ACTIVE = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
 
 # 발송 기준 중요도 기본값 (keywords.yaml의 min_importance로 재정의 가능)
 DEFAULT_MIN_IMPORTANCE = 4
 
 # 회당 최대 발송 묶음 수 기본값 (keywords.yaml의 max_items로 재정의 가능)
-DEFAULT_MAX_ITEMS = 30
+# 2026-11-29: 시군 섹션 확대로 30 → 40
+DEFAULT_MAX_ITEMS = 40
 
 # 섹션당 최소 보장 (이 건수만큼은 어떤 섹션이든 우선 채움, keywords.yaml의 min_per_section)
 DEFAULT_MIN_PER_SECTION = 3
@@ -96,39 +122,79 @@ DEFAULT_MIN_PER_SECTION = 3
 # 섹션당 최대 (한 섹션이 브리핑을 독식하지 않게, keywords.yaml의 max_per_section)
 DEFAULT_MAX_PER_SECTION = 10
 
+# 시군 섹션 안에서 지역(소제목)마다 최소 보장 / 최대 건수
+# (keywords.yaml의 sigun_min_per_region / sigun_max_per_region)
+# 지역 5곳 × 최대 4건 = 시군 섹션 최대 20건
+DEFAULT_SIGUN_MIN_PER_REGION = 2
+DEFAULT_SIGUN_MAX_PER_REGION = 4
+
 
 def is_yangsan_article(article: Article) -> bool:
-    """기사가 양산시 관련인지 판정 (제목/요약에 양산 키워드 포함 여부)
-
-    양산 기사는 전용 섹션(10)으로 모으기 때문에 다른 섹션에서 제외한다.
-    """
+    """기사가 양산시 관련인지 판정 (제목/요약에 양산 키워드 포함 여부)"""
     text = f"{article.title} {article.summary}"
     return any(kw in text for kw in YANGSAN_KEYWORDS)
 
 
-def _matches_section(
+def _earliest_region(text: str, regions: dict[str, list[str]]) -> str | None:
+    """글에서 가장 먼저 나오는 지역 이름을 돌려준다 (없으면 None)"""
+    best_region = None
+    best_pos = len(text) + 1
+    for region, keywords in regions.items():
+        for kw in keywords:
+            pos = text.find(kw)
+            if pos != -1 and pos < best_pos:
+                best_region, best_pos = region, pos
+    return best_region
+
+
+def find_region(
+    article: Article,
+    regions: dict[str, list[str]] | None = None,
+) -> str | None:
+    """기사가 어느 시군 기사인지 판정 (양산·김해·진주·창원·거제 중 하나, 없으면 None)
+
+    여러 지역이 나오면 제목에서 먼저 나오는 지역을 고른다.
+    제목에 지역이 없으면 요약에서 먼저 나오는 지역을 고른다.
+    """
+    regions = regions or DEFAULT_SIGUN_REGIONS
+    return _earliest_region(article.title, regions) or _earliest_region(
+        article.summary or "", regions
+    )
+
+
+def find_sigun_section_region(
+    article: Article,
+    regions: dict[str, list[str]] | None = None,
+    exclusive_regions: list[str] | None = None,
+) -> str | None:
+    """이 기사가 시군 섹션으로 가야 하면 그 지역 이름을, 아니면 None을 돌려준다
+
+    규칙 (2026-11-29 B안):
+    1. 시군 지역이 안 나오는 기사 → None (주제 섹션으로)
+    2. exclusive_regions에 든 지역 기사 → 주제와 상관없이 시군 섹션으로
+       (예전 양산 방식으로 되돌리고 싶으면 keywords.yaml에 양산을 적는다)
+    3. 노동·기후 등 주제가 분명한 기사(TOPIC_CATEGORIES) → None (주제 섹션에 남김)
+    4. 나머지(지역 정치·시정, 기타) → 시군 섹션
+    """
+    region = find_region(article, regions)
+    if region is None:
+        return None
+    if exclusive_regions and region in exclusive_regions:
+        return region
+    if article.category in TOPIC_CATEGORIES:
+        return None
+    return region
+
+
+def _matches_topic_section(
     article: Article,
     category: str,
     scope_filter: str | None,
-    section_number: int,
 ) -> bool:
-    """기사가 이 섹션에 들어가는 기사인지 판정 (카테고리 + 지역 범위)
+    """기사가 주제 섹션(1~9)에 들어가는지 판정 (카테고리 + 지역 범위)
 
-    섹션 배치 규칙은 이 함수 한 곳에만 둔다.
-    build_sections가 섹션마다 이 규칙으로 기사를 고른다.
-
-    2026-08-19: 양산 기사는 양산 전용 섹션(10)에서만 다룬다.
-    - 섹션 10은 카테고리·스코프 무관하게 is_yangsan_article()만 본다 (캐치올).
-    - 나머지 섹션은 is_yangsan_article()이면 제외한다.
-    같은 술어 하나로 편입/제외를 판정하므로 기사가 어디에도 배치되지 않고
-    사라지는 구멍이 없다.
+    시군 섹션으로 가는 기사는 build_sections에서 미리 빼고 이 함수를 부른다.
     """
-    # 양산 기사 → 양산 섹션(10)으로만 (나머지 섹션에서는 제외)
-    if is_yangsan_article(article):
-        return section_number == YANGSAN_SECTION_NUMBER
-    # 양산이 아닌 기사는 양산 섹션(10)에 안 들어감
-    if section_number == YANGSAN_SECTION_NUMBER:
-        return False
     if article.category != category:
         return False
     if scope_filter == "gyeongnam":
@@ -148,14 +214,22 @@ def build_sections(
     max_items: int | None = DEFAULT_MAX_ITEMS,
     min_per_section: int = DEFAULT_MIN_PER_SECTION,
     max_per_section: int = DEFAULT_MAX_PER_SECTION,
+    sigun_regions: dict[str, list[str]] | None = None,
+    sigun_min_per_region: int = DEFAULT_SIGUN_MIN_PER_REGION,
+    sigun_max_per_region: int = DEFAULT_SIGUN_MAX_PER_REGION,
+    sigun_exclusive_regions: list[str] | None = None,
 ) -> list[Section]:
     """기사를 섹션별로 조직하고, 같은 사건은 하나로 묶고, 분량을 제한한다
 
     순서:
     1. 발송 기준 점수 미달 기사 제외
-    2. 섹션별로 배치 (카테고리 + 지역 범위)
-    3. 같은 사건을 다룬 여러 언론사 기사를 하나의 묶음으로 합침
-    4. 섹션별 최소 보장 + 섹션당 상한 + 전체 중요도순으로 max_items개만 남김
+    2. 기사마다 시군 섹션 행인지 먼저 판정 (find_sigun_section_region)
+    3. 시군 섹션 행이 아닌 기사는 주제 섹션(카테고리 + 지역 범위)으로
+    4. 같은 사건을 다룬 여러 언론사 기사를 하나의 묶음으로 합침
+    5. 섹션별 최소 보장 + 섹션당 상한 + 전체 중요도순으로 max_items개만 남김
+       (시군 섹션은 지역마다 따로 최소 보장·상한을 둔다)
+
+    한 기사는 시군 섹션과 주제 섹션 중 정확히 한 곳에만 들어간다 (중복·누락 없음).
 
     Args:
         articles: 분류 완료된 기사 리스트
@@ -164,42 +238,76 @@ def build_sections(
         max_items: 회당 최대 발송 묶음 수 (None이면 제한 없음)
         min_per_section: 섹션당 최소 보장 건수
         max_per_section: 섹션당 최대 건수
+        sigun_regions: 시군 소제목과 판정 단어 (None이면 기본값)
+        sigun_min_per_region: 시군 섹션 안 지역마다 최소 보장 건수
+        sigun_max_per_region: 시군 섹션 안 지역마다 최대 건수
+        sigun_exclusive_regions: 주제와 상관없이 시군 섹션으로만 보낼 지역
 
     Returns:
         기사가 있는 섹션만 반환 (빈 섹션은 생략)
     """
     active = active_sections if active_sections is not None else set(range(1, 11))
+    regions = sigun_regions or DEFAULT_SIGUN_REGIONS
 
     # 1. 발송 기준 미달 기사 제외
     articles = [a for a in articles if a.importance >= min_importance]
 
-    # 2~3. 섹션별 배치 + 같은 사건 묶기
-    per_section: dict[int, list[ArticleGroup]] = {}
+    # 2. 시군 섹션 행 판정 (시군 섹션이 꺼져 있으면 모두 주제 섹션으로)
+    sigun_on = SIGUN_SECTION_NUMBER in active
+    placed = [
+        (a, find_sigun_section_region(a, regions, sigun_exclusive_regions) if sigun_on else None)
+        for a in articles
+    ]
+
+    # 3~4. 섹션별 배치 + 같은 사건 묶기
+    # 키: 주제 섹션은 번호(int), 시군 섹션은 (10, 지역) — 지역마다 따로 분량을 센다.
+    per_section: dict = {}
 
     for number, _name, _emoji, category, scope_filter in SECTION_DEFS:
-        if number not in active:
+        if number not in active or number == SIGUN_SECTION_NUMBER:
             continue
-
         matched = [
-            a for a in articles
-            if _matches_section(a, category, scope_filter, number)
+            a for a, region in placed
+            if region is None and _matches_topic_section(a, category, scope_filter)
         ]
-        if not matched:
-            continue
+        if matched:
+            matched.sort(key=lambda a: a.importance, reverse=True)
+            per_section[number] = _group_similar(matched)
 
-        matched.sort(key=lambda a: a.importance, reverse=True)
-        per_section[number] = _group_similar(matched)
+    if sigun_on:
+        for region in regions:
+            matched = [a for a, r in placed if r == region]
+            if matched:
+                matched.sort(key=lambda a: a.importance, reverse=True)
+                per_section[(SIGUN_SECTION_NUMBER, region)] = _group_similar(matched)
 
-    # 4. 분량 제한
+    # 5. 분량 제한
     if max_items is not None:
-        kept = _cap_groups(per_section, max_items, min_per_section, max_per_section)
+        region_keys = [k for k in per_section if isinstance(k, tuple)]
+        kept = _cap_groups(
+            per_section,
+            max_items,
+            min_per_section,
+            max_per_section,
+            min_overrides={k: sigun_min_per_region for k in region_keys},
+            max_overrides={k: sigun_max_per_region for k in region_keys},
+        )
     else:
         kept = per_section
 
     # 섹션 객체 조립 (빈 섹션 생략)
     sections = []
     for number, name, emoji, _category, _scope_filter in SECTION_DEFS:
-        groups = kept.get(number)
+        if number == SIGUN_SECTION_NUMBER:
+            subsections = [
+                (region, kept[(number, region)])
+                for region in regions
+                if kept.get((number, region))
+            ]
+            groups = [g for _r, gs in subsections for g in gs]
+        else:
+            subsections = []
+            groups = kept.get(number)
         if not groups:
             continue
         sections.append(Section(
@@ -208,17 +316,20 @@ def build_sections(
             emoji=emoji,
             articles=[a for g in groups for a in g.all_articles],
             groups=groups,
+            subsections=subsections,
         ))
 
     return sections
 
 
 def _cap_groups(
-    per_section: dict[int, list[ArticleGroup]],
+    per_section: dict,
     max_items: int,
     min_per_section: int = DEFAULT_MIN_PER_SECTION,
     max_per_section: int = DEFAULT_MAX_PER_SECTION,
-) -> dict[int, list[ArticleGroup]]:
+    min_overrides: dict | None = None,
+    max_overrides: dict | None = None,
+) -> dict:
     """섹션별 최소 보장 + 섹션당 상한 + 나머지는 전체 중요도순
 
     1단계: 각 섹션에서 중요도 높은 순으로 min_per_section개를 가져간다.
@@ -229,16 +340,29 @@ def _cap_groups(
     어떤 설정 조합이든 총량은 max_items를 절대 넘지 않는다.
     전체가 max_items 이하여도 섹션당 상한(max_per_section)은 항상 적용된다.
     min_per_section > max_per_section이면 max_per_section으로 내린다.
+
+    min_overrides / max_overrides: 특정 키만 최소·최대를 따로 정할 때 쓴다.
+    (시군 섹션의 지역별 칸 — 키 (10, "김해") 등 — 에 지역별 최소·최대를 준다)
     """
+    min_overrides = min_overrides or {}
+    max_overrides = max_overrides or {}
+
+    def _max_of(n) -> int:
+        return max_overrides.get(n, max_per_section)
+
+    def _min_of(n) -> int:
+        # 모순 방지: 최소 보장이 상한보다 크면 상한으로 내림
+        return min(min_overrides.get(n, min_per_section), _max_of(n))
+
     total = sum(len(gs) for gs in per_section.values())
 
-    # 모순 방지: 최소 보장이 섹션당 상한보다 크면 상한으로 내림
+    # 로그용: 일반 섹션의 실제 최소 보장
     effective_min = min(min_per_section, max_per_section)
 
     _sort_key = lambda g: (g.primary.importance, len(g.related))
 
     # 각 섹션을 중요도 내림차순 큐로 준비
-    queues: dict[int, list[ArticleGroup]] = {
+    queues: dict = {
         n: sorted(gs, key=_sort_key, reverse=True)
         for n, gs in per_section.items()
     }
@@ -246,15 +370,18 @@ def _cap_groups(
     # 1. 최소 보장 — 돌아가며 1건씩 (순서 편향 방지)
     # 모든 섹션이 1건씩 받은 뒤 2건, 3건... effective_min까지 반복.
     # 예산이 떨어지면 거기서 멈춘다.
-    kept: dict[int, list[ArticleGroup]] = {n: [] for n in queues}
+    kept: dict = {n: [] for n in queues}
     budget = max_items
 
-    for round_i in range(effective_min):
+    max_rounds = max((_min_of(n) for n in queues), default=0)
+    for round_i in range(max_rounds):
         if budget <= 0:
             break
         for n in queues:
             if budget <= 0:
                 break
+            if round_i >= _min_of(n):
+                continue  # 이 칸의 최소 보장은 이미 채움
             if len(kept[n]) > round_i:
                 continue  # 이미 이 라운드까지 받음
             if not queues[n]:
@@ -288,7 +415,7 @@ def _cap_groups(
                     break
                 if not by_sec[n]:
                     continue
-                if len(kept.get(n, [])) >= max_per_section:
+                if len(kept.get(n, [])) >= _max_of(n):
                     by_sec[n] = []  # 이 섹션은 더 이상 받지 않음
                     continue
                 kept.setdefault(n, []).append(by_sec[n].pop(0))

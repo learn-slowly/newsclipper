@@ -37,6 +37,8 @@ from src.section_builder import (
     DEFAULT_MAX_PER_SECTION,
     DEFAULT_MIN_IMPORTANCE,
     DEFAULT_MIN_PER_SECTION,
+    DEFAULT_SIGUN_MAX_PER_REGION,
+    DEFAULT_SIGUN_MIN_PER_REGION,
     PHASE1_ACTIVE,
     build_sections,
 )
@@ -328,6 +330,10 @@ async def run_pipeline():
             f"발송 기준: 중요도 {min_importance}점 이상, "
             f"최대 {max_items}건, 섹션당 {min_per_section}~{max_per_section}건"
         )
+        # 경남 시군 소식(섹션 10) 설정 — 없으면 section_builder의 기본값
+        sigun_min = settings.get("sigun_min_per_region", DEFAULT_SIGUN_MIN_PER_REGION)
+        sigun_max = settings.get("sigun_max_per_region", DEFAULT_SIGUN_MAX_PER_REGION)
+        logger.info(f"시군 소식: 지역마다 {sigun_min}~{sigun_max}건")
         sections = build_sections(
             articles,
             active_sections=PHASE1_ACTIVE,
@@ -335,6 +341,10 @@ async def run_pipeline():
             max_items=max_items,
             min_per_section=min_per_section,
             max_per_section=max_per_section,
+            sigun_regions=settings.get("sigun_regions"),
+            sigun_min_per_region=sigun_min,
+            sigun_max_per_region=sigun_max,
+            sigun_exclusive_regions=settings.get("sigun_exclusive_regions"),
         )
 
         if not sections:

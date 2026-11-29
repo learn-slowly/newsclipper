@@ -8,8 +8,9 @@
 from src.collect import Article
 from src.section_builder import (
     PHASE1_ACTIVE,
-    YANGSAN_SECTION_NUMBER,
+    SIGUN_SECTION_NUMBER,
     build_sections,
+    find_region,
     is_yangsan_article,
 )
 
@@ -22,67 +23,161 @@ def _article(title: str, category: str, importance: int, scope: str = "national"
     return a
 
 
-def test_양산_기사는_양산_섹션으로만_배치():
-    """양산 키워드 기사는 전용 섹션(10)에만 들어가고 다른 섹션에는 중복 배치되지 않는다.
+def _sigun(sections):
+    """시군 섹션(10)을 찾아서 돌려준다 (없으면 None)"""
+    return next((s for s in sections if s.number == SIGUN_SECTION_NUMBER), None)
 
-    - 지역 정치 기사(양산시의회): 양산 섹션으로
-    - 노동 카테고리지만 본문에 '양산'이 있는 기사: 양산 섹션으로 (노동 섹션 제외)
-    - 정의당 전국 기사지만 '양산'이 언급된 기사: 양산 섹션으로 (정의당 섹션 제외)
-    """
-    articles = [
-        _article("양산시의회, 예산안 심의", "regional_politics", 4, "gyeongnam"),
-        _article("양산 공장 노동자 파업", "labor", 4, "gyeongnam"),
-        _article("정의당, 양산 지역 후보 발표", "justice_party", 4, "national"),
-    ]
 
-    sections = build_sections(articles)
-    names = [s.name for s in sections]
-
-    # 노동·정의당·경남정치 섹션에는 양산 기사가 없다
-    assert "노동·파업·산재" not in names
-    assert "정의당 — 전국" not in names
-    assert "경남 지역 정치·선거" not in names
-
-    # 양산 전용 섹션에만 모든 양산 기사가 모인다
-    yangsan = next(s for s in sections if s.number == YANGSAN_SECTION_NUMBER)
-    assert set(a.title for a in yangsan.articles) == {
-        "양산시의회, 예산안 심의",
-        "양산 공장 노동자 파업",
-        "정의당, 양산 지역 후보 발표",
+def _sigun_titles(sections) -> dict[str, list[str]]:
+    """시군 섹션의 {지역: [묶음 대표 제목...]} — 분량 제한은 묶음 수로 센다"""
+    sigun = _sigun(sections)
+    if sigun is None:
+        return {}
+    return {
+        region: [g.primary.title for g in groups]
+        for region, groups in sigun.subsections
     }
 
 
-def test_양산이_아닌_기사는_양산_섹션에_안_들어감():
-    """양산 키워드가 없는 경남 기사는 기존 섹션(6)에 그대로 배치된다."""
+def test_시군_시정_기사는_시군_섹션_지역_소제목으로():
+    """주제가 애매한 지역 정치·시정 기사는 시군 섹션의 해당 지역 소제목으로 간다."""
     articles = [
-        _article("창원시의회, 예산안 심의", "regional_politics", 4, "gyeongnam"),
+        _article("양산시의회, 예산안 심의", "regional_politics", 4, "gyeongnam"),
+        _article("김해시, 버스 노선 개편", "other", 4, "gyeongnam"),
+        _article("진주시장 기자회견", "regional_politics", 4, "gyeongnam"),
+        _article("마산 어시장 재개발 논의", "regional_politics", 4, "gyeongnam"),
+        _article("거제시의회 임시회", "regional_politics", 4, "gyeongnam"),
     ]
+    sections = build_sections(articles)
 
+    assert _sigun_titles(sections) == {
+        "양산": ["양산시의회, 예산안 심의"],
+        "김해": ["김해시, 버스 노선 개편"],
+        "진주": ["진주시장 기자회견"],
+        "창원": ["마산 어시장 재개발 논의"],  # 마산·진해는 창원 소제목
+        "거제": ["거제시의회 임시회"],
+    }
+    # 소제목 순서: 양산 → 김해 → 진주 → 창원 → 거제
+    assert [r for r, _ in _sigun(sections).subsections] == ["양산", "김해", "진주", "창원", "거제"]
+    # 시군 정치 기사는 '경남 지역 정치' 섹션에 중복되지 않는다
+    assert "경남 지역 정치·선거" not in [s.name for s in sections]
+
+
+def test_주제가_분명한_지역_기사는_주제_섹션에_남음():
+    """노동·기후·정의당처럼 주제가 분명하면 지역(양산 포함) 기사여도 주제 섹션에 남는다 (B안)."""
+    articles = [
+        _article("양산 공장 노동자 파업", "labor", 4, "gyeongnam"),
+        _article("창원 산단 대기오염", "climate", 4, "gyeongnam"),
+        _article("정의당, 양산 지역 후보 발표", "justice_party", 4, "national"),
+    ]
     sections = build_sections(articles)
     names = [s.name for s in sections]
 
-    assert "경남 지역 정치·선거" in names
-    assert not any(s.number == YANGSAN_SECTION_NUMBER for s in sections)
+    assert "노동·파업·산재" in names
+    assert "기후·환경" in names
+    assert "정의당 — 전국" in names
+    assert _sigun(sections) is None
 
 
-def test_양산_배치_후_기사_누락_없음():
-    """입력 기사 수 == 전체 섹션에 배치된 기사 수 (캡 적용 전).
+def test_exclusive_지역은_주제와_상관없이_시군_섹션으로():
+    """sigun_exclusive_regions에 양산을 적으면 예전처럼 양산 기사가 전부 시군 섹션으로 간다."""
+    articles = [
+        _article("양산 공장 노동자 파업", "labor", 4, "gyeongnam"),
+        _article("김해 공장 노동자 파업", "labor", 4, "gyeongnam"),
+    ]
+    sections = build_sections(articles, sigun_exclusive_regions=["양산"])
 
-    양산 기사가 1~9에서 제외되고 10에 편입되는 규칙이 같은 술어(is_yangsan_article)로
-    짝을 이루므로, 어느 기사도 어디에도 배치되지 않고 조용히 사라지지 않는다.
+    assert _sigun_titles(sections) == {"양산": ["양산 공장 노동자 파업"]}
+    labor = next(s for s in sections if s.name == "노동·파업·산재")
+    assert [a.title for a in labor.articles] == ["김해 공장 노동자 파업"]
+
+
+def test_시군_지역_없는_경남_정치_기사는_경남정치_섹션():
+    """시군 이름이 없는 도 단위 정치 기사(도의회 등)는 기존 섹션(6)에 그대로."""
+    articles = [_article("경남도의회, 예산안 심의", "regional_politics", 4, "gyeongnam")]
+    sections = build_sections(articles)
+
+    assert [s.name for s in sections] == ["경남 지역 정치·선거"]
+
+
+def test_여러_지역이면_제목에서_먼저_나온_지역():
+    """제목에 지역이 둘 이상이면 먼저 나온 지역으로, 제목에 없으면 요약에서 찾는다."""
+    a = _article("진주~창원 고속버스 증편", "other", 4, "gyeongnam")
+    assert find_region(a) == "진주"
+
+    b = _article("시내버스 파업 예고", "other", 4, "gyeongnam")
+    b.summary = "거제와 김해에서"
+    assert find_region(b) == "거제"
+
+    c = _article("부산 소식", "other", 4, "gyeongnam")
+    assert find_region(c) is None
+
+
+def test_시군_배치_후_기사_누락_없음():
+    """입력 기사 수 == 전체 섹션에 배치된 기사 수 (캡 적용 전), 중복 없음.
+
+    시군 섹션 판정 하나로 편입/제외를 정하므로 어느 기사도 사라지거나 두 번 나오지 않는다.
     """
     articles = [
         _article("양산시의회, 예산안 심의", "regional_politics", 4, "gyeongnam"),
         _article("창원 노동 기사", "labor", 4, "gyeongnam"),
         _article("부산 기후 기사", "climate", 4, "gyeongnam"),
         _article("정의당 전국 소식", "justice_party", 4, "national"),
+        _article("거제 조선소 소식", "other", 4, "gyeongnam"),
     ]
-
     sections = build_sections(articles, max_items=None)
     배치된_기사 = [a for s in sections for a in s.articles]
 
     assert len(배치된_기사) == len(articles)
-    assert len(set(a.url for a in 배치된_기사)) == len(articles)  # 중복 없음
+    assert len(set(a.url for a in 배치된_기사)) == len(articles)
+
+
+# 서로 다른 사건 제목 (같은 사건 묶기에 걸리지 않게)
+CHANGWON_TITLES = [
+    "시의회 예산 삭감 공방",
+    "도시철도 재추진 발표",
+    "마산해양신도시 개발 지연",
+    "진해 군항제 준비 착수",
+    "시내버스 준공영제 점검",
+    "청사 리모델링 입찰 논란",
+    "의창구 주민센터 이전",
+]
+GEOJE_TITLES = ["조선소 협력업체 지원책", "시장 신년 기자회견", "섬 관광 활성화 계획"]
+
+
+def test_시군_지역별_최소_보장과_상한():
+    """시군 섹션 안에서 지역마다 최소 보장(2)과 상한(4)이 지켜진다.
+
+    창원 기사가 많고 중요도가 높아도 창원은 4건까지만,
+    점수가 낮은 거제도 최소 2건은 들어간다.
+    """
+    articles = [
+        _article(f"창원 {t}", "regional_politics", 5, "gyeongnam") for t in CHANGWON_TITLES
+    ] + [
+        _article(f"거제 {t}", "regional_politics", 4, "gyeongnam") for t in GEOJE_TITLES
+    ]
+    sections = build_sections(
+        articles, max_items=40, sigun_min_per_region=2, sigun_max_per_region=4
+    )
+    titles = _sigun_titles(sections)
+
+    assert len(titles["창원"]) == 4
+    assert len(titles["거제"]) == 3  # 최소 2 + 남은 자리로 1 더 (상한 4 이내)
+
+
+def test_시군_최소_보장이_좁은_예산에서도_돌아가며_채움():
+    """전체 상한이 빡빡해도 지역마다 1건씩 먼저 받는다 (한 지역 독식 방지)."""
+    articles = [
+        _article(f"창원 {t}", "regional_politics", 5, "gyeongnam") for t in CHANGWON_TITLES[:5]
+    ] + [
+        _article("거제시 소식", "regional_politics", 4, "gyeongnam"),
+        _article("김해시 소식", "regional_politics", 4, "gyeongnam"),
+    ]
+    sections = build_sections(articles, max_items=3)
+    titles = _sigun_titles(sections)
+
+    assert sorted(titles) == ["거제", "김해", "창원"]
+    assert all(len(v) == 1 for v in titles.values())
 
 
 def test_양산_세부_지명_판정():
@@ -90,13 +185,13 @@ def test_양산_세부_지명_판정():
     for kw in ["물금", "웅상", "덕계", "평산", "사송", "양산시장", "웅상출장소"]:
         a = _article(f"{kw} 관련 소식", "regional_politics", 4, "gyeongnam")
         assert is_yangsan_article(a), f"{kw} 기사가 양산으로 판정되지 않음"
+        assert find_region(a) == "양산"
 
 
-def test_양산_기사_가산_후_전용_섹션_배치():
-    """키워드 가산(+1점)으로 발송 기준(4점)을 넘은 양산 기사가 섹션 10으로 배치된다.
+def test_양산_기사_가산_후_노동_섹션_배치():
+    """키워드 가산(+1점)으로 발송 기준(4점)을 넘은 양산 노동 기사는 노동 섹션으로 간다 (B안).
 
-    지역명(물금) × 카테고리 키워드(노동) 교차 매칭으로 3점 → 4점이 되어
-    발송 대상에 오르고, 양산 전용 섹션으로 모인다.
+    지역명(물금) × 카테고리 키워드(노동) 교차 매칭으로 3점 → 4점이 되어 발송 대상에 오른다.
     """
     from src.keyword_boost import apply_keyword_boost
 
@@ -105,11 +200,16 @@ def test_양산_기사_가산_후_전용_섹션_배치():
 
     assert a.importance == 4, "교차 매칭 가산 후 4점이어야 함"
     sections = build_sections([a], min_importance=4)
-    names = [s.name for s in sections]
+    labor = next(s for s in sections if s.name == "노동·파업·산재")
+    assert labor.articles[0].title == "물금 지역 공장 노동자 파업"
 
-    assert "노동·파업·산재" not in names, "양산 노동 기사는 노동 섹션에 중복 배치 금지"
-    yangsan = next(s for s in sections if s.number == YANGSAN_SECTION_NUMBER)
-    assert yangsan.articles[0].title == "물금 지역 공장 노동자 파업"
+
+def test_시군_섹션이_꺼지면_지역_기사는_주제_섹션으로():
+    """섹션 10이 꺼져 있으면 시군 판정을 하지 않고 기존 섹션 규칙만 쓴다."""
+    articles = [_article("창원시의회, 예산안 심의", "regional_politics", 4, "gyeongnam")]
+    sections = build_sections(articles, active_sections={6})
+
+    assert [s.name for s in sections] == ["경남 지역 정치·선거"]
 
 
 def test_중요도_기준_미달_기사는_섹션에서_제외():
@@ -290,3 +390,19 @@ def test_같은_점수_기사가_섹션간_균등_배분():
     기후 = next((len(s.groups) for s in sections if "기후" in s.name), 0)
     assert 노동 + 기후 == 6
     assert abs(노동 - 기후) <= 1, f"동점 편향: 노동 {노동} vs 기후 {기후}"
+
+def test_텔레그램_시군_소식은_지역_소제목으로_나뉨():
+    """시군 섹션은 텔레그램 메시지에서 📍 지역 소제목 아래로 나뉘어 보인다."""
+    from src.telegram_push import _format_section
+
+    articles = [
+        _article("김해시, 버스 노선 개편", "other", 4, "gyeongnam"),
+        _article("거제시의회 임시회", "regional_politics", 4, "gyeongnam"),
+    ]
+    sigun = _sigun(build_sections(articles))
+    text = _format_section(sigun)
+
+    assert text.startswith("🏘 경남 시군 소식")
+    assert "📍 김해 (1건)" in text
+    assert "📍 거제 (1건)" in text
+    assert text.index("📍 김해") < text.index("김해시, 버스 노선 개편") < text.index("📍 거제")
