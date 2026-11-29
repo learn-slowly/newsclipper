@@ -25,7 +25,12 @@ from loguru import logger
 from src.collect import Article, collect_all, load_feeds
 from src.classify import classify_articles
 from src.keyword_boost import apply_keyword_boost, apply_trusted_boost, load_keywords, prefilter_articles
-from src.scrape import scrape_all
+from src.scrape import (
+    JinaFetchStats,
+    build_jina_failure_alert,
+    load_jina_alert_config,
+    scrape_all,
+)
 from src.dedupe import deduplicate_similar, filter_seen
 from src.section_builder import (
     DEFAULT_MAX_ITEMS,
@@ -211,8 +216,19 @@ async def run_pipeline():
         articles = collect_all(hours=24)
 
         logger.info("📥 Step 1-b: 웹 스크래핑 (경남 지역 매체)")
-        scraped = scrape_all()
+        jina_stats = JinaFetchStats()
+        scraped = scrape_all(jina_stats=jina_stats)
         articles.extend(scraped)
+
+        # 본문 가져오기(Jina) 대량 실패 → 관리자 경고 DM (브리핑은 계속 진행)
+        jina_ratio, jina_min_attempts = load_jina_alert_config()
+        jina_alert = build_jina_failure_alert(
+            jina_stats, failure_ratio=jina_ratio, min_attempts=jina_min_attempts
+        )
+        if jina_alert:
+            logger.error(jina_alert)
+            if admin_id:
+                await send_error_alert(jina_alert, bot_token, admin_id)
 
         if not articles:
             logger.warning("수집된 기사가 없습니다")
