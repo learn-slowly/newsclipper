@@ -61,6 +61,25 @@ yangsan:
     url: http://www.ysnewspark.com/rss/allArticle.xml
     scope: gyeongnam
 
+# ── 시군 지역지 (2026-11-29 추가 — 경남 시군 소식 섹션용) ──────────────
+# 2026-11-29 RSS 직접 확인: 모두 robots.txt가 기사 수집을 허용함
+sigun:
+  - name: 김해뉴스
+    url: https://www.gimhaenews.co.kr/rss/allArticle.xml
+    scope: gyeongnam
+  - name: 김해일보
+    url: https://www.gimhaeilbo.com/rss/allArticle.xml
+    scope: gyeongnam
+  - name: 단디뉴스      # 진주 독립 인터넷신문
+    url: https://www.dandinews.com/rss/allArticle.xml
+    scope: gyeongnam
+  - name: 거제신문
+    url: https://www.geojenews.co.kr/rss/allArticle.xml
+    scope: gyeongnam
+  - name: 거제타임즈
+    url: https://www.geojetimes.co.kr/rss/allArticle.xml
+    scope: gyeongnam
+
 # ── 노동 전문 매체 ──────────────────────────────
 labor:
   - name: 매일노동뉴스
