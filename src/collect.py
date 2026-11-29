@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
 import feedparser
 import httpx
@@ -30,6 +31,40 @@ def _legacy_ssl_context() -> ssl.SSLContext:
     """
     ctx = ssl.create_default_context()
     ctx.set_ciphers("DEFAULT@SECLEVEL=1")
+    return ctx
+
+
+# 중간 인증서를 빠뜨리고 보내는 서버 → 저장소에 넣어둔 중간 인증서 파일
+# (인증서 검사를 끄는 게 아니라, 빠진 연결 고리 하나만 채워서 정상 검증한다)
+CERTS_DIR = Path(__file__).parent.parent / "config" / "certs"
+EXTRA_INTERMEDIATE_CERTS: dict[str, str] = {
+    # 경남도민일보: 2026-11-20부터 Sectigo 중간 인증서를 빠뜨림
+    "idomin.com": "sectigo_public_server_authentication_ca_dv_r36.pem",
+}
+
+
+def _extra_cert_file_for(url: str) -> Optional[str]:
+    """이 주소가 중간 인증서 보완이 필요한 사이트면 인증서 파일 이름을, 아니면 None
+
+    'idomin.com' 은 idomin.com 과 www.idomin.com 같은 하위 주소만 맞고,
+    'fakeidomin.com' 처럼 이름만 비슷한 다른 사이트는 맞지 않는다.
+    """
+    host = (urlparse(url).hostname or "").lower()
+    for domain, cert_file in EXTRA_INTERMEDIATE_CERTS.items():
+        if host == domain or host.endswith("." + domain):
+            return cert_file
+    return None
+
+
+@lru_cache(maxsize=4)
+def _ssl_context_with_intermediate(cert_file: str) -> ssl.SSLContext:
+    """기본 신뢰 목록 + 저장소의 중간 인증서 1개로 검증하는 SSL 컨텍스트
+
+    기본 신뢰 목록은 httpx가 평소 쓰는 것과 같다.
+    인증서 검사·주소 이름 확인은 그대로 켜져 있다.
+    """
+    ctx = httpx.create_ssl_context()
+    ctx.load_verify_locations(cafile=str(CERTS_DIR / cert_file))
     return ctx
 
 
@@ -154,6 +189,7 @@ def collect_from_feed(
     articles = []
 
     try:
+        extra_cert_file = _extra_cert_file_for(url)
         if feed_config.get("legacy_ssl"):
             # 낡은 SSL을 쓰는 구형 서버(예: 민중의소리)는 보안 레벨을 낮춘
             # 전용 컨텍스트로 직접 요청한다. 공용 client는 기본 SSL이라 거부당한다.
@@ -163,6 +199,17 @@ def collect_from_feed(
                 follow_redirects=True,
                 headers={"User-Agent": "clipboard055/1.0"},
                 verify=_legacy_ssl_context(),
+            )
+            content = response.content
+        elif extra_cert_file:
+            # 중간 인증서를 빠뜨리는 서버(예: 경남도민일보)는 그 인증서를 더한
+            # 전용 컨텍스트로 직접 요청한다. 공용 client로는 검증에 실패한다.
+            response = httpx.get(
+                url,
+                timeout=15,
+                follow_redirects=True,
+                headers={"User-Agent": "clipboard055/1.0"},
+                verify=_ssl_context_with_intermediate(extra_cert_file),
             )
             content = response.content
         elif client:
