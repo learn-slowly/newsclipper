@@ -10,6 +10,8 @@ import json
 import os
 import re
 import time
+from collections import Counter
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
@@ -55,6 +57,37 @@ JINA_BASE_URL = "https://r.jina.ai/"
 JINA_TIMEOUT = 15
 JINA_RATE_LIMIT_SLEEP = 0.5      # 호출 사이 sleep (초)
 BODY_TRUNCATE_LENGTH = 500       # Article.summary에 저장할 최대 길이
+JINA_ERROR_SNIPPET_LENGTH = 120  # 실패 시 로그에 남길 Jina 오류 응답의 최대 길이
+
+# 본문 가져오기 대량 실패 알림 기본값 (scrape.yaml의 jina_alert로 덮어쓴다)
+DEFAULT_JINA_ALERT_FAILURE_RATIO = 0.5   # 시도 중 이 비율 이상 실패하면 알림
+DEFAULT_JINA_ALERT_MIN_ATTEMPTS = 10     # 시도가 이보다 적으면 알림 안 함 (몇 건 실패로 울리지 않게)
+JINA_ALERT_TOP_REASONS = 3               # 알림에 보여줄 실패 이유 개수
+
+
+@dataclass
+class JinaFetchStats:
+    """한 번 실행 동안의 Jina 본문 가져오기 결과 집계
+
+    - attempted: 실제로 Jina에 요청한 건수 (요약문 있음·유튜브로 건너뛴 건 제외)
+    - succeeded: 응답을 받은 건수 (본문이 짧아 버린 경우도 '받기는 했음'으로 셈)
+    - failed: 응답을 못 받은 건수 (요청 한도·오류·시간초과 등)
+    - reasons: 실패 이유별 건수 (예: {"HTTP 403": 60, "시간초과(15초)": 5})
+    - failed_by_source: 매체별 실패 건수
+    """
+
+    attempted: int = 0
+    succeeded: int = 0
+    failed: int = 0
+    reasons: Counter = field(default_factory=Counter)
+    failed_by_source: Counter = field(default_factory=Counter)
+
+    @property
+    def failure_ratio(self) -> float:
+        """실패 비율 (시도 0건이면 0)"""
+        if self.attempted == 0:
+            return 0.0
+        return self.failed / self.attempted
 
 
 def _clean_title(text: str) -> str:
@@ -496,7 +529,13 @@ def scrape_source(
     return []
 
 
-def fetch_body_via_jina(url: str, client: httpx.Client) -> tuple[str, str]:
+def _short_error_text(text: str) -> str:
+    """Jina 오류 응답을 로그용으로 한 줄·짧게 줄인다 (기사 원문이 아닌 오류 안내문)"""
+    text = re.sub(r"\s+", " ", text or "").strip()
+    return text[:JINA_ERROR_SNIPPET_LENGTH]
+
+
+def fetch_body_via_jina(url: str, client: httpx.Client) -> tuple[str, str, str]:
     """Jina Reader로 기사 본문 추출
 
     Args:
@@ -504,10 +543,11 @@ def fetch_body_via_jina(url: str, client: httpx.Client) -> tuple[str, str]:
         client: httpx 클라이언트 (재사용)
 
     Returns:
-        (본문 텍스트, 상태 코드 라벨)
-        - 성공: (본문, "ok")
-        - 429 rate limit: ("", "rate_limit")
-        - 기타 실패: ("", "error")
+        (본문 텍스트, 상태 라벨, 실패 이유)
+        - 성공: (본문, "ok", "")
+        - 429 요청 한도 초과: ("", "rate_limit", "HTTP 429 ...")
+        - 기타 실패: ("", "error", "HTTP 403 ..." / "시간초과(15초)" / "연결 오류(ConnectError)" 등)
+        실패 이유는 로그와 운영자 알림에 그대로 쓰인다.
     """
     headers = {"User-Agent": BROWSER_UA, "Accept": "text/plain"}
 
@@ -520,42 +560,57 @@ def fetch_body_via_jina(url: str, client: httpx.Client) -> tuple[str, str]:
 
     try:
         response = client.get(jina_url, headers=headers, timeout=JINA_TIMEOUT)
-
-        if response.status_code == 429:
-            return "", "rate_limit"
-
-        response.raise_for_status()
-        text = response.text
-
-        # "Markdown Content:" 마커 이후만 사용 (앞쪽 메타데이터 제거)
-        # 마커가 없으면 전체 텍스트 사용 (방어적 fallback)
-        marker = "Markdown Content:"
-        idx = text.find(marker)
-        if idx >= 0:
-            body = text[idx + len(marker):].strip()
-        else:
-            body = text.strip()
-
-        return body, "ok"
-
-    except httpx.HTTPStatusError:
-        return "", "error"
     except httpx.TimeoutException:
-        return "", "error"
-    except Exception:
-        return "", "error"
+        return "", "error", f"시간초과({JINA_TIMEOUT}초)"
+    except httpx.HTTPError as e:
+        # 연결 실패·인증서 오류 등 응답 자체를 못 받은 경우
+        return "", "error", f"연결 오류({type(e).__name__})"
+    except Exception as e:
+        return "", "error", f"알 수 없는 오류({type(e).__name__})"
+
+    if not response.is_success:
+        detail = f"HTTP {response.status_code}"
+        snippet = _short_error_text(response.text)
+        reason = f"{detail} {snippet}".strip()
+        status = "rate_limit" if response.status_code == 429 else "error"
+        return "", status, reason
+
+    text = response.text
+
+    # "Markdown Content:" 마커 이후만 사용 (앞쪽 메타데이터 제거)
+    # 마커가 없으면 전체 텍스트 사용 (방어적 fallback)
+    marker = "Markdown Content:"
+    idx = text.find(marker)
+    if idx >= 0:
+        body = text[idx + len(marker):].strip()
+    else:
+        body = text.strip()
+
+    return body, "ok", ""
+
+
+def _reason_key(reason: str) -> str:
+    """실패 이유를 집계용 짧은 이름으로 (예: "HTTP 403 {...}" → "HTTP 403")"""
+    if reason.startswith("HTTP "):
+        return " ".join(reason.split()[:2])
+    return reason
 
 
 def enrich_articles_with_body(
     articles: list[Article],
     client: httpx.Client,
-) -> None:
+) -> JinaFetchStats:
     """스크래핑된 Article 리스트의 summary를 Jina Reader 본문으로 채운다.
 
     in-place로 article.summary를 수정한다.
     YouTube URL은 영상 본문 추출이 불가능하므로 스킵.
     본문이 MIN_CONTENT_LENGTH 미만이면 빈 문자열 유지 → 다음 단계 가드가 처리.
+
+    Returns:
+        이번 실행의 성공·실패 집계 (대량 실패 알림 판단용)
     """
+    stats = JinaFetchStats()
+
     for i, article in enumerate(articles):
         title_short = article.title[:30]
 
@@ -569,23 +624,32 @@ def enrich_articles_with_body(
             logger.debug(f"[Jina] YouTube URL 스킵: {title_short}")
             continue
 
-        body, status = fetch_body_via_jina(article.url, client)
+        body, status, reason = fetch_body_via_jina(article.url, client)
+        stats.attempted += 1
 
         if status == "rate_limit":
+            stats.failed += 1
+            stats.reasons[_reason_key(reason)] += 1
+            stats.failed_by_source[article.source] += 1
             logger.warning(
-                f"[Jina] ⏱ rate limit (429) | {article.source} | {title_short}"
+                f"[Jina] ⏱ rate limit | {article.source} | {title_short} | 이유: {reason}"
             )
         elif status == "error":
+            stats.failed += 1
+            stats.reasons[_reason_key(reason)] += 1
+            stats.failed_by_source[article.source] += 1
             logger.warning(
-                f"[Jina] ✗ fetch 실패 | {article.source} | {title_short}"
+                f"[Jina] ✗ fetch 실패 | {article.source} | {title_short} | 이유: {reason}"
             )
         elif len(body) >= MIN_CONTENT_LENGTH:
+            stats.succeeded += 1
             article.summary = body[:BODY_TRUNCATE_LENGTH]
             logger.info(
                 f"[Jina] ✓ {article.source} | {len(body)}자 → "
                 f"{len(article.summary)}자 저장 | {title_short}"
             )
         else:
+            stats.succeeded += 1
             logger.warning(
                 f"[Jina] ✗ {article.source} | {len(body)}자 "
                 f"(임계값 {MIN_CONTENT_LENGTH} 미만) | {title_short}"
@@ -595,12 +659,77 @@ def enrich_articles_with_body(
         if i < len(articles) - 1:
             time.sleep(JINA_RATE_LIMIT_SLEEP)
 
+    if stats.attempted:
+        reasons_text = ", ".join(f"{k} {v}건" for k, v in stats.reasons.most_common())
+        logger.info(
+            f"[Jina] 결과: 시도 {stats.attempted}건 | 성공 {stats.succeeded}건 | "
+            f"실패 {stats.failed}건" + (f" (이유: {reasons_text})" if reasons_text else "")
+        )
 
-def scrape_all(config_path: Optional[Path] = None) -> list[Article]:
+    return stats
+
+
+def load_jina_alert_config(config_path: Optional[Path] = None) -> tuple[float, int]:
+    """scrape.yaml의 jina_alert 설정 읽기 → (실패 비율 기준, 최소 시도 건수)
+
+    설정이 없거나 잘못돼 있으면 기본값을 쓴다.
+    """
+    path = config_path or SCRAPE_CONFIG_PATH
+    ratio = DEFAULT_JINA_ALERT_FAILURE_RATIO
+    min_attempts = DEFAULT_JINA_ALERT_MIN_ATTEMPTS
+
+    if not path.exists():
+        return ratio, min_attempts
+
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            config = yaml.safe_load(f) or {}
+        alert_cfg = config.get("jina_alert") or {}
+        ratio = float(alert_cfg.get("failure_ratio", ratio))
+        min_attempts = int(alert_cfg.get("min_attempts", min_attempts))
+    except Exception as e:
+        logger.warning(f"jina_alert 설정 읽기 실패 — 기본값 사용: {e}")
+        return DEFAULT_JINA_ALERT_FAILURE_RATIO, DEFAULT_JINA_ALERT_MIN_ATTEMPTS
+
+    return ratio, min_attempts
+
+
+def build_jina_failure_alert(
+    stats: JinaFetchStats,
+    failure_ratio: float = DEFAULT_JINA_ALERT_FAILURE_RATIO,
+    min_attempts: int = DEFAULT_JINA_ALERT_MIN_ATTEMPTS,
+) -> Optional[str]:
+    """본문 가져오기 대량 실패면 운영자에게 보낼 알림 문구, 아니면 None"""
+    if stats.attempted < min_attempts:
+        return None
+    if stats.failure_ratio < failure_ratio:
+        return None
+
+    reasons = ", ".join(
+        f"{k} {v}건" for k, v in stats.reasons.most_common(JINA_ALERT_TOP_REASONS)
+    )
+    sources = ", ".join(
+        f"{k} {v}건" for k, v in stats.failed_by_source.most_common()
+    )
+    return (
+        "기사 본문 가져오기(Jina Reader) 대량 실패\n"
+        f"- 시도 {stats.attempted}건 중 실패 {stats.failed}건 "
+        f"({stats.failure_ratio:.0%}, 알림 기준 {failure_ratio:.0%})\n"
+        f"- 주요 이유: {reasons or '알 수 없음'}\n"
+        f"- 매체별 실패: {sources}\n"
+        "브리핑은 계속 발송되지만, 해당 매체 기사는 본문 없이 제목만으로 분류됩니다."
+    )
+
+
+def scrape_all(
+    config_path: Optional[Path] = None,
+    jina_stats: Optional[JinaFetchStats] = None,
+) -> list[Article]:
     """모든 스크래핑 대상에서 기사 수집
 
     Args:
         config_path: scrape.yaml 경로 (테스트용)
+        jina_stats: 넘기면 본문 가져오기 성공·실패 집계를 여기에 채운다 (대량 실패 알림용)
 
     Returns:
         수집된 전체 Article 리스트
@@ -634,6 +763,12 @@ def scrape_all(config_path: Optional[Path] = None) -> list[Article]:
         # Jina Reader로 본문 enrich (스크래핑 매체 4곳, RSS 매체는 영향 없음)
         if unique:
             logger.info(f"📥 Jina Reader로 본문 fetch 시작 ({len(unique)}건)")
-            enrich_articles_with_body(unique, client)
+            result = enrich_articles_with_body(unique, client)
+            if jina_stats is not None:
+                jina_stats.attempted += result.attempted
+                jina_stats.succeeded += result.succeeded
+                jina_stats.failed += result.failed
+                jina_stats.reasons.update(result.reasons)
+                jina_stats.failed_by_source.update(result.failed_by_source)
 
     return unique
