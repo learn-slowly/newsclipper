@@ -121,8 +121,18 @@ def _format_section(section: Section, statement_map: dict | None = None) -> str:
     else:
         header = f"{section.emoji} {section.name} ({total}건)"
 
+    # 소제목이 있는 섹션(경남 시군 소식): 📍 지역별로 나눠서 보여줌
+    if section.subsections:
+        blocks = []
+        for region, groups in section.subsections:
+            region_total = sum(len(g.all_articles) for g in groups)
+            body = "\n\n".join(
+                _format_group(g, smap.get(g.primary.url)) for g in groups
+            )
+            blocks.append(f"📍 {region} ({region_total}건)\n{body}")
+        items_text = "\n\n".join(blocks)
     # 그룹 기반으로 포맷
-    if section.groups:
+    elif section.groups:
         items_text = "\n\n".join(
             _format_group(g, smap.get(g.primary.url))
             for g in section.groups
