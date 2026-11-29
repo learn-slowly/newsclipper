@@ -221,12 +221,26 @@ def collect_from_feed(
 
         feed = feedparser.parse(content)
 
+        # 피드별 선택 설정 (feeds.yaml) — 없으면 예전과 똑같이 동작
+        # title_remove_pattern: 제목에서 지울 꼬리 (예: " / KBS 2026.11.27.")
+        # skip_title_pattern: 제목에 이 패턴이 있으면 뺀다 (예: 통째 뉴스 방송본)
+        # use_summary: false → 피드 설명문을 요약으로 안 씀 (유튜브 구독 안내문 방지)
+        title_remove = feed_config.get("title_remove_pattern")
+        skip_title = feed_config.get("skip_title_pattern")
+        use_summary = feed_config.get("use_summary", True)
+
         for entry in feed.entries:
             title = _clean_html(entry.get("title", ""))
+            if skip_title and re.search(skip_title, title):
+                continue
+            if title_remove:
+                title = re.sub(title_remove, "", title).strip()
             link = entry.get("link", "")
-            summary = _clean_html(
-                entry.get("summary", entry.get("description", ""))
-            )
+            summary = ""
+            if use_summary:
+                summary = _clean_html(
+                    entry.get("summary", entry.get("description", ""))
+                )
             pub_date = _parse_date(entry)
 
             # 빈 제목이나 링크는 스킵
