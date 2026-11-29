@@ -55,7 +55,21 @@ jobs:
           git add state/seen.db
           if ! git diff --cached --quiet; then
             git commit -m "chore: DB 업데이트 ($(date +%Y-%m-%d))"
-            git push
+            # 실행 도중 main에 다른 변경(PR 머지 등)이 올라왔을 수 있으므로
+            # 원격 최신 내용을 받아 합친 뒤 저장한다. 실패하면 최대 3번까지 다시 시도.
+            # -X theirs: seen.db가 양쪽에서 바뀌어 겹치면 이번 실행의 DB를 남긴다
+            # (DB를 바꾸는 실행은 db-state-lock으로 한 번에 하나만 돌아서 보통 겹치지 않음)
+            for attempt in 1 2 3; do
+              if git pull --rebase --autostash -X theirs origin main && git push origin HEAD:main; then
+                echo "DB 저장 완료 (${attempt}번째 시도)"
+                exit 0
+              fi
+              git rebase --abort 2>/dev/null || true
+              echo "DB 저장 실패 (${attempt}번째 시도) — 5초 뒤 다시 시도"
+              sleep 5
+            done
+            echo "DB 저장 3번 모두 실패"
+            exit 1
           fi
 
       - name: Upload logs
