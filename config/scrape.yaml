@@ -21,15 +21,16 @@ sources:
     timeout: 30
 
 
-  - name: MBC경남
-    url: https://www.mbcgn.kr/01_new/new01_list.asp
-    scope: gyeongnam
-    # 서버 응답이 느려 기본 15초로는 자주 타임아웃 → 30초로 늘림
-    timeout: 30
-    # onclick="javascript:NewsViewFunc(ID)" 패턴에서 ID 추출
-    selector: "a[href*='NewsViewFunc']"
-    base_url: https://www.mbcgn.kr
-    article_url_template: "https://www.mbcgn.kr/01_new/new01_view.asp?mn_lnk=B&idx={id}"
+  # MBC경남: 2026-11-29 스크래핑에서 뺌 → config/feeds.yaml의 유튜브 공식 RSS로 옮김.
+  #   매번 "타임아웃 2회(30초)". 홈페이지(mbcgn.kr)가 해외 접속을 막아서
+  #   깃허브 서버(미국)에서는 기다리는 시간을 늘려도 열리지 않음.
+  # - name: MBC경남
+  #   url: https://www.mbcgn.kr/01_new/new01_list.asp
+  #   scope: gyeongnam
+  #   timeout: 30
+  #   selector: "a[href*='NewsViewFunc']"
+  #   base_url: https://www.mbcgn.kr
+  #   article_url_template: "https://www.mbcgn.kr/01_new/new01_view.asp?mn_lnk=B&idx={id}"
 
   # 민중의소리: RSS 폐기(404) → 섹션 페이지 스크래핑으로 전환.
   # vop.co.kr은 낡은 1024비트 DH 키를 써서 legacy_ssl 필요.
@@ -50,18 +51,17 @@ sources:
     legacy_ssl: true
     base_url: https://www.vop.co.kr
 
-  # KBS경남: 봇 접근 완전 차단 — RSS도 없음. 추후 대안 검토
-
   - name: KNN
     url: https://news.knn.co.kr/news
     scope: gyeongnam
     selector: "a[href*='/news/article/']"
     base_url: https://news.knn.co.kr
 
-  - name: KBS경남
-    url: https://www.youtube.com/@kbsnews_gyeongnam/videos
-    scope: gyeongnam
-    # 유튜브 채널 페이지에서 영상 제목·URL 스크래핑 (RSS 차단, 봇 차단 우회)
+  # KBS경남: 2026-11-29 스크래핑에서 뺌 → config/feeds.yaml의 유튜브 공식 RSS로 옮김.
+  #   유튜브 채널 화면 구조가 바뀌어 매번 0건이었음.
+  # - name: KBS경남
+  #   url: https://www.youtube.com/@kbsnews_gyeongnam/videos
+  #   scope: gyeongnam
 
   # 경남신문: RSS 없음. 2026-08-19 재확인 — 홈페이지(/)는 일반 HTML로 기사 링크 노출 (JS 로딩 아님)
   # 기사 URL 패턴: /news/articleView.php?idxno={id}
