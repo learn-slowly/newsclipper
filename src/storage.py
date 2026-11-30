@@ -24,6 +24,17 @@ DEFAULT_SEEN_RETENTION_DAYS = 30      # seen/alert_seen: 중복 체크는 최근
 DEFAULT_MAX_DB_SIZE_MB = 50.0         # 이 크기를 넘으면 오래된 기사부터 추가 삭제
 
 
+def _summary_for_storage(article) -> str:
+    """DB에 남길 요약문
+
+    RSS 소개글은 그대로 남기지만, 기사 페이지에서 가져온 본문(body_fetched)은
+    저작권을 고려해 남기지 않는다 (분류·요약에만 쓰고 버림).
+    """
+    if getattr(article, "body_fetched", False):
+        return ""
+    return article.summary
+
+
 class Storage:
     """SQLite 기반 저장소 관리"""
 
@@ -173,7 +184,7 @@ class Storage:
                     article.url,
                     article.title,
                     article.source,
-                    article.summary,
+                    _summary_for_storage(article),
                     article.published_at.isoformat() if article.published_at else None,
                     article.category,
                     article.importance,
@@ -203,7 +214,7 @@ class Storage:
                         article.url,
                         article.title,
                         article.source,
-                        article.summary,
+                        _summary_for_storage(article),
                         article.published_at.isoformat() if article.published_at else None,
                         article.category,
                         article.importance,

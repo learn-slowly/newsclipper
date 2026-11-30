@@ -107,9 +107,14 @@ progressive:
 
 # ── 주요 일간지 (정치/사회 섹션) ──────────────────
 mainstream:
+  # 한겨레: RSS 소개글 칸에 사진만 있고 글자가 없어 제목만 들어온다 (2026-04 이후 줄곧).
+  #   fetch_body: true → 소개글이 빈 기사 중 사전 필터 키워드(keywords.yaml)가 제목에 있는 것만
+  #   본문 앞부분(최대 500자)을 가져와 분류·요약에만 쓴다. DB에는 남기지 않는다.
+  #   (한겨레 RSS에 "무단 전재, 재배포, AI 학습 및 활용 금지" 문구가 있어 최소한으로만 쓴다)
   - name: 한겨레
     url: https://www.hani.co.kr/rss/
     scope: national
+    fetch_body: true
   - name: 경향신문
     url: https://www.khan.co.kr/rss/rssdata/total_news.xml
     scope: national

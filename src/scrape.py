@@ -82,6 +82,14 @@ class JinaFetchStats:
     reasons: Counter = field(default_factory=Counter)
     failed_by_source: Counter = field(default_factory=Counter)
 
+    def add(self, other: "JinaFetchStats") -> None:
+        """다른 집계를 이 집계에 더한다 (스크래핑 매체 + RSS 매체 합산용)"""
+        self.attempted += other.attempted
+        self.succeeded += other.succeeded
+        self.failed += other.failed
+        self.reasons.update(other.reasons)
+        self.failed_by_source.update(other.failed_by_source)
+
     @property
     def failure_ratio(self) -> float:
         """실패 비율 (시도 0건이면 0)"""
@@ -669,6 +677,68 @@ def enrich_articles_with_body(
     return stats
 
 
+def select_rss_body_targets(
+    articles: list[Article],
+    keywords: list[str],
+) -> list[Article]:
+    """RSS 기사 중 본문을 가져올 대상 고르기
+
+    세 조건을 모두 만족해야 대상이 된다 (실행 시간·저작권 부담을 줄이려고 최소한만):
+    1. feeds.yaml에서 fetch_body: true 인 매체 (현재 한겨레만)
+    2. RSS 소개글이 비었거나 너무 짧음 (MIN_CONTENT_LENGTH 미만)
+    3. 제목에 사전 필터 키워드(keywords.yaml의 prefilter_keywords)가 하나라도 있음
+       — 한겨레는 신뢰 매체라 사전 필터를 무조건 통과하므로, 여기서 한 번 더 거른다.
+    """
+    if not keywords:
+        return []
+    return [
+        a for a in articles
+        if a.fetch_body
+        and len(a.summary or "") < MIN_CONTENT_LENGTH
+        and any(kw in a.title for kw in keywords)
+    ]
+
+
+def enrich_rss_articles_with_body(
+    articles: list[Article],
+    keywords: list[str],
+    client: Optional[httpx.Client] = None,
+) -> JinaFetchStats:
+    """fetch_body 매체(한겨레) 기사의 빈 소개글을 본문 앞부분으로 채운다.
+
+    스크래핑 매체에 쓰는 enrich_articles_with_body를 그대로 쓴다.
+    본문을 채운 기사는 body_fetched=True로 표시해 DB에 남지 않게 한다 (저작권).
+
+    Args:
+        articles: 사전 필터를 통과한 기사 목록 (in-place로 summary를 채움)
+        keywords: 사전 필터 키워드 목록
+        client: 테스트용 httpx 클라이언트 (없으면 새로 만든다)
+
+    Returns:
+        본문 가져오기 성공·실패 집계 (대량 실패 알림용)
+    """
+    targets = select_rss_body_targets(articles, keywords)
+    if not targets:
+        return JinaFetchStats()
+
+    logger.info(f"📥 RSS 매체 본문 가져오기 시작 ({len(targets)}건, fetch_body 매체·키워드 일치만)")
+    before = {id(a): a.summary for a in targets}
+
+    if client is not None:
+        stats = enrich_articles_with_body(targets, client)
+    else:
+        with httpx.Client(
+            headers={"User-Agent": BROWSER_UA}, follow_redirects=True
+        ) as own_client:
+            stats = enrich_articles_with_body(targets, own_client)
+
+    for a in targets:
+        if a.summary != before[id(a)]:
+            a.body_fetched = True
+
+    return stats
+
+
 def load_jina_alert_config(config_path: Optional[Path] = None) -> tuple[float, int]:
     """scrape.yaml의 jina_alert 설정 읽기 → (실패 비율 기준, 최소 시도 건수)
 
@@ -765,10 +835,6 @@ def scrape_all(
             logger.info(f"📥 Jina Reader로 본문 fetch 시작 ({len(unique)}건)")
             result = enrich_articles_with_body(unique, client)
             if jina_stats is not None:
-                jina_stats.attempted += result.attempted
-                jina_stats.succeeded += result.succeeded
-                jina_stats.failed += result.failed
-                jina_stats.reasons.update(result.reasons)
-                jina_stats.failed_by_source.update(result.failed_by_source)
+                jina_stats.add(result)
 
     return unique
