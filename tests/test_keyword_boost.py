@@ -1,0 +1,123 @@
+"""키워드 가산 테스트 — 의회 핵심 일정 가산·기부/봉사 소식 가산 제외 (2026-11-30)
+
+실제 config/keywords.yaml을 그대로 읽어서, 설정과 코드가 함께 의도대로 동작하는지 확인한다.
+AI 호출은 없다 (분류 점수는 테스트에서 직접 넣는다).
+"""
+
+from pathlib import Path
+
+from src.collect import Article
+from src.keyword_boost import (
+    apply_keyword_boost,
+    find_council_agenda_match,
+    is_boost_excluded,
+    load_keywords,
+)
+
+PROMPT_PATH = Path(__file__).parent.parent / "src" / "prompts" / "classify.txt"
+
+
+def _article(title: str, importance: int, scope: str, summary: str = "") -> Article:
+    a = Article(title=title, url=f"http://example.com/{title}", source="테스트", summary=summary)
+    a.importance = importance
+    a.scope = scope
+    return a
+
+
+# ── 1. 의회 핵심 일정 가산 ─────────────────────────
+
+
+def test_지역명_없는_도의회_예산심사_기사가_가산된다():
+    """MBC경남 '도의회, 내일부터 새해 예산안 심사 돌입'(3점 탈락) 같은 기사가 4점이 된다."""
+    a = _article("도의회, 내일부터 새해 예산안 심사 돌입", 3, "gyeongnam")
+    apply_keyword_boost([a])
+    assert a.importance == 4
+
+
+def test_교차매칭과_의회일정이_둘다_맞아도_한번만_가산():
+    """'경남'+'도의회'(교차 매칭)와 '도의회'+'예산'(의회 일정)이 둘 다 맞아도 +1만."""
+    a = _article("경남도의회, 2027년도 예산안 심사 착수", 2, "gyeongnam")
+    apply_keyword_boost([a])
+    assert a.importance == 3
+
+
+def test_타지역_의회는_의회일정_가산_없음():
+    """'경북도의회'에도 '도의회' 글자가 있지만 경남이 아니므로 가산하지 않는다 (AI가 scope를 잘못 줘도)."""
+    a = _article("김진욱 경북도의회 예결위원장 “예산 철저히 심사”", 2, "both")
+    apply_keyword_boost([a])
+    assert a.importance == 2
+
+
+def test_전국기사로_판정되면_의회일정_가산_없음():
+    a = _article("시의회, 내년 예산안 심의 돌입", 3, "national")
+    apply_keyword_boost([a])
+    assert a.importance == 3
+
+
+def test_의회말만_있고_일정말이_없으면_가산_없음():
+    config = load_keywords()["council_agenda"]
+    assert find_council_agenda_match("도의회 의장 동정", config) is None
+    assert find_council_agenda_match("시의회 행정사무감사 돌입", config) == "시의회+행정사무감사"
+
+
+def test_가산후에도_5점을_넘지_않는다():
+    a = _article("도의회, 조례안 심사", 5, "gyeongnam")
+    apply_keyword_boost([a])
+    assert a.importance == 5
+
+
+# ── 2. 기부·봉사·나눔·행사 소식은 가산 제외 ──────────
+
+
+def test_기부_기탁_기사는_지역_가산을_받지_않는다():
+    """'웅상'(지역)+'노인'(복지)으로 +1 되던 쌀 기탁 기사가 그대로 2점에 머문다."""
+    a = _article("웅상라이온스클럽, 웅상노인복지관에 쌀 340kg 기탁", 2, "gyeongnam")
+    apply_keyword_boost([a])
+    assert a.importance == 2
+
+
+def test_김장_나눔_행사_기사도_가산_제외():
+    titles = [
+        "상북면 새마을남녀지도자협, 사랑의 김장김치 나눔",
+        "양산시청소년회관, 청소년문화예술단 버스킹 성료",
+        "양산시 청년정책단, 웅상종합사회복지관에 50만원 기탁",
+    ]
+    articles = [_article(t, 2, "gyeongnam") for t in titles]
+    apply_keyword_boost(articles)
+    assert [a.importance for a in articles] == [2, 2, 2]
+
+
+def test_쟁점이_함께_있으면_가산_제외의_예외():
+    """제목에 노동·예산 같은 쟁점 말이 있으면 기부 단어가 있어도 가산을 준다."""
+    a = _article("양산 노조, 해고 노동자 돕기 성금 모아", 3, "gyeongnam")
+    apply_keyword_boost([a])
+    assert a.importance == 4
+
+
+def test_정책_사설은_가산_제외_대상이_아니다():
+    """학교급식실 인력 사설처럼 기부·행사 말이 없는 기사는 평소대로 가산."""
+    config = load_keywords()["boost_exclude"]
+    assert not is_boost_excluded("[사설] 양산 학교급식실 조리 인력 부족, 교육청이 나서야", config)
+    a = _article("[사설] 양산 학교급식실 조리 인력 부족, 교육청이 나서야", 3, "gyeongnam")
+    apply_keyword_boost([a])
+    assert a.importance == 4
+
+
+def test_기존_교차매칭_가산은_그대로():
+    """바뀐 규칙이 기존 지역명×주제어 가산을 깨지 않는다."""
+    a = _article("물금 지역 공장 노동자 파업", 3, "national")
+    apply_keyword_boost([a])
+    assert a.importance == 4
+    assert a.scope == "both"
+
+
+# ── 3. 분류 프롬프트에 새 기준이 들어 있는지 ─────────
+
+
+def test_분류_프롬프트에_기부_봉사_기준이_있다():
+    prompt = PROMPT_PATH.read_text(encoding="utf-8")
+    assert "기부·봉사·나눔" in prompt
+    assert "2점 이하" in prompt
+    assert "정책·예산·노동 쟁점" in prompt
+    # 프롬프트는 str.format으로 채우므로 새 문구가 중괄호를 깨지 않아야 한다
+    prompt.format(title="t", summary="s", source="src")

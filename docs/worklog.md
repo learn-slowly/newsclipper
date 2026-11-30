@@ -94,3 +94,12 @@
 - keywords.yaml: regions에 경남·경상남도 추가(교차 방식 그대로), max_items 30→40, sigun_regions·sigun_min_per_region·sigun_max_per_region·sigun_exclusive_regions 추가
 - telegram_push.py: 시군 소식을 📍 지역 소제목으로 나눠 표시
 - 테스트: 양산 전용 섹션 테스트를 새 규칙으로 바꾸고 시군 테스트 추가 (총 101개 통과)
+
+## 2026-11-30 — 채점 개선 (도의회 핵심 일정 가산 + 기부·봉사·행사 소식 점수 낮추기)
+
+- keywords.yaml: `council_agenda`(제목에 도의회·시의회·군의회 + 예산·추경·심사·심의·조례·행정사무감사·행감·정례회, 다른 지역 의회는 제외) 추가. 교차 매칭과 합쳐 최대 +1
+- keywords.yaml: `boost_exclude`(제목에 기탁·후원·나눔·김장·성금·봉사·성료 등이 있으면 가산 안 함, 예산·조례·노동 등 쟁점 말이 함께 있으면 예외) 추가
+- keyword_boost.py: `find_council_agenda_match()`·`is_boost_excluded()` 추가, `apply_keyword_boost()`가 두 규칙을 반영
+- classify.txt: 단체·기업의 기부·봉사·나눔·행사 성료 소식은 지역 가산 없이 2점 이하(정책·예산·노동 쟁점이 있으면 예외) 기준 추가
+- 지난 기록 추정(AI 호출 없음): 가산 제외만으로 4점→3점 이하 206건(양산신문 11-29 4점 이상 26→18건), 의회 일정 가산으로 3→4점 4건(MBC경남 '도의회, 내일부터 새해 예산안 심사 돌입' 포함)
+- 테스트: tests/test_keyword_boost.py 12개 추가 (총 113개 통과)
