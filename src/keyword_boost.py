@@ -7,7 +7,8 @@
 3. 교차 매칭 가산 (cross boost): 지역명 × 카테고리 키워드 동시 매칭 시 +1점.
 4. 의회 핵심 일정 가산 (council agenda boost, 2026-11-30): 제목에 도의회·시의회 + 예산·심사·조례·
    행정사무감사 같은 말이 함께 나오는 경남 기사에 +1점.
-   ※ 3과 4는 합쳐서 최대 +1점이다 (둘 다 맞아도 한 번만 더한다 — 점수 부풀림 방지).
+   ※ 3과 4가 둘 다 맞으면 더해서 주되, 합계는 council_agenda.max_total_boost(기본 +2)를 넘지 않는다.
+     3끼리(지역명×주제어가 여러 개 맞아도)는 +1 한 번만이다.
 5. 가산 제외 (boost exclude, 2026-11-30): 단체·기업의 기부·봉사·나눔·행사 성료 소식은
    제목에 정책·예산·노동 쟁점이 없으면 3·4의 가산을 주지 않는다.
 """
@@ -190,13 +191,30 @@ def apply_trusted_boost(
     return articles
 
 
+def calc_keyword_boost(
+    cross_matched: bool,
+    council_matched: bool,
+    cross_boost: int,
+    council_boost: int,
+    max_total: int,
+) -> int:
+    """교차 매칭·의회 일정 가산을 합친 점수 (합계 상한 적용)
+
+    예) 기본 설정(교차 1, 의회 1, 상한 2): 교차만 → 1, 의회만 → 1, 둘 다 → 2
+        상한을 1로 바꾸면: 둘 다 맞아도 → 1
+    """
+    total = (cross_boost if cross_matched else 0) + (council_boost if council_matched else 0)
+    return min(total, max_total)
+
+
 def apply_keyword_boost(articles: list[Article], keywords_path: Path = KEYWORDS_PATH) -> list[Article]:
     """기사 리스트에 키워드 가산 적용 (교차 매칭 또는 의회 핵심 일정)
 
     AI 분류(classify) 이후에 호출한다.
     - 교차 매칭: 지역명 + 카테고리 키워드가 동시에 나오면
     - 의회 핵심 일정: 경남 기사(scope가 gyeongnam·both) 제목에 도의회·시의회 + 예산·심사 등이 나오면
-    둘 중 하나라도 맞으면 중요도를 +N점(boost_score) 가산한다. 둘 다 맞아도 한 번만 더한다.
+    교차 매칭은 +boost_score(여러 개 맞아도 한 번), 의회 일정은 +council_agenda.boost.
+    둘 다 맞으면 더하되 합계는 council_agenda.max_total_boost를 넘지 않는다.
     단, 기부·봉사·나눔·행사 성료 소식(boost_exclude)은 가산하지 않는다.
 
     Args:
@@ -212,6 +230,8 @@ def apply_keyword_boost(articles: list[Article], keywords_path: Path = KEYWORDS_
     council_config = config.get("council_agenda", {})
     exclude_config = config.get("boost_exclude", {})
     boost = config.get("boost_score", 1)
+    council_boost = council_config.get("boost", boost)
+    max_total = council_config.get("max_total_boost", boost)
 
     boosted_count = 0
     excluded_count = 0
@@ -235,8 +255,9 @@ def apply_keyword_boost(articles: list[Article], keywords_path: Path = KEYWORDS_
             logger.debug(f"가산 제외 (기부·봉사·행사 소식): [{article.title[:30]}]")
             continue
 
+        total = calc_keyword_boost(bool(matches), council_match is not None, boost, council_boost, max_total)
         old_importance = article.importance
-        article.importance = min(article.importance + boost, MAX_IMPORTANCE)
+        article.importance = min(article.importance + total, MAX_IMPORTANCE)
 
         # scope도 지역 매칭이면 gyeongnam 또는 both로 조정
         if matches and article.scope == "national":
@@ -252,7 +273,7 @@ def apply_keyword_boost(articles: list[Article], keywords_path: Path = KEYWORDS_
         )
 
     logger.info(
-        f"키워드 가산: {boosted_count}/{len(articles)}건에 +{boost}점 적용 "
+        f"키워드 가산: {boosted_count}/{len(articles)}건에 적용 "
         f"(기부·봉사·행사 소식 {excluded_count}건은 가산 제외)"
     )
     return articles

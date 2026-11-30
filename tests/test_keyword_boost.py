@@ -9,6 +9,7 @@ from pathlib import Path
 from src.collect import Article
 from src.keyword_boost import (
     apply_keyword_boost,
+    calc_keyword_boost,
     find_council_agenda_match,
     is_boost_excluded,
     load_keywords,
@@ -34,10 +35,39 @@ def test_지역명_없는_도의회_예산심사_기사가_가산된다():
     assert a.importance == 4
 
 
-def test_교차매칭과_의회일정이_둘다_맞아도_한번만_가산():
-    """'경남'+'도의회'(교차 매칭)와 '도의회'+'예산'(의회 일정)이 둘 다 맞아도 +1만."""
+def test_교차매칭과_의회일정이_둘다_맞으면_최대_2점():
+    """'경남'+'도의회'(교차 매칭)와 '도의회'+'예산'(의회 일정)이 둘 다 맞으면 +2 (레고님 결정 2026-11-30)."""
     a = _article("경남도의회, 2027년도 예산안 심사 착수", 2, "gyeongnam")
     apply_keyword_boost([a])
+    assert a.importance == 4
+
+
+def test_교차매칭끼리는_여러개_맞아도_1점():
+    """지역명×주제어가 여러 개 맞아도(창원+노동, 창원+파업, 창원+해고) 교차 매칭은 +1만."""
+    a = _article("창원 노동자 파업, 해고 철회 요구", 2, "gyeongnam")
+    apply_keyword_boost([a])
+    assert a.importance == 3
+
+
+def test_합계_상한은_설정으로_조절된다():
+    """max_total_boost를 1로 두면 둘 다 맞아도 +1 (예전 방식)."""
+    assert calc_keyword_boost(True, True, 1, 1, 2) == 2
+    assert calc_keyword_boost(True, True, 1, 1, 1) == 1
+    assert calc_keyword_boost(True, False, 1, 1, 2) == 1
+    assert calc_keyword_boost(False, True, 1, 1, 2) == 1
+    assert calc_keyword_boost(False, False, 1, 1, 2) == 0
+
+
+def test_설정파일의_상한을_1로_바꾸면_예전처럼_1점(tmp_path):
+    import yaml
+
+    config = load_keywords()
+    config["council_agenda"]["max_total_boost"] = 1
+    path = tmp_path / "keywords.yaml"
+    path.write_text(yaml.safe_dump(config, allow_unicode=True), encoding="utf-8")
+
+    a = _article("경남도의회, 2027년도 예산안 심사 착수", 2, "gyeongnam")
+    apply_keyword_boost([a], keywords_path=path)
     assert a.importance == 3
 
 
