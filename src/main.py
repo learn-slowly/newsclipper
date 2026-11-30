@@ -28,6 +28,7 @@ from src.keyword_boost import apply_keyword_boost, apply_trusted_boost, load_key
 from src.scrape import (
     JinaFetchStats,
     build_jina_failure_alert,
+    enrich_rss_articles_with_body,
     load_jina_alert_config,
     scrape_all,
 )
@@ -169,6 +170,20 @@ def _sheet_fallback_match(
         logger.warning(f"시트 논평 매칭도 실패 (브리핑은 계속): {e}")
 
 # ── 메인 파이프라인 ──────────────────────────────
+async def notify_jina_failures(
+    jina_stats: JinaFetchStats, bot_token: str, admin_id: str
+) -> None:
+    """본문 가져오기(Jina) 대량 실패면 관리자에게 경고 DM (브리핑은 계속 진행)"""
+    jina_ratio, jina_min_attempts = load_jina_alert_config()
+    jina_alert = build_jina_failure_alert(
+        jina_stats, failure_ratio=jina_ratio, min_attempts=jina_min_attempts
+    )
+    if jina_alert:
+        logger.error(jina_alert)
+        if admin_id:
+            await send_error_alert(jina_alert, bot_token, admin_id)
+
+
 async def run_pipeline():
     """브리핑 파이프라인 실행"""
     setup_logger()
@@ -222,56 +237,58 @@ async def run_pipeline():
         scraped = scrape_all(jina_stats=jina_stats)
         articles.extend(scraped)
 
-        # 본문 가져오기(Jina) 대량 실패 → 관리자 경고 DM (브리핑은 계속 진행)
-        jina_ratio, jina_min_attempts = load_jina_alert_config()
-        jina_alert = build_jina_failure_alert(
-            jina_stats, failure_ratio=jina_ratio, min_attempts=jina_min_attempts
-        )
-        if jina_alert:
-            logger.error(jina_alert)
-            if admin_id:
-                await send_error_alert(jina_alert, bot_token, admin_id)
+        # 본문 가져오기 대량 실패 알림은 RSS 매체 본문 가져오기(3-c)까지 합산해
+        # 한 번만 보낸다. 중간에 기사가 없어 끝나도 finally에서 꼭 보낸다.
+        try:
+            if not articles:
+                logger.warning("수집된 기사가 없습니다")
+                return
 
-        if not articles:
-            logger.warning("수집된 기사가 없습니다")
-            return
+            # URL 기준 중복 제거 (RSS와 스크래핑 간 겹칠 수 있음)
+            seen_urls = set()
+            unique = []
+            for a in articles:
+                if a.url not in seen_urls:
+                    seen_urls.add(a.url)
+                    unique.append(a)
+            articles = unique
 
-        # URL 기준 중복 제거 (RSS와 스크래핑 간 겹칠 수 있음)
-        seen_urls = set()
-        unique = []
-        for a in articles:
-            if a.url not in seen_urls:
-                seen_urls.add(a.url)
-                unique.append(a)
-        articles = unique
+            total_collected = len(articles)
 
-        total_collected = len(articles)
+            # 2. DB 중복 제거
+            logger.info("🔄 Step 2: 중복 제거")
+            articles = filter_seen(articles, storage)
 
-        # 2. DB 중복 제거
-        logger.info("🔄 Step 2: 중복 제거")
-        articles = filter_seen(articles, storage)
+            if not articles:
+                logger.info("새로운 기사가 없습니다")
+                return
 
-        if not articles:
-            logger.info("새로운 기사가 없습니다")
-            return
+            # 3. 제목 유사도 중복 제거
+            logger.info("🔗 Step 3: 유사 제목 중복 제��")
+            articles = deduplicate_similar(articles)
 
-        # 3. 제목 유사도 중복 제거
-        logger.info("🔗 Step 3: 유사 제목 중복 제��")
-        articles = deduplicate_similar(articles)
+            if not articles:
+                logger.info("유사 중복 제거 후 기사가 없습니다")
+                return
 
-        if not articles:
-            logger.info("유사 중복 제거 후 기사가 없습니다")
-            return
+            logger.info(f"✨ 신규 기사: {len(articles)}건")
 
-        logger.info(f"✨ 신규 기사: {len(articles)}건")
+            # 3-b. 사전 키워드 필터 (구글 알리미 노이즈 제거)
+            logger.info("🔍 Step 3-b: 사전 키워드 필터")
+            articles, filtered_count = prefilter_articles(articles, trusted_sources)
 
-        # 3-b. 사전 키워드 필터 (구글 알리미 노이즈 제거)
-        logger.info("🔍 Step 3-b: 사전 키워드 필터")
-        articles, filtered_count = prefilter_articles(articles, trusted_sources)
+            if not articles:
+                logger.info("키워드 필터 후 기사가 없습니다")
+                return
 
-        if not articles:
-            logger.info("키워드 필터 후 기사가 없습니다")
-            return
+            # 3-c. RSS 매체 본문 가져오기 (feeds.yaml의 fetch_body 매체 — 현재 한겨레)
+            # 소개글이 빈 기사 중 제목에 사전 필터 키워드가 있는 것만 가져온다.
+            # 가져온 본문은 분류·요약에만 쓰고 DB에는 남기지 않는다 (storage.py).
+            logger.info("📥 Step 3-c: RSS 매체 본문 가져오기")
+            prefilter_kw = load_keywords().get("prefilter_keywords", [])
+            jina_stats.add(enrich_rss_articles_with_body(articles, prefilter_kw))
+        finally:
+            await notify_jina_failures(jina_stats, bot_token, admin_id)
 
         # 4. 1차 분류 (GPT-5.6 Luna)
         logger.info("🏷️ Step 4: AI 분류 (Luna)")

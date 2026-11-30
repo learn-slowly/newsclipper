@@ -98,6 +98,13 @@ class Article:
     # 본문 미확인 플래그 (classify/summarize에서 세팅)
     low_content: bool = False
 
+    # 본문 가져오기 (RSS 매체용, feeds.yaml의 fetch_body 스위치)
+    # fetch_body: 소개글이 비면 기사 본문 앞부분을 가져와도 되는 매체인지
+    # body_fetched: summary가 RSS 소개글이 아니라 가져온 본문인지.
+    #   True면 저작권을 고려해 DB(seen.db)에 summary를 남기지 않는다 (분류·요약에만 씀).
+    fetch_body: bool = False
+    body_fetched: bool = False
+
     # 분류 성공 여부 (classify.py에서 세팅)
     # AI 분류가 실제로 성공하면 True, API/파싱 오류로 기본값 처리되면 False.
     # 수집 단계 seen 기록 시 성공한 기사만 기록해 장애 기사 복구를 가능하게 한다.
@@ -228,6 +235,8 @@ def collect_from_feed(
         title_remove = feed_config.get("title_remove_pattern")
         skip_title = feed_config.get("skip_title_pattern")
         use_summary = feed_config.get("use_summary", True)
+        # fetch_body: true → 소개글이 빈 기사는 나중에 본문 앞부분을 가져온다 (한겨레처럼 소개글이 사진뿐인 매체)
+        fetch_body = bool(feed_config.get("fetch_body", False))
 
         for entry in feed.entries:
             title = _clean_html(entry.get("title", ""))
@@ -257,6 +266,7 @@ def collect_from_feed(
                 source=name,
                 summary=summary[:500] if summary else "",
                 published_at=pub_date,
+                fetch_body=fetch_body,
             )
             articles.append(article)
 
