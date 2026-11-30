@@ -5,6 +5,11 @@
    키워드가 하나도 없는 노이즈를 AI 분류 전에 걸러낸다.
 2. 신뢰 매체 가산 (trusted boost): 기존 등록 매체 기사에 +1점.
 3. 교차 매칭 가산 (cross boost): 지역명 × 카테고리 키워드 동시 매칭 시 +1점.
+4. 의회 핵심 일정 가산 (council agenda boost, 2026-11-30): 제목에 도의회·시의회 + 예산·심사·조례·
+   행정사무감사 같은 말이 함께 나오는 경남 기사에 +1점.
+   ※ 3과 4는 합쳐서 최대 +1점이다 (둘 다 맞아도 한 번만 더한다 — 점수 부풀림 방지).
+5. 가산 제외 (boost exclude, 2026-11-30): 단체·기업의 기부·봉사·나눔·행사 성료 소식은
+   제목에 정책·예산·노동 쟁점이 없으면 3·4의 가산을 주지 않는다.
 """
 
 from pathlib import Path
@@ -56,6 +61,54 @@ def find_cross_matches(text: str, regions: list[str], category_keywords: dict) -
                     })
 
     return matches
+
+
+def find_council_agenda_match(text: str, council_config: dict) -> str | None:
+    """도의회·시의회 핵심 일정(예산·심사·조례·행정사무감사 등) 기사인지 확인
+
+    다른 지역 의회(경북도의회·경기도의회 등)는 먼저 지운 뒤에 찾는다.
+    "경북도의회"에도 "도의회"라는 글자가 들어 있어서, 지우지 않으면 잘못 걸린다.
+
+    Args:
+        text: 검색 대상 텍스트 (제목 + 요약)
+        council_config: keywords.yaml의 council_agenda 설정
+            {"councils": [...], "agenda": [...], "exclude_councils": [...]}
+
+    Returns:
+        맞으면 "의회말+일정말" 형태의 설명 문자열, 아니면 None
+    """
+    for other in council_config.get("exclude_councils", []):
+        text = text.replace(other, " ")
+
+    council = next((c for c in council_config.get("councils", []) if c in text), None)
+    if council is None:
+        return None
+
+    agenda = next((k for k in council_config.get("agenda", []) if k in text), None)
+    if agenda is None:
+        return None
+
+    return f"{council}+{agenda}"
+
+
+def is_boost_excluded(title: str, exclude_config: dict) -> bool:
+    """가산을 주지 않을 기사(단체·기업의 기부·봉사·나눔·행사 성료 소식)인지 확인
+
+    제목만 본다 (요약에는 '나눔'·'후원' 같은 말이 곁가지로 섞이는 일이 많아서).
+    제목에 정책·예산·노동 쟁점 말(exception_keywords)이 함께 있으면 예외로 가산을 그대로 준다.
+
+    Args:
+        title: 기사 제목
+        exclude_config: keywords.yaml의 boost_exclude 설정
+            {"keywords": [...], "exception_keywords": [...]}
+
+    Returns:
+        가산 제외 대상이면 True
+    """
+    if not any(kw in title for kw in exclude_config.get("keywords", [])):
+        return False
+    has_issue = any(kw in title for kw in exclude_config.get("exception_keywords", []))
+    return not has_issue
 
 
 def prefilter_articles(
@@ -138,10 +191,13 @@ def apply_trusted_boost(
 
 
 def apply_keyword_boost(articles: list[Article], keywords_path: Path = KEYWORDS_PATH) -> list[Article]:
-    """기사 리스트에 키워드 교차 매칭 가산 적용
+    """기사 리스트에 키워드 가산 적용 (교차 매칭 또는 의회 핵심 일정)
 
     AI 분류(classify) 이후에 호출한다.
-    지역명 + 카테고리 키워드가 동시에 매칭되면 중요도를 +N점 가산한다.
+    - 교차 매칭: 지역명 + 카테고리 키워드가 동시에 나오면
+    - 의회 핵심 일정: 경남 기사(scope가 gyeongnam·both) 제목에 도의회·시의회 + 예산·심사 등이 나오면
+    둘 중 하나라도 맞으면 중요도를 +N점(boost_score) 가산한다. 둘 다 맞아도 한 번만 더한다.
+    단, 기부·봉사·나눔·행사 성료 소식(boost_exclude)은 가산하지 않는다.
 
     Args:
         articles: 분류 완료된 기사 리스트
@@ -153,31 +209,50 @@ def apply_keyword_boost(articles: list[Article], keywords_path: Path = KEYWORDS_
     config = load_keywords(keywords_path)
     regions = config.get("regions", [])
     category_keywords = config.get("categories", {})
+    council_config = config.get("council_agenda", {})
+    exclude_config = config.get("boost_exclude", {})
     boost = config.get("boost_score", 1)
 
     boosted_count = 0
+    excluded_count = 0
 
     for article in articles:
         # 제목 + 요약을 합쳐서 검색
         text = f"{article.title} {article.summary}"
         matches = find_cross_matches(text, regions, category_keywords)
 
-        if matches:
-            old_importance = article.importance
-            article.importance = min(article.importance + boost, MAX_IMPORTANCE)
+        # 의회 핵심 일정은 경남 기사로 판정된 것만, 제목에서만 찾는다
+        # (요약까지 보면 의회가 곁가지로 언급된 기사까지 걸린다)
+        council_match = None
+        if article.scope in ("gyeongnam", "both"):
+            council_match = find_council_agenda_match(article.title, council_config)
 
-            # scope도 지역 매칭이면 gyeongnam 또는 both로 조정
-            if article.scope == "national":
-                article.scope = "both"
+        if not matches and council_match is None:
+            continue
 
-            boosted_count += 1
-            matched_info = ", ".join(
-                f"{m['region']}+{m['keyword']}" for m in matches[:3]
-            )
-            logger.debug(
-                f"가산 적용: [{article.title[:30]}] "
-                f"{old_importance}→{article.importance}점 ({matched_info})"
-            )
+        if is_boost_excluded(article.title, exclude_config):
+            excluded_count += 1
+            logger.debug(f"가산 제외 (기부·봉사·행사 소식): [{article.title[:30]}]")
+            continue
 
-    logger.info(f"키워드 교차 매칭 가산: {boosted_count}/{len(articles)}건에 +{boost}점 적용")
+        old_importance = article.importance
+        article.importance = min(article.importance + boost, MAX_IMPORTANCE)
+
+        # scope도 지역 매칭이면 gyeongnam 또는 both로 조정
+        if matches and article.scope == "national":
+            article.scope = "both"
+
+        boosted_count += 1
+        reasons = [f"{m['region']}+{m['keyword']}" for m in matches[:3]]
+        if council_match:
+            reasons.append(f"의회일정:{council_match}")
+        logger.debug(
+            f"가산 적용: [{article.title[:30]}] "
+            f"{old_importance}→{article.importance}점 ({', '.join(reasons)})"
+        )
+
+    logger.info(
+        f"키워드 가산: {boosted_count}/{len(articles)}건에 +{boost}점 적용 "
+        f"(기부·봉사·행사 소식 {excluded_count}건은 가산 제외)"
+    )
     return articles
