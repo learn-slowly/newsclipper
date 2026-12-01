@@ -22,6 +22,7 @@ import yaml
 from loguru import logger
 
 from src import MIN_CONTENT_LENGTH
+from src.body_fetch import fetch_body_directly
 from src.collect import Article, _legacy_ssl_context
 
 
@@ -50,14 +51,20 @@ SCRAPE_MAX_ATTEMPTS = 2
 # 24시간으로 두면 하루 2회 실행 시 아침 수집분이 저녁에 다시 실릴 수 있어 48시간으로 넉넉히 잡는다.
 SCRAPE_RECENCY_HOURS = 48
 
-# ── Jina Reader 본문 추출 설정 ─────────────────────
-# 스크래핑 매체(MBC경남·KNN·경남신문 등)는 RSS와 달리 본문이 비어 있으므로
-# Jina Reader(https://r.jina.ai)를 통해 본문을 마크다운으로 가져온다.
+# ── Jina Reader 본문 추출·직접 읽기 대체 설정 ──────────
+# 스크래핑 매체(KNN·경남신문·프레시안·민중의소리 등)와 fetch_body 매체(한겨레)는
+# 먼저 Jina Reader(https://r.jina.ai)를 시도하고, 차단·오류 시 기사 웹페이지를 직접 읽는다.
 JINA_BASE_URL = "https://r.jina.ai/"
 JINA_TIMEOUT = 15
-JINA_RATE_LIMIT_SLEEP = 0.5      # 호출 사이 sleep (초)
+JINA_RATE_LIMIT_SLEEP = 0.5      # Jina 호출 사이 sleep (초)
+DIRECT_FETCH_SLEEP = 0.2         # 직접 읽기 전환 후 호출 사이 sleep (초)
 BODY_TRUNCATE_LENGTH = 500       # Article.summary에 저장할 최대 길이
 JINA_ERROR_SNIPPET_LENGTH = 120  # 실패 시 로그에 남길 Jina 오류 응답의 최대 길이
+
+# Jina IP 차단·요청 한도 감지 시 해당 실행 동안 바로 직접 읽기로 전환 (시간 낭비 방지)
+JINA_BLOCK_STATUS_CODES = {401, 402, 429, 451}
+JINA_BLOCK_CIRCUIT_THRESHOLD = 3  # 차단 응답이 이 횟수 연속 나오면 즉시 직접 읽기로 전환
+JINA_ERROR_CIRCUIT_THRESHOLD = 5  # 그 외 Jina 오류(403·5xx·시간초과 등)가 이 횟수 연속이면 전환
 
 # 본문 가져오기 대량 실패 알림 기본값 (scrape.yaml의 jina_alert로 덮어쓴다)
 DEFAULT_JINA_ALERT_FAILURE_RATIO = 0.5   # 시도 중 이 비율 이상 실패하면 알림
@@ -67,13 +74,16 @@ JINA_ALERT_TOP_REASONS = 3               # 알림에 보여줄 실패 이유 개
 
 @dataclass
 class JinaFetchStats:
-    """한 번 실행 동안의 Jina 본문 가져오기 결과 집계
+    """한 번 실행 동안의 기사 본문 가져오기(Jina + 직접 읽기 대체) 결과 집계
 
-    - attempted: 실제로 Jina에 요청한 건수 (요약문 있음·유튜브로 건너뛴 건 제외)
-    - succeeded: 응답을 받은 건수 (본문이 짧아 버린 경우도 '받기는 했음'으로 셈)
-    - failed: 응답을 못 받은 건수 (요청 한도·오류·시간초과 등)
-    - reasons: 실패 이유별 건수 (예: {"HTTP 403": 60, "시간초과(15초)": 5})
-    - failed_by_source: 매체별 실패 건수
+    - attempted: 본문 가져오기를 시도한 기사 건수 (요약문 있음·유튜브로 건너뛴 건 제외)
+    - succeeded: Jina 또는 직접 읽기로 최종 본문을 얻은 건수
+    - failed: Jina와 직접 읽기 모두 실패해 본문을 못 얻은 최종 실패 건수 (알림 판단 기준)
+    - jina_succeeded / jina_failed: Jina 시도 결과 세부 건수
+    - direct_succeeded / direct_failed: 직접 읽기 시도 결과 세부 건수
+    - circuit_opened: 실행 중 Jina 연속 차단·오류 감지로 직접 읽기 모드로 전환됐는지
+    - reasons: 최종 실패 이유별 건수 (예: {"HTTP 403": 60, "시간초과(15초)": 5})
+    - failed_by_source: 매체별 최종 실패 건수
     """
 
     attempted: int = 0
@@ -81,6 +91,11 @@ class JinaFetchStats:
     failed: int = 0
     reasons: Counter = field(default_factory=Counter)
     failed_by_source: Counter = field(default_factory=Counter)
+    jina_succeeded: int = 0
+    jina_failed: int = 0
+    direct_succeeded: int = 0
+    direct_failed: int = 0
+    circuit_opened: bool = False
 
     def add(self, other: "JinaFetchStats") -> None:
         """다른 집계를 이 집계에 더한다 (스크래핑 매체 + RSS 매체 합산용)"""
@@ -89,10 +104,15 @@ class JinaFetchStats:
         self.failed += other.failed
         self.reasons.update(other.reasons)
         self.failed_by_source.update(other.failed_by_source)
+        self.jina_succeeded += other.jina_succeeded
+        self.jina_failed += other.jina_failed
+        self.direct_succeeded += other.direct_succeeded
+        self.direct_failed += other.direct_failed
+        self.circuit_opened = self.circuit_opened or other.circuit_opened
 
     @property
     def failure_ratio(self) -> float:
-        """실패 비율 (시도 0건이면 0)"""
+        """최종 실패 비율 (시도 0건이면 0)"""
         if self.attempted == 0:
             return 0.0
         return self.failed / self.attempted
@@ -601,77 +621,180 @@ def _reason_key(reason: str) -> str:
     """실패 이유를 집계용 짧은 이름으로 (예: "HTTP 403 {...}" → "HTTP 403")"""
     if reason.startswith("HTTP "):
         return " ".join(reason.split()[:2])
+    if reason.startswith("본문 부족"):
+        return "본문 부족"
     return reason
+
+
+def _is_jina_block_reason(reason: str) -> bool:
+    """Jina 자체의 IP 차단·인증 요구·요청 한도 초과(401/402/429/451)인지 판별한다."""
+    if not reason.startswith("HTTP "):
+        return False
+    parts = reason.split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        return False
+    return int(parts[1]) in JINA_BLOCK_STATUS_CODES
 
 
 def enrich_articles_with_body(
     articles: list[Article],
     client: httpx.Client,
+    *,
+    skip_jina: bool = False,
+    legacy_ssl_sources: Optional[set[str]] = None,
+    legacy_client: Optional[httpx.Client] = None,
 ) -> JinaFetchStats:
-    """스크래핑된 Article 리스트의 summary를 Jina Reader 본문으로 채운다.
+    """Article 리스트의 summary를 본문 앞부분으로 채운다 (Jina 우선 + 직접 읽기 대체).
 
     in-place로 article.summary를 수정한다.
-    YouTube URL은 영상 본문 추출이 불가능하므로 스킵.
-    본문이 MIN_CONTENT_LENGTH 미만이면 빈 문자열 유지 → 다음 단계 가드가 처리.
+    - 이미 요약문이 충분하거나 YouTube URL이면 건너뛴다.
+    - Jina 호출이 실패하거나 본문이 짧으면 기사 웹페이지를 직접 읽어 본문을 추출한다.
+    - 같은 실행에서 Jina가 IP 차단(HTTP 401/402/429/451)을 연속 반환하면
+      남은 기사에서는 Jina 호출을 생략하고 바로 직접 읽기로 전환한다.
+    - Jina와 직접 읽기 모두 실패한 최종 건수만 실패(failed)로 집계한다.
+
+    Args:
+        articles: 본문을 채울 기사 목록
+        client: 재사용할 httpx 클라이언트
+        skip_jina: 이전 단계에서 이미 Jina 차단이 감지돼 처음부터 직접 읽기로 갈지
+        legacy_ssl_sources: 구형 SSL 서버를 쓰는 매체명 집합 (예: {"민중의소리"})
+        legacy_client: 구형 SSL 매체용 재사용 httpx 클라이언트 (선택)
 
     Returns:
         이번 실행의 성공·실패 집계 (대량 실패 알림 판단용)
     """
-    stats = JinaFetchStats()
+    stats = JinaFetchStats(circuit_opened=skip_jina)
+    circuit_open = skip_jina
+    consecutive_jina_blocks = 0
+    consecutive_jina_errors = 0
+    legacy_names = legacy_ssl_sources or set()
+
+    if skip_jina and articles:
+        logger.info(
+            f"[본문] 이전 단계에서 Jina 차단 감지됨 — 바로 직접 읽기로 진행합니다 ({len(articles)}건)"
+        )
 
     for i, article in enumerate(articles):
         title_short = article.title[:30]
 
-        # 이미 목록에서 충분한 요약문이 추출된 경우 Jina 조회 생략 (창원시청, 경남교육청 등)
+        # 이미 목록에서 충분한 요약문이 추출된 경우 본문 조회 생략 (창원시청, 경남교육청 등)
         if article.summary and len(article.summary) >= MIN_CONTENT_LENGTH:
-            logger.debug(f"[Jina] 이미 요약문 있음 (Jina 생략): {title_short}")
+            logger.debug(f"[본문] 이미 요약문 있음 (생략): {title_short}")
             continue
 
         # YouTube URL 스킵 (KBS경남 채널)
         if "youtube.com/watch" in article.url or "youtu.be/" in article.url:
-            logger.debug(f"[Jina] YouTube URL 스킵: {title_short}")
+            logger.debug(f"[본문] YouTube URL 스킵: {title_short}")
             continue
 
-        body, status, reason = fetch_body_via_jina(article.url, client)
         stats.attempted += 1
+        used_jina = False
+        jina_reason = ""
+        filled = False
 
-        if status == "rate_limit":
-            stats.failed += 1
-            stats.reasons[_reason_key(reason)] += 1
-            stats.failed_by_source[article.source] += 1
-            logger.warning(
-                f"[Jina] ⏱ rate limit | {article.source} | {title_short} | 이유: {reason}"
+        # 1단계: Jina Reader 시도 (차단 전환 전일 때만)
+        if not circuit_open:
+            used_jina = True
+            body, status, reason = fetch_body_via_jina(article.url, client)
+
+            if status == "ok" and len(body) >= MIN_CONTENT_LENGTH:
+                consecutive_jina_blocks = 0
+                consecutive_jina_errors = 0
+                stats.succeeded += 1
+                stats.jina_succeeded += 1
+                article.summary = body[:BODY_TRUNCATE_LENGTH]
+                filled = True
+                logger.info(
+                    f"[Jina] ✓ {article.source} | {len(body)}자 → "
+                    f"{len(article.summary)}자 저장 | {title_short}"
+                )
+            else:
+                stats.jina_failed += 1
+                if status == "ok":
+                    # Jina 응답은 왔으나 본문이 너무 짧음 → 서버 차단은 아니므로 연속 오류 초기화
+                    consecutive_jina_blocks = 0
+                    consecutive_jina_errors = 0
+                    jina_reason = f"본문 부족({len(body)}자)"
+                else:
+                    jina_reason = reason
+                    consecutive_jina_errors += 1
+                    if _is_jina_block_reason(reason):
+                        consecutive_jina_blocks += 1
+                    else:
+                        consecutive_jina_blocks = 0
+
+                    # 연속 차단·오류 감지 시 남은 기사부터 바로 직접 읽기로 전환
+                    if consecutive_jina_blocks >= JINA_BLOCK_CIRCUIT_THRESHOLD:
+                        circuit_open = True
+                        stats.circuit_opened = True
+                        logger.warning(
+                            f"[본문] ⚡ Jina 연속 차단 감지({_reason_key(reason)} "
+                            f"{consecutive_jina_blocks}회) — 남은 기사는 Jina 생략하고 "
+                            "직접 읽기로 전환합니다"
+                        )
+                    elif consecutive_jina_errors >= JINA_ERROR_CIRCUIT_THRESHOLD:
+                        circuit_open = True
+                        stats.circuit_opened = True
+                        logger.warning(
+                            f"[본문] ⚡ Jina 연속 오류 감지({consecutive_jina_errors}회) — "
+                            "남은 기사는 Jina 생략하고 직접 읽기로 전환합니다"
+                        )
+
+        # 2단계: Jina 실패 또는 직접 읽기 전환 상태 → 기사 웹페이지 직접 읽기
+        if not filled:
+            is_legacy = article.source in legacy_names
+            direct_body, direct_status, direct_reason = fetch_body_directly(
+                article.url,
+                client,
+                legacy_ssl=is_legacy,
+                legacy_client=legacy_client,
             )
-        elif status == "error":
-            stats.failed += 1
-            stats.reasons[_reason_key(reason)] += 1
-            stats.failed_by_source[article.source] += 1
-            logger.warning(
-                f"[Jina] ✗ fetch 실패 | {article.source} | {title_short} | 이유: {reason}"
-            )
-        elif len(body) >= MIN_CONTENT_LENGTH:
-            stats.succeeded += 1
-            article.summary = body[:BODY_TRUNCATE_LENGTH]
-            logger.info(
-                f"[Jina] ✓ {article.source} | {len(body)}자 → "
-                f"{len(article.summary)}자 저장 | {title_short}"
-            )
-        else:
-            stats.succeeded += 1
-            logger.warning(
-                f"[Jina] ✗ {article.source} | {len(body)}자 "
-                f"(임계값 {MIN_CONTENT_LENGTH} 미만) | {title_short}"
-            )
+
+            if direct_status == "ok" and len(direct_body) >= MIN_CONTENT_LENGTH:
+                stats.succeeded += 1
+                stats.direct_succeeded += 1
+                article.summary = direct_body[:BODY_TRUNCATE_LENGTH]
+                tag = "(Jina 대체) " if used_jina else ""
+                logger.info(
+                    f"[직접읽기] ✓ {tag}{article.source} | {len(direct_body)}자 → "
+                    f"{len(article.summary)}자 저장 | {title_short}"
+                )
+            else:
+                final_reason = (
+                    direct_reason
+                    if direct_status != "ok"
+                    else f"본문 부족({len(direct_body)}자)"
+                )
+                stats.failed += 1
+                stats.direct_failed += 1
+                stats.reasons[_reason_key(final_reason)] += 1
+                stats.failed_by_source[article.source] += 1
+                if used_jina:
+                    logger.warning(
+                        f"[본문] ✗ Jina·직접읽기 모두 실패 | {article.source} | {title_short} | "
+                        f"이유: {final_reason} (Jina: {jina_reason})"
+                    )
+                else:
+                    logger.warning(
+                        f"[직접읽기] ✗ 실패 | {article.source} | {title_short} | "
+                        f"이유: {final_reason}"
+                    )
 
         # 마지막 항목 뒤엔 sleep 안 함
         if i < len(articles) - 1:
-            time.sleep(JINA_RATE_LIMIT_SLEEP)
+            sleep_sec = DIRECT_FETCH_SLEEP if circuit_open else JINA_RATE_LIMIT_SLEEP
+            if sleep_sec > 0:
+                time.sleep(sleep_sec)
 
     if stats.attempted:
         reasons_text = ", ".join(f"{k} {v}건" for k, v in stats.reasons.most_common())
+        switch_note = ", Jina 차단으로 직접읽기 전환됨" if stats.circuit_opened else ""
         logger.info(
-            f"[Jina] 결과: 시도 {stats.attempted}건 | 성공 {stats.succeeded}건 | "
-            f"실패 {stats.failed}건" + (f" (이유: {reasons_text})" if reasons_text else "")
+            f"[본문] 결과: 시도 {stats.attempted}건 | "
+            f"최종 성공 {stats.succeeded}건 (Jina {stats.jina_succeeded}건, "
+            f"직접읽기 {stats.direct_succeeded}건) | "
+            f"최종 실패 {stats.failed}건 (Jina 실패 {stats.jina_failed}건{switch_note})"
+            + (f" (이유: {reasons_text})" if reasons_text else "")
         )
 
     return stats
@@ -703,6 +826,8 @@ def enrich_rss_articles_with_body(
     articles: list[Article],
     keywords: list[str],
     client: Optional[httpx.Client] = None,
+    *,
+    skip_jina: bool = False,
 ) -> JinaFetchStats:
     """fetch_body 매체(한겨레) 기사의 빈 소개글을 본문 앞부분으로 채운다.
 
@@ -713,6 +838,7 @@ def enrich_rss_articles_with_body(
         articles: 사전 필터를 통과한 기사 목록 (in-place로 summary를 채움)
         keywords: 사전 필터 키워드 목록
         client: 테스트용 httpx 클라이언트 (없으면 새로 만든다)
+        skip_jina: 이전 단계에서 이미 Jina 차단이 감지돼 처음부터 직접 읽기로 갈지
 
     Returns:
         본문 가져오기 성공·실패 집계 (대량 실패 알림용)
@@ -725,12 +851,12 @@ def enrich_rss_articles_with_body(
     before = {id(a): a.summary for a in targets}
 
     if client is not None:
-        stats = enrich_articles_with_body(targets, client)
+        stats = enrich_articles_with_body(targets, client, skip_jina=skip_jina)
     else:
         with httpx.Client(
             headers={"User-Agent": BROWSER_UA}, follow_redirects=True
         ) as own_client:
-            stats = enrich_articles_with_body(targets, own_client)
+            stats = enrich_articles_with_body(targets, own_client, skip_jina=skip_jina)
 
     for a in targets:
         if a.summary != before[id(a)]:
@@ -769,7 +895,7 @@ def build_jina_failure_alert(
     failure_ratio: float = DEFAULT_JINA_ALERT_FAILURE_RATIO,
     min_attempts: int = DEFAULT_JINA_ALERT_MIN_ATTEMPTS,
 ) -> Optional[str]:
-    """본문 가져오기 대량 실패면 운영자에게 보낼 알림 문구, 아니면 None"""
+    """본문 가져오기(Jina + 직접 읽기) 최종 대량 실패면 운영자 알림 문구, 아니면 None"""
     if stats.attempted < min_attempts:
         return None
     if stats.failure_ratio < failure_ratio:
@@ -782,8 +908,8 @@ def build_jina_failure_alert(
         f"{k} {v}건" for k, v in stats.failed_by_source.most_common()
     )
     return (
-        "기사 본문 가져오기(Jina Reader) 대량 실패\n"
-        f"- 시도 {stats.attempted}건 중 실패 {stats.failed}건 "
+        "기사 본문 가져오기(Jina + 직접읽기) 대량 실패\n"
+        f"- 시도 {stats.attempted}건 중 최종 실패 {stats.failed}건 "
         f"({stats.failure_ratio:.0%}, 알림 기준 {failure_ratio:.0%})\n"
         f"- 주요 이유: {reasons or '알 수 없음'}\n"
         f"- 매체별 실패: {sources}\n"
@@ -809,6 +935,8 @@ def scrape_all(
     if not sources:
         return []
 
+    legacy_ssl_sources = {s["name"] for s in sources if s.get("legacy_ssl")}
+
     all_articles = []
     with httpx.Client(
         headers={"User-Agent": BROWSER_UA},
@@ -830,10 +958,23 @@ def scrape_all(
             f"스크래핑 전체: {len(all_articles)}건 → 중복 제거 후 {len(unique)}건"
         )
 
-        # Jina Reader로 본문 enrich (스크래핑 매체 4곳, RSS 매체는 영향 없음)
+        # 본문 가져오기 (Jina 우선, 차단·실패 시 기사 웹페이지 직접 읽기)
         if unique:
-            logger.info(f"📥 Jina Reader로 본문 fetch 시작 ({len(unique)}건)")
-            result = enrich_articles_with_body(unique, client)
+            logger.info(f"📥 기사 본문 가져오기 시작 ({len(unique)}건)")
+            if legacy_ssl_sources:
+                with httpx.Client(
+                    headers={"User-Agent": BROWSER_UA},
+                    follow_redirects=True,
+                    verify=_legacy_ssl_context(),
+                ) as legacy_client:
+                    result = enrich_articles_with_body(
+                        unique,
+                        client,
+                        legacy_ssl_sources=legacy_ssl_sources,
+                        legacy_client=legacy_client,
+                    )
+            else:
+                result = enrich_articles_with_body(unique, client)
             if jina_stats is not None:
                 jina_stats.add(result)
 
