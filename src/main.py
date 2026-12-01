@@ -284,9 +284,16 @@ async def run_pipeline():
             # 3-c. RSS 매체 본문 가져오기 (feeds.yaml의 fetch_body 매체 — 현재 한겨레)
             # 소개글이 빈 기사 중 제목에 사전 필터 키워드가 있는 것만 가져온다.
             # 가져온 본문은 분류·요약에만 쓰고 DB에는 남기지 않는다 (storage.py).
+            # 앞선 스크래핑 단계에서 Jina 차단이 이미 감지됐으면 바로 직접 읽기로 진행한다.
             logger.info("📥 Step 3-c: RSS 매체 본문 가져오기")
             prefilter_kw = load_keywords().get("prefilter_keywords", [])
-            jina_stats.add(enrich_rss_articles_with_body(articles, prefilter_kw))
+            jina_stats.add(
+                enrich_rss_articles_with_body(
+                    articles,
+                    prefilter_kw,
+                    skip_jina=jina_stats.circuit_opened,
+                )
+            )
         finally:
             await notify_jina_failures(jina_stats, bot_token, admin_id)
 
