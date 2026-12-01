@@ -1,0 +1,443 @@
+"""
+기사 웹페이지 직접 읽기·본문 추출 및 Jina 대체(fallback)·빠른 전환(circuit breaker) 테스트
+
+실제 네트워크 요청 없이 가짜 HTTP 응답(MockTransport)으로만 검증한다.
+테스트 문구는 실제 기사 원문이 아닌 합성 문구만 사용한다.
+"""
+
+import sqlite3
+
+import httpx
+from loguru import logger
+
+from src import scrape
+from src.body_fetch import decode_html_bytes, extract_body_from_html, fetch_body_directly
+from src.collect import Article
+from src.scrape import (
+    BODY_TRUNCATE_LENGTH,
+    JINA_BASE_URL,
+    JINA_BLOCK_CIRCUIT_THRESHOLD,
+    JINA_ERROR_CIRCUIT_THRESHOLD,
+    build_jina_failure_alert,
+    enrich_articles_with_body,
+    enrich_rss_articles_with_body,
+)
+from src.storage import Storage
+
+
+SYNTHETIC_PARAGRAPH = "경남 지역 노동 현안과 공공 정책 점검을 위한 합성 테스트 문장입니다. " * 6
+
+
+def _client(handler) -> httpx.Client:
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def _article(source: str, n: int, domain: str = "news.example.com") -> Article:
+    return Article(
+        title=f"{source} 테스트 기사 {n}",
+        url=f"https://{domain}/article/{n}",
+        source=source,
+    )
+
+
+def _html_page(body_html: str, charset: str = "utf-8") -> str:
+    return (
+        f"<!doctype html><html><head><meta charset='{charset}'></head>"
+        "<body>"
+        "<header><nav><a href='/a'>정치</a><a href='/b'>사회</a><a href='/c'>경제</a></nav></header>"
+        "<script>var secretMenu = '메뉴 스크립트 노이즈';</script>"
+        "<style>.hidden { display: none; }</style>"
+        f"{body_html}"
+        "<aside class='related_news'><a href='/r1'>관련기사1</a><a href='/r2'>관련기사2</a></aside>"
+        "<footer>저작권 안내 푸터</footer>"
+        "</body></html>"
+    )
+
+
+# ── 인코딩 디코딩 (UTF-8 / EUC-KR / CP949) ─────────────
+
+def test_UTF8_바이트를_정상_디코딩한다():
+    raw = "<html><body>가나다라 테스트 본문입니다.</body></html>".encode("utf-8")
+    assert "가나다라 테스트 본문입니다." in decode_html_bytes(raw, "text/html; charset=utf-8")
+
+
+def test_EUC_KR_헤더를_CP949로_깨짐없이_디코딩한다():
+    # '믜', '똠'은 표준 euc_kr에는 없지만 cp949(확장 완성형)에는 있는 한글이다
+    text = "<html><body>경남 지역 테스트 문장 믜 똠 확인합니다.</body></html>"
+    raw = text.encode("cp949")
+    decoded = decode_html_bytes(raw, "text/html; charset=euc-kr")
+    assert "경남 지역 테스트 문장 믜 똠 확인합니다." in decoded
+
+
+def test_헤더에_인코딩_없거나_latin1이어도_meta_EUC_KR을_우선한다():
+    text = "<html><head><meta charset='euc-kr'></head><body>한국어 본문 테스트입니다.</body></html>"
+    raw = text.encode("cp949")
+    assert "한국어 본문 테스트입니다." in decode_html_bytes(raw, "text/html")
+    assert "한국어 본문 테스트입니다." in decode_html_bytes(raw, "text/html; charset=ISO-8859-1")
+
+
+def test_인코딩_선언이_전혀_없는_EUC_KR도_자동_복구한다():
+    text = "<html><body>선언 없는 구형 인코딩 테스트 문장입니다.</body></html>"
+    raw = text.encode("cp949")
+    assert "선언 없는 구형 인코딩 테스트 문장입니다." in decode_html_bytes(raw, "")
+
+
+# ── HTML 본문 추출 ─────────────────────────────────
+
+def test_메뉴_스크립트_푸터를_제거하고_article_body만_추출한다():
+    html = _html_page(f"<div class='article_body'><p>{SYNTHETIC_PARAGRAPH}</p></div>")
+    extracted = extract_body_from_html(html)
+    assert "합성 테스트 문장입니다." in extracted
+    assert "메뉴 스크립트 노이즈" not in extracted
+    assert "저작권 안내 푸터" not in extracted
+    assert "관련기사1" not in extracted
+
+
+def test_p태그_없이_br로만_이뤄진_본문도_추출한다():
+    # 민중의소리·KNN·양산웅상신문처럼 <div> 안에 <br>로만 문단을 나누는 구조
+    html = _html_page(
+        "<div class='view_con_left'>"
+        "첫 번째 문장 테스트입니다.<br><br>"
+        "두 번째 문장 테스트입니다.<br>"
+        + SYNTHETIC_PARAGRAPH
+        + "</div>"
+    )
+    extracted = extract_body_from_html(html)
+    assert "첫 번째 문장 테스트입니다." in extracted
+    assert "두 번째 문장 테스트입니다." in extracted
+
+
+def test_form으로_감싼_지자체_보도자료_본문도_추출한다():
+    # 양산시청처럼 <form id="detailForm"> 안에 본문이 들어 있는 eGovFramework 구조
+    html = _html_page(
+        "<form id='detailForm'><div class='bod_view'>"
+        f"<div class='view_cont'>{SYNTHETIC_PARAGRAPH}</div>"
+        "</div></form>"
+    )
+    extracted = extract_body_from_html(html)
+    assert "합성 테스트 문장입니다." in extracted
+
+
+def test_바깥_래퍼보다_안쪽_본문_컨테이너를_우선한다():
+    html = _html_page(
+        "<div id='container' class='article_view'>"
+        "<div class='meta_bar'>입력 2026-12-01</div>"
+        f"<div class='article-text'><p>{SYNTHETIC_PARAGRAPH}</p></div>"
+        "</div>"
+    )
+    extracted = extract_body_from_html(html)
+    assert "합성 테스트 문장입니다." in extracted
+    assert "입력 2026-12-01" not in extracted
+
+
+def test_본문_클래스_없으면_article_태그에서_추출한다():
+    html = _html_page(f"<article><p>{SYNTHETIC_PARAGRAPH}</p></article>")
+    extracted = extract_body_from_html(html)
+    assert "합성 테스트 문장입니다." in extracted
+
+
+def test_JSON_LD_articleBody_대체_추출():
+    html = (
+        "<html><head>"
+        '<script type="application/ld+json">'
+        f'{{"@type": "NewsArticle", "articleBody": "{SYNTHETIC_PARAGRAPH}"}}'
+        "</script></head><body><div id='app'></div></body></html>"
+    )
+    extracted = extract_body_from_html(html)
+    assert "합성 테스트 문장입니다." in extracted
+
+
+def test_본문이_없으면_긴_og_description으로_대체한다():
+    html = (
+        "<html><head>"
+        f"<meta property='og:description' content='&quot;정책&quot; &amp; {SYNTHETIC_PARAGRAPH}'>"
+        "</head><body><div>로딩 중</div></body></html>"
+    )
+    extracted = extract_body_from_html(html)
+    assert '"정책" &' in extracted
+    assert "합성 테스트 문장입니다." in extracted
+
+
+# ── 직접 읽기 HTTP 응답 처리 ─────────────────────────
+
+def test_직접_읽기_HTTP_오류와_비HTML_응답_처리():
+    _, status_404, reason_404 = fetch_body_directly(
+        "https://news.example.com/1",
+        _client(lambda req: httpx.Response(404, text="not found")),
+    )
+    assert status_404 == "error"
+    assert reason_404.startswith("HTTP 404")
+
+    _, status_pdf, reason_pdf = fetch_body_directly(
+        "https://news.example.com/file.pdf",
+        _client(
+            lambda req: httpx.Response(
+                200,
+                content=b"%PDF-1.4",
+                headers={"content-type": "application/pdf"},
+            )
+        ),
+    )
+    assert status_pdf == "error"
+    assert "HTML 아님" in reason_pdf
+
+
+def test_직접_읽기_시간초과와_연결오류():
+    def timeout_handler(req):
+        raise httpx.ReadTimeout("timeout", request=req)
+
+    _, status_t, reason_t = fetch_body_directly(
+        "https://news.example.com/1", _client(timeout_handler)
+    )
+    assert status_t == "error"
+    assert reason_t.startswith("시간초과")
+
+    def conn_handler(req):
+        raise httpx.ConnectError("refused", request=req)
+
+    _, status_c, reason_c = fetch_body_directly(
+        "https://news.example.com/1", _client(conn_handler)
+    )
+    assert status_c == "error"
+    assert reason_c == "연결 오류(ConnectError)"
+
+
+def test_legacy_ssl_매체는_전용_클라이언트를_사용한다():
+    called_legacy = []
+    html = _html_page(f"<div class='view_con_left'>{SYNTHETIC_PARAGRAPH}</div>")
+
+    def normal_handler(req):
+        raise AssertionError("기본 클라이언트로 호출되면 안 됨")
+
+    def legacy_handler(req):
+        called_legacy.append(str(req.url))
+        return httpx.Response(200, text=html, headers={"content-type": "text/html; charset=utf-8"})
+
+    body, status, _ = fetch_body_directly(
+        "https://www.vop.co.kr/A00001.html",
+        _client(normal_handler),
+        legacy_ssl=True,
+        legacy_client=_client(legacy_handler),
+    )
+    assert status == "ok"
+    assert len(called_legacy) == 1
+    assert "합성 테스트 문장입니다." in body
+
+
+# ── Jina 실패 → 직접 읽기 대체 + 빠른 전환(circuit breaker) ──
+
+def test_Jina_401이면_직접_읽기로_대체해_본문을_채우고_500자로_자른다(monkeypatch):
+    monkeypatch.setattr(scrape, "JINA_RATE_LIMIT_SLEEP", 0)
+    monkeypatch.setattr(scrape, "DIRECT_FETCH_SLEEP", 0)
+
+    long_body = "가" * 800
+    html = _html_page(f"<div class='article_body'><p>{long_body}</p></div>")
+    calls = []
+
+    def handler(req):
+        url = str(req.url)
+        calls.append(url)
+        if url.startswith(JINA_BASE_URL):
+            return httpx.Response(401, text='{"name":"AuthenticationRequiredError"}')
+        return httpx.Response(200, text=html, headers={"content-type": "text/html; charset=utf-8"})
+
+    art = _article("경남신문", 1)
+    stats = enrich_articles_with_body([art], _client(handler))
+
+    assert len(calls) == 2
+    assert calls[0].startswith(JINA_BASE_URL)
+    assert calls[1] == art.url
+    assert len(art.summary) == BODY_TRUNCATE_LENGTH
+    assert art.summary == "가" * BODY_TRUNCATE_LENGTH
+    assert stats.attempted == 1
+    assert stats.succeeded == 1
+    assert stats.failed == 0
+    assert stats.jina_failed == 1
+    assert stats.direct_succeeded == 1
+
+
+def test_Jina_401이_연속되면_남은_기사는_바로_직접_읽기로_전환한다(monkeypatch):
+    monkeypatch.setattr(scrape, "JINA_RATE_LIMIT_SLEEP", 0)
+    monkeypatch.setattr(scrape, "DIRECT_FETCH_SLEEP", 0)
+
+    html = _html_page(f"<div class='article_body'><p>{SYNTHETIC_PARAGRAPH}</p></div>")
+    jina_calls = []
+    direct_calls = []
+
+    def handler(req):
+        url = str(req.url)
+        if url.startswith(JINA_BASE_URL):
+            jina_calls.append(url)
+            return httpx.Response(401, text="You have been blocked")
+        direct_calls.append(url)
+        return httpx.Response(200, text=html, headers={"content-type": "text/html; charset=utf-8"})
+
+    articles = [_article("프레시안", i) for i in range(10)]
+    logs: list[str] = []
+    sink_id = logger.add(lambda m: logs.append(str(m)), level="INFO")
+    try:
+        stats = enrich_articles_with_body(articles, _client(handler))
+    finally:
+        logger.remove(sink_id)
+
+    # 임계값(3회)만큼만 Jina를 호출하고 나머지 7건은 Jina를 건너뛴다
+    assert len(jina_calls) == JINA_BLOCK_CIRCUIT_THRESHOLD
+    assert len(direct_calls) == 10
+    assert stats.circuit_opened is True
+    assert stats.attempted == 10
+    assert stats.succeeded == 10
+    assert stats.failed == 0
+    assert stats.jina_succeeded == 0
+    assert stats.jina_failed == JINA_BLOCK_CIRCUIT_THRESHOLD
+    assert stats.direct_succeeded == 10
+    assert all(len(a.summary) >= 80 for a in articles)
+    # 직접 읽기로 모두 성공했으므로 대량 실패 알림은 울리지 않는다
+    assert build_jina_failure_alert(stats, failure_ratio=0.5, min_attempts=10) is None
+    assert any("직접 읽기로 전환" in m for m in logs)
+    assert any("직접읽기 10건" in m for m in logs)
+
+
+def test_Jina_일반_오류가_연속_5회이면_직접_읽기로_전환한다(monkeypatch):
+    monkeypatch.setattr(scrape, "JINA_RATE_LIMIT_SLEEP", 0)
+    monkeypatch.setattr(scrape, "DIRECT_FETCH_SLEEP", 0)
+
+    html = _html_page(f"<div class='news-area'>{SYNTHETIC_PARAGRAPH}</div>")
+    jina_calls = 0
+
+    def handler(req):
+        nonlocal jina_calls
+        if str(req.url).startswith(JINA_BASE_URL):
+            jina_calls += 1
+            raise httpx.ReadTimeout("timeout", request=req)
+        return httpx.Response(200, text=html, headers={"content-type": "text/html; charset=utf-8"})
+
+    articles = [_article("KNN", i) for i in range(8)]
+    stats = enrich_articles_with_body(articles, _client(handler))
+
+    assert jina_calls == JINA_ERROR_CIRCUIT_THRESHOLD
+    assert stats.circuit_opened is True
+    assert stats.succeeded == 8
+    assert stats.failed == 0
+
+
+def test_Jina와_직접읽기_모두_실패해야_최종_실패로_집계하고_알림을_보낸다(monkeypatch):
+    monkeypatch.setattr(scrape, "JINA_RATE_LIMIT_SLEEP", 0)
+    monkeypatch.setattr(scrape, "DIRECT_FETCH_SLEEP", 0)
+
+    def handler(req):
+        url = str(req.url)
+        if url.startswith(JINA_BASE_URL):
+            return httpx.Response(401, text="blocked")
+        # 절반 이상(6건) 직접 읽기 실패, 4건 성공
+        idx = int(url.rsplit("/", 1)[-1])
+        if idx < 6:
+            return httpx.Response(503, text="service unavailable")
+        html = _html_page(f"<div class='article_body'><p>{SYNTHETIC_PARAGRAPH}</p></div>")
+        return httpx.Response(200, text=html, headers={"content-type": "text/html; charset=utf-8"})
+
+    articles = [_article("경남신문", i) for i in range(10)]
+    stats = enrich_articles_with_body(articles, _client(handler))
+
+    assert stats.attempted == 10
+    assert stats.succeeded == 4
+    assert stats.failed == 6
+    assert stats.direct_succeeded == 4
+    assert stats.direct_failed == 6
+    assert stats.reasons["HTTP 503"] == 6
+    assert stats.failed_by_source["경남신문"] == 6
+
+    alert = build_jina_failure_alert(stats, failure_ratio=0.5, min_attempts=10)
+    assert alert is not None
+    assert "6건" in alert
+    assert "HTTP 503 6건" in alert
+    assert "경남신문 6건" in alert
+
+
+def test_직접읽기_200이지만_본문이_비어있으면_최종_실패로_센다(monkeypatch):
+    monkeypatch.setattr(scrape, "JINA_RATE_LIMIT_SLEEP", 0)
+    monkeypatch.setattr(scrape, "DIRECT_FETCH_SLEEP", 0)
+
+    def handler(req):
+        if str(req.url).startswith(JINA_BASE_URL):
+            return httpx.Response(401, text="blocked")
+        return httpx.Response(
+            200,
+            text="<html><body><div>짧은 안내문</div></body></html>",
+            headers={"content-type": "text/html; charset=utf-8"},
+        )
+
+    art = _article("경남신문", 1)
+    stats = enrich_articles_with_body([art], _client(handler))
+    assert art.summary == ""
+    assert stats.failed == 1
+    assert stats.succeeded == 0
+    assert stats.reasons["본문 부족"] == 1
+
+
+# ── 한겨레(fetch_body) 저작권 정책 & skip_jina 연동 ────────
+
+def test_한겨레_직접읽기_대체_성공시_DB에는_본문을_남기지_않는다(monkeypatch, tmp_path):
+    monkeypatch.setattr(scrape, "JINA_RATE_LIMIT_SLEEP", 0)
+    monkeypatch.setattr(scrape, "DIRECT_FETCH_SLEEP", 0)
+
+    html = _html_page(f"<div class='article-text'><p>{SYNTHETIC_PARAGRAPH}</p></div>")
+
+    def handler(req):
+        if str(req.url).startswith(JINA_BASE_URL):
+            return httpx.Response(401, text="blocked")
+        return httpx.Response(200, text=html, headers={"content-type": "text/html; charset=utf-8"})
+
+    hani = Article(
+        title="노동 현안 점검 기사",
+        url="https://www.hani.co.kr/arti/society/100.html",
+        source="한겨레",
+        fetch_body=True,
+    )
+    stats = enrich_rss_articles_with_body([hani], ["노동"], _client(handler))
+
+    assert stats.succeeded == 1
+    assert stats.direct_succeeded == 1
+    assert stats.failed == 0
+    assert "합성 테스트 문장입니다." in hani.summary
+    assert hani.body_fetched is True
+
+    # 저작권 정책: 메모리에서는 분류·요약에 쓰되 DB(seen.db)에는 저장하지 않는다
+    db_path = tmp_path / "seen.db"
+    storage = Storage(db_path)
+    storage.save_articles([hani], briefing_date="2026-12-01")
+    with sqlite3.connect(db_path) as conn:
+        saved = conn.execute(
+            "SELECT summary FROM articles WHERE url = ?", (hani.url,)
+        ).fetchone()[0]
+    assert saved == ""
+
+
+def test_이전단계_차단_전달시_RSS_본문은_Jina를_건너뛰고_직접_읽는다(monkeypatch):
+    monkeypatch.setattr(scrape, "DIRECT_FETCH_SLEEP", 0)
+
+    html = _html_page(f"<div class='article-text'><p>{SYNTHETIC_PARAGRAPH}</p></div>")
+    called_urls = []
+
+    def handler(req):
+        url = str(req.url)
+        called_urls.append(url)
+        if url.startswith(JINA_BASE_URL):
+            raise AssertionError("skip_jina=True일 때 Jina를 호출하면 안 됨")
+        return httpx.Response(200, text=html, headers={"content-type": "text/html; charset=utf-8"})
+
+    hani = Article(
+        title="정의당 정책 발표 기사",
+        url="https://www.hani.co.kr/arti/politics/200.html",
+        source="한겨레",
+        fetch_body=True,
+    )
+    stats = enrich_rss_articles_with_body(
+        [hani], ["정의당"], _client(handler), skip_jina=True
+    )
+
+    assert called_urls == [hani.url]
+    assert stats.circuit_opened is True
+    assert stats.direct_succeeded == 1
+    assert stats.jina_failed == 0
+    assert hani.body_fetched is True
+    assert "합성 테스트 문장입니다." in hani.summary
