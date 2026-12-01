@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import feedparser
 import httpx
@@ -120,8 +120,95 @@ class Article:
             self.url_hash = hashlib.sha256(self.url.encode()).hexdigest()
 
 
-# ── 피드 설정 파일 경로 ─────────────────────────
+# ── 설정 파일 경로 ─────────────────────────
 FEEDS_PATH = Path(__file__).parent.parent / "config" / "feeds.yaml"
+KEYWORDS_PATH = Path(__file__).parent.parent / "config" / "keywords.yaml"
+
+
+def load_collect_exclude_rules(keywords_path: Optional[Path] = None) -> dict:
+    """keywords.yaml에서 비신뢰 수집처 제외 규칙(collect_exclude) 로드
+
+    파일이나 항목이 없으면 빈 딕셔너리를 돌려준다.
+    """
+    path = keywords_path or KEYWORDS_PATH
+    if not path.exists():
+        return {}
+    with open(path, "r", encoding="utf-8") as f:
+        config = yaml.safe_load(f) or {}
+    rules = config.get("collect_exclude")
+    return rules if isinstance(rules, dict) else {}
+
+
+def _is_google_redirect_url(url: str) -> bool:
+    """구글 알리미 등의 리다이렉트 주소(google.com/url?...)인지 확인"""
+    if not url:
+        return False
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    return (host == "google.com" or host.endswith(".google.com")) and parsed.path == "/url"
+
+
+def extract_real_url(url: str) -> str:
+    """구글 리다이렉트 주소(google.com/url?url=...)에서 실제 기사 주소를 꺼낸다.
+
+    구글 리다이렉트 주소가 아니면 원래 주소를 그대로 돌려준다.
+    """
+    if not _is_google_redirect_url(url):
+        return url
+
+    parsed = urlparse(url)
+    qs = parse_qs(parsed.query)
+    targets = qs.get("url") or qs.get("q")
+    if not targets:
+        return url
+
+    target = targets[0].strip()
+    # 이중 인코딩(https%3A%2F%2F...)된 경우 한 번 더 디코딩
+    if not target.startswith(("http://", "https://")):
+        decoded = unquote(target)
+        if decoded.startswith(("http://", "https://")):
+            target = decoded
+    return target
+
+
+def get_collect_exclude_reason(
+    url: str,
+    title: str,
+    rules: dict,
+) -> Optional[str]:
+    """비신뢰 수집처 기사가 제외 대상인지 검사하고 사유를 돌려준다.
+
+    구글 리다이렉트 주소면 실제 기사 주소를 꺼낸 뒤
+    제외 도메인 → 제외 URL 경로 패턴 → 짧은 제목 순으로 확인한다.
+    정상 기사면 None을 돌려준다.
+    """
+    if not rules:
+        return None
+
+    real_url = extract_real_url(url)
+    parsed = urlparse(real_url)
+    host = (parsed.hostname or "").lower()
+    path = unquote(parsed.path or "").lower()
+
+    for domain in rules.get("domains", []):
+        d = str(domain).lower().strip()
+        if not d:
+            continue
+        if host == d or host.endswith("." + d):
+            return f"제외 도메인({d})"
+
+    for pattern in rules.get("url_path_patterns", []):
+        p = str(pattern).lower().strip()
+        if p and p in path:
+            return f"제외 URL 경로({pattern})"
+
+    min_title_length = rules.get("min_title_length", 0)
+    clean_title = (title or "").strip()
+    if isinstance(min_title_length, int) and min_title_length > 0:
+        if len(clean_title) < min_title_length:
+            return f"짧은 제목({len(clean_title)}자)"
+
+    return None
 
 
 def load_feeds(feeds_path: Optional[Path] = None) -> list[dict]:
@@ -178,6 +265,7 @@ def collect_from_feed(
     feed_config: dict,
     hours: int = 24,
     client: Optional[httpx.Client] = None,
+    exclude_rules: Optional[dict] = None,
 ) -> list[Article]:
     """단일 RSS 피드에서 기사 수집
 
@@ -185,6 +273,7 @@ def collect_from_feed(
         feed_config: {"name": "...", "url": "...", "scope": "..."}
         hours: 최근 N시간 이내 기사만 수집
         client: httpx 클라이언트 (재사용)
+        exclude_rules: 비신뢰 수집처 제외 규칙 (미지정 시 keywords.yaml에서 로드)
 
     Returns:
         수집된 Article 리스트
@@ -192,8 +281,11 @@ def collect_from_feed(
     name = feed_config["name"]
     url = feed_config["url"]
     cutoff = datetime.now() - timedelta(hours=hours)
+    is_untrusted = feed_config.get("trusted", True) is False
 
     articles = []
+    excluded_count = 0
+    rules = exclude_rules
 
     try:
         extra_cert_file = _extra_cert_file_for(url)
@@ -260,6 +352,19 @@ def collect_from_feed(
             if pub_date and pub_date < cutoff:
                 continue
 
+            # 비신뢰 수집처(구글 알리미 등) 또는 google.com/url 리다이렉트 주소는
+            # 커뮤니티·SNS·목록/태그 페이지 여부를 실제 주소 기준으로 걸러낸다.
+            if is_untrusted or _is_google_redirect_url(link):
+                if rules is None:
+                    rules = load_collect_exclude_rules()
+                exclude_reason = get_collect_exclude_reason(link, title, rules)
+                if exclude_reason:
+                    excluded_count += 1
+                    logger.debug(
+                        f"[{name}] 수집 제외 ({exclude_reason}): {title[:40]}"
+                    )
+                    continue
+
             article = Article(
                 title=title,
                 url=link,
@@ -270,7 +375,12 @@ def collect_from_feed(
             )
             articles.append(article)
 
-        logger.info(f"[{name}] {len(articles)}건 수집")
+        if excluded_count > 0:
+            logger.info(
+                f"[{name}] {len(articles)}건 수집 (커뮤니티·목록 등 {excluded_count}건 제외)"
+            )
+        else:
+            logger.info(f"[{name}] {len(articles)}건 수집")
 
     except Exception as e:
         # 피드 하나 실패해도 전체 파이프라인은 계속 (graceful degradation)
@@ -279,17 +389,23 @@ def collect_from_feed(
     return articles
 
 
-def collect_all(hours: int = 24, feeds_path: Optional[Path] = None) -> list[Article]:
+def collect_all(
+    hours: int = 24,
+    feeds_path: Optional[Path] = None,
+    keywords_path: Optional[Path] = None,
+) -> list[Article]:
     """모든 피드에서 기사 수집
 
     Args:
         hours: 최근 N시간 이내 기사만
         feeds_path: feeds.yaml 경로 (테스트용)
+        keywords_path: keywords.yaml 경로 (테스트용)
 
     Returns:
         중복 URL 제거된 전체 Article 리스트
     """
     feeds = load_feeds(feeds_path)
+    exclude_rules = load_collect_exclude_rules(keywords_path)
 
     all_articles = []
     with httpx.Client(
@@ -297,7 +413,12 @@ def collect_all(hours: int = 24, feeds_path: Optional[Path] = None) -> list[Arti
         follow_redirects=True,
     ) as client:
         for feed_config in feeds:
-            articles = collect_from_feed(feed_config, hours=hours, client=client)
+            articles = collect_from_feed(
+                feed_config,
+                hours=hours,
+                client=client,
+                exclude_rules=exclude_rules,
+            )
             all_articles.extend(articles)
 
     # URL 기준 중복 제거 (같은 기사가 여러 피드에 나올 수 있음)
