@@ -22,6 +22,9 @@ LOW_CONTENT_SUMMARY = "본문을 가져오지 못했습니다. 원문을 직접 
 # ── 상수 ────────────────────────────────────
 SONNET_MODEL = "claude-sonnet-4-6"
 
+# 요약 응답 최대 토큰 수 (한국어 요약+코멘트가 JSON 중간에 잘리지 않도록 넉넉히 확보)
+MAX_SUMMARY_TOKENS = 1000
+
 # 요약 프롬프트 파일 경로
 PROMPT_PATH = Path(__file__).parent / "prompts" / "summarize.txt"
 
@@ -39,6 +42,33 @@ def _load_prompt() -> str:
     """요약 프롬프트 텍스트 로드"""
     with open(PROMPT_PATH, "r", encoding="utf-8") as f:
         return f.read()
+
+
+def _parse_summary_json(raw_text: str) -> dict:
+    """AI 응답 텍스트에서 JSON 객체({...})를 안정적으로 꺼내 파싱한다.
+
+    ```json 코드 블록이나 앞뒤 설명 문구가 섞여 있어도
+    가장 바깥쪽 중괄호({...}) 구간을 찾아 JSON으로 해석한다.
+    """
+    text = raw_text.strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        # 앞뒤에 불필요한 안내 문구가 붙은 경우 첫 '{' ~ 마지막 '}' 구간을 꺼내 재시도
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            data = json.loads(text[start : end + 1])
+        else:
+            raise
+
+    if not isinstance(data, dict):
+        raise json.JSONDecodeError("JSON 객체가 아닙니다", text, 0)
+
+    return data
 
 
 def summarize_article(
@@ -84,21 +114,29 @@ def summarize_article(
         content=content,
     )
 
+    tokens_in = 0
+    tokens_out = 0
+    stop_reason: Optional[str] = None
+
     try:
         response = client.messages.create(
             model=SONNET_MODEL,
-            max_tokens=500,
+            max_tokens=MAX_SUMMARY_TOKENS,
             messages=[{"role": "user", "content": prompt}],
         )
 
         tokens_in = response.usage.input_tokens
         tokens_out = response.usage.output_tokens
+        stop_reason = getattr(response, "stop_reason", None)
 
-        # JSON 파싱 (```json 코드 블록 제거)
-        text = response.content[0].text.strip()
-        if text.startswith("```"):
-            text = text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-        result = json.loads(text)
+        raw_text = response.content[0].text if response.content else ""
+        result = _parse_summary_json(raw_text)
+
+        if stop_reason == "max_tokens":
+            logger.warning(
+                f"요약 응답이 길이 한도({MAX_SUMMARY_TOKENS} 토큰)에 도달했습니다 "
+                f"[{article.title[:30]}] (출력 토큰: {tokens_out})"
+            )
 
         return {
             "summary": result.get("summary", ""),
@@ -108,8 +146,20 @@ def summarize_article(
         }
 
     except json.JSONDecodeError as e:
-        logger.warning(f"요약 JSON 파싱 실패 [{article.title[:30]}]: {e}")
-        return {"summary": "", "comment": "", "tokens_in": 0, "tokens_out": 0}
+        if stop_reason == "max_tokens":
+            reason = f"응답 길이 한도({MAX_SUMMARY_TOKENS} 토큰) 초과로 중간 잘림"
+        else:
+            reason = f"JSON 형식 오류({e})"
+        logger.warning(
+            f"요약 JSON 파싱 실패 [{article.title[:30]}]: {reason} "
+            f"(stop_reason={stop_reason}, 출력 토큰={tokens_out})"
+        )
+        return {
+            "summary": "",
+            "comment": "",
+            "tokens_in": tokens_in,
+            "tokens_out": tokens_out,
+        }
     except anthropic.APIError as e:
         logger.error(f"Sonnet API 오류 [{article.title[:30]}]: {e}")
         return {"summary": "", "comment": "", "tokens_in": 0, "tokens_out": 0}
