@@ -37,7 +37,11 @@ class MatchedStatement:
 MIN_MATCH_SCORE = 40
 
 # jarchive 호출 제한 시간 (초)
-REQUEST_TIMEOUT = 10
+# Vercel 서버가 잠에서 깨어나는 첫 응답(콜드 스타트)에 12~13초 이상 걸려 25초로 여유를 둔다
+REQUEST_TIMEOUT = 25
+
+# 시간초과(TimeoutException) 시 재시도 횟수 (최대 1회)
+MAX_TIMEOUT_RETRIES = 1
 
 
 def search_statements(
@@ -65,12 +69,23 @@ def search_statements(
     if topic:
         params["topic"] = topic
 
-    try:
-        resp = httpx.get(url, params=params, timeout=REQUEST_TIMEOUT)
-        resp.raise_for_status()
-    except httpx.HTTPError as e:
-        raise JarchiveUnavailable(f"jarchive 접속 실패: {e}") from e
+    resp = None
+    for attempt in range(MAX_TIMEOUT_RETRIES + 1):
+        try:
+            resp = httpx.get(url, params=params, timeout=REQUEST_TIMEOUT)
+            resp.raise_for_status()
+            break
+        except httpx.TimeoutException as e:
+            if attempt < MAX_TIMEOUT_RETRIES:
+                logger.warning(
+                    f"jarchive 응답 시간초과({REQUEST_TIMEOUT}초) — 1회 재시도 ({query[:30]})"
+                )
+                continue
+            raise JarchiveUnavailable(f"jarchive 접속 실패(재시도 후 시간초과): {e}") from e
+        except httpx.HTTPError as e:
+            raise JarchiveUnavailable(f"jarchive 접속 실패: {e}") from e
 
+    assert resp is not None
     data = resp.json()
     if not data.get("success"):
         raise JarchiveUnavailable(f"jarchive 응답 오류: {data.get('error', '알 수 없음')}")

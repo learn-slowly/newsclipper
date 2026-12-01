@@ -1,25 +1,57 @@
-"""비용 안전장치 테스트
+"""요약 모듈 테스트
 
-월 $30 한도 초과 시 요약 기준이 4→5점으로 올라가는 장치를 검증한다.
-2026-08-11 발견: 기존에 올리는 값(4)과 원래 값(4)이 같아 고장 나 있었음.
-이 테스트는 같은 고장이 재발하면 잡아준다.
+1. 비용 안전장치: 월 $30 한도 초과 시 요약 기준이 4→5점으로 올라가는 장치 검증.
+2. 응답 파싱·토큰 한도: max_tokens=1000 적용, 앞뒤 문구가 섞인 JSON 추출,
+   중간 잘림(stop_reason == "max_tokens") 및 파싱 실패 시 한국어 경고 로그 검증.
+실제 Claude API는 호출하지 않고 모킹한다.
 """
 
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from loguru import logger
 
 from src.collect import Article
-from src.summarize import summarize_articles
+from src.summarize import (
+    MAX_SUMMARY_TOKENS,
+    _parse_summary_json,
+    summarize_article,
+    summarize_articles,
+)
 
 
 def _make_article(importance: int) -> Article:
     """테스트용 기사 생성"""
-    a = Article.__new__(Article)
-    a.title = f"테스트 기사 (중요도 {importance})"
+    a = Article(
+        title=f"테스트 기사 (중요도 {importance})",
+        url=f"https://example.com/news/{importance}",
+        source="경남도민일보",
+        summary="경남 노동자 파업 관련 충분한 길이의 본문 요약 내용입니다. " * 3,
+    )
     a.importance = importance
-    a.content = "테스트 본문"
-    a.ai_summary = ""
-    a.ai_comment = ""
+    a.category = "labor"
+    a.scope = "gyeongnam"
     return a
+
+
+def _make_mock_client(
+    text: str,
+    stop_reason: str = "end_turn",
+    input_tokens: int = 300,
+    output_tokens: int = 200,
+) -> MagicMock:
+    """가짜 Anthropic 클라이언트 생성"""
+    response = SimpleNamespace(
+        content=[SimpleNamespace(text=text)],
+        usage=SimpleNamespace(input_tokens=input_tokens, output_tokens=output_tokens),
+        stop_reason=stop_reason,
+    )
+    client = MagicMock()
+    client.messages.create.return_value = response
+    return client
+
+
+_SIMPLE_PROMPT = "제목: {title}\n출처: {source}\n분류: {category}/{scope}\n내용: {content}"
 
 
 _MOCK_RESULT = {
@@ -52,3 +84,83 @@ def test_한도_도달해도_5점_기사는_요약(mock_summarize):
     art = _make_article(importance=5)
     summarize_articles([art], "fake-key", monthly_cost=30.00)
     assert mock_summarize.called
+
+
+def test_요약_호출시_max_tokens_1000_전달():
+    """Claude 호출 시 MAX_SUMMARY_TOKENS(1000)를 전달한다"""
+    assert MAX_SUMMARY_TOKENS == 1000
+    client = _make_mock_client('{"summary": "핵심 요약입니다.", "comment": "도당 관점입니다."}')
+    art = _make_article(importance=5)
+
+    result = summarize_article(art, client, prompt_template=_SIMPLE_PROMPT)
+
+    assert client.messages.create.call_args.kwargs["max_tokens"] == 1000
+    assert result["summary"] == "핵심 요약입니다."
+    assert result["comment"] == "도당 관점입니다."
+    assert result["tokens_in"] == 300
+    assert result["tokens_out"] == 200
+
+
+def test_코드블록과_앞뒤_문구가_섞인_JSON_추출():
+    """```json 블록이나 앞뒤 안내 문구가 붙어도 JSON 객체를 안정적으로 꺼낸다"""
+    fenced = '```json\n{"summary": "요약1", "comment": "코멘트1"}\n```'
+    assert _parse_summary_json(fenced) == {"summary": "요약1", "comment": "코멘트1"}
+
+    wrapped = '다음은 기사 요약입니다.\n{"summary": "요약2", "comment": "코멘트2"}\n참고 바랍니다.'
+    assert _parse_summary_json(wrapped) == {"summary": "요약2", "comment": "코멘트2"}
+
+
+def test_토큰한도_초과로_중간잘림시_원인_로그_기록():
+    """stop_reason이 max_tokens이고 JSON이 잘리면 원인을 한국어 경고로 남긴다"""
+    truncated = '{"summary": "길게 쓰다가 중간에 잘린 문자열'
+    client = _make_mock_client(truncated, stop_reason="max_tokens", output_tokens=1000)
+    art = _make_article(importance=5)
+
+    logs: list[str] = []
+    sink_id = logger.add(logs.append, level="WARNING")
+    try:
+        result = summarize_article(art, client, prompt_template=_SIMPLE_PROMPT)
+    finally:
+        logger.remove(sink_id)
+
+    assert result["summary"] == ""
+    assert result["comment"] == ""
+    assert result["tokens_out"] == 1000
+    assert any("길이 한도" in msg and "잘림" in msg for msg in logs)
+
+
+def test_일반_JSON_파싱실패시_원인_로그_기록():
+    """길이 한도 초과가 아닌 JSON 오류도 한국어 경고 로그를 남긴다"""
+    client = _make_mock_client("JSON이 아닌 일반 텍스트", stop_reason="end_turn")
+    art = _make_article(importance=5)
+
+    logs: list[str] = []
+    sink_id = logger.add(logs.append, level="WARNING")
+    try:
+        result = summarize_article(art, client, prompt_template=_SIMPLE_PROMPT)
+    finally:
+        logger.remove(sink_id)
+
+    assert result["summary"] == ""
+    assert result["comment"] == ""
+    assert any("JSON 형식 오류" in msg for msg in logs)
+
+
+def test_토큰한도_도달했지만_JSON_성공시에도_경고_로그():
+    """stop_reason이 max_tokens이면 파싱에 성공해도 한도 도달 경고를 남긴다"""
+    client = _make_mock_client(
+        '{"summary": "요약", "comment": "코멘트"}',
+        stop_reason="max_tokens",
+        output_tokens=1000,
+    )
+    art = _make_article(importance=5)
+
+    logs: list[str] = []
+    sink_id = logger.add(logs.append, level="WARNING")
+    try:
+        result = summarize_article(art, client, prompt_template=_SIMPLE_PROMPT)
+    finally:
+        logger.remove(sink_id)
+
+    assert result["summary"] == "요약"
+    assert any("길이 한도" in msg for msg in logs)

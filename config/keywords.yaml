@@ -294,3 +294,36 @@ urgent_keywords:
   - 비상선포
   - 구속영장
   - 탄핵
+
+# ── 비신뢰 수집처 제외 규칙 (2026-12-01) ─────────────────
+# 구글 알리미(trusted: false)나 google.com/url 리다이렉트 주소에서
+# 온라인 커뮤니티 글·SNS·개인 블로그·기사 목록/태그 페이지가 기사처럼 들어오는 것을 막는다.
+# 코드 수정 없이 이 설정만 고쳐서 제외 대상을 추가·해제할 수 있다.
+collect_exclude:
+  # 제외 도메인 (하위 도메인 포함 — 예: m.fmkorea.com, gall.dcinside.com)
+  domains:
+    - fmkorea.com
+    - damoang.net
+    - clien.net
+    - dcinside.com
+    - theqoo.net
+    - bobaedream.co.kr
+    - ruliweb.com
+    - ppomppu.co.kr
+    - instiz.net
+    - teamblind.com
+    - ddanzi.com
+    - x.com
+    - twitter.com
+    - brunch.co.kr
+    - tistory.com
+    - blog.naver.com
+  # 기사가 아닌 목록·태그 페이지 URL 경로 패턴 (대소문자 구분 없이 경로에 포함되면 제외)
+  url_path_patterns:
+    - /tag/
+    - /tags/
+    - /newsList
+    - /articleList
+    - /sections.php
+  # 비신뢰 수집처에서 이 글자 수 미만인 비정상 짧은 제목(매체명 단독 목록 페이지 등) 제외
+  min_title_length: 5
