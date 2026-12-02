@@ -28,6 +28,7 @@ from src.collect import (
     _legacy_ssl_context,
     is_google_news_article_url,
     resolve_google_news_url,
+    unescape_html_repeatedly,
 )
 
 
@@ -43,6 +44,30 @@ BROWSER_UA = (
 
 # HTML 태그 제거용
 TAG_RE = re.compile(r"<[^>]+>")
+
+# 경남신문 기사 카드 내부의 제목 요소 패턴 (본문 리드문·부제를 제외한 제목 태그만 추출)
+# 1) class="title" 또는 id="..._title" (subtitle/subtitle1/title-group 제외)
+# 2) id/class="headline_mid_div_3rd" (중단 헤드라인 제목; 4th가 리드문)
+# 3) id/class="headline_bottom_left_div_1st" (하단 좌측 헤드라인 제목; 2st_detail이 리드문)
+KNNEWS_TITLE_PATTERNS = (
+    re.compile(
+        r'<(p|div|h[1-6]|span)\b[^>]*\b(?:class|id)="(?:[^"]*[\s_-])?title(?=["\s])[^"]*"[^>]*>(.*?)</\1>',
+        re.DOTALL | re.IGNORECASE,
+    ),
+    re.compile(
+        r'<div\b[^>]*\b(?:id|class)="[^"]*headline_mid_div_3rd[^"]*"[^>]*>(.*?)</div>',
+        re.DOTALL | re.IGNORECASE,
+    ),
+    re.compile(
+        r'<div\b[^>]*\b(?:id|class)="[^"]*headline_bottom_left_div_1st[^"]*"[^>]*>(.*?)</div>',
+        re.DOTALL | re.IGNORECASE,
+    ),
+)
+# 경남신문 카드에 새 레이아웃이 생겨 제목 패턴에 안 걸려도 리드문 조각을 걷어내는 안전망
+KNNEWS_LEAD_STRIP_RE = re.compile(
+    r'<(p|div|span)\b[^>]*\b(?:class|id)="[^"]*(?:content|detail|_sub|headline_mid_div_4th)[^"]*"[^>]*>.*?</\1>',
+    re.DOTALL | re.IGNORECASE,
+)
 
 # MBC경남 NewsViewFunc(ID) 패턴
 MBC_ID_RE = re.compile(r"NewsViewFunc\((\d+)\)")
@@ -124,11 +149,25 @@ class JinaFetchStats:
 
 
 def _clean_title(text: str) -> str:
-    """기사 제목 정제: HTML 태그·엔티티 제거, 공백 정리"""
-    text = TAG_RE.sub("", text)           # HTML 태그 제거
-    text = html.unescape(text)            # &apos; &quot; &nbsp; &amp; 등 디코딩
-    text = re.sub(r"\s+", " ", text)      # 연속 공백·줄바꿈 → 공백 1개
+    """기사 제목 정제: HTML 태그·이중 인코딩 엔티티 제거, 공백 정리"""
+    text = TAG_RE.sub("", text)            # HTML 태그 제거
+    text = unescape_html_repeatedly(text)  # &amp;#34; 같은 이중 인코딩 엔티티까지 복원
+    text = re.sub(r"\s+", " ", text)       # 연속 공백·줄바꿈 → 공백 1개
     return text.strip()
+
+
+def _extract_knnews_title(inner_html: str) -> str:
+    """경남신문 기사 <a> 태그 내부에서 리드문을 제외하고 제목 요소만 추출한다."""
+    for pattern in KNNEWS_TITLE_PATTERNS:
+        match = pattern.search(inner_html)
+        if match:
+            raw_title = match.group(match.lastindex)
+            cleaned = _clean_title(raw_title)
+            if cleaned:
+                return cleaned
+
+    stripped = KNNEWS_LEAD_STRIP_RE.sub("", inner_html)
+    return _clean_title(stripped)
 
 
 def load_scrape_config(config_path: Optional[Path] = None) -> list[dict]:
@@ -208,9 +247,10 @@ def _extract_links_from_html(html_text: str, source_config: dict) -> list[dict]:
 
     elif name == "경남신문":
         # 상대경로: href="../news/articleView.php?idxno=1539710&gubun="
+        # 카드형 링크 안에는 제목 외에 본문 리드문이 함께 들어 있으므로 제목 요소만 꺼낸다.
         pattern = r'<a\s+[^>]*href="(?:\.\.)?(/news/articleView\.php\?idxno=\d+[^"]*)"[^>]*>(.*?)</a>'
-        for path, title in re.findall(pattern, html_text, re.DOTALL):
-            title = _clean_title(title)
+        for path, inner in re.findall(pattern, html_text, re.DOTALL):
+            title = _extract_knnews_title(inner)
             if not title or len(title) < 5:
                 continue
             url = urljoin(base_url, path)

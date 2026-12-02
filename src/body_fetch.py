@@ -20,6 +20,7 @@ from src.collect import (
     _extra_cert_file_for,
     _legacy_ssl_context,
     _ssl_context_with_intermediate,
+    unescape_html_repeatedly,
 )
 
 
@@ -341,7 +342,7 @@ def _extract_meta_description(html_text: str) -> str:
             for name, v1, v2 in ATTR_RE.findall(tag_str)
         }
         key = (attrs.get("property") or attrs.get("name") or "").lower()
-        content = html.unescape(attrs.get("content", ""))
+        content = unescape_html_repeatedly(attrs.get("content", ""))
         if key in ("og:description", "twitter:description", "description") and content:
             candidates[key] = _clean_extracted_text(content)
 

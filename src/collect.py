@@ -500,12 +500,28 @@ def _parse_date(entry) -> Optional[datetime]:
     return None
 
 
+# 이중·삼중 인코딩된 HTML 엔티티(&amp;#34; 등) 최대 복원 반복 횟수
+HTML_UNESCAPE_MAX_ROUNDS = 3
+
+
+def unescape_html_repeatedly(
+    text: str,
+    max_rounds: int = HTML_UNESCAPE_MAX_ROUNDS,
+) -> str:
+    """이중·삼중 인코딩된 HTML 엔티티가 더 이상 변하지 않을 때까지 복원한다."""
+    for _ in range(max_rounds):
+        unescaped = html.unescape(text)
+        if unescaped == text:
+            break
+        text = unescaped
+    return text
+
+
 def _clean_html(text: str) -> str:
-    """HTML 태그·엔티티 제거, 공백 정리"""
-    import html
-    text = re.sub(r"<[^>]+>", "", text)   # 태그 제거
-    text = html.unescape(text)            # &apos; &quot; &nbsp; 등 디코딩
-    text = re.sub(r"\s+", " ", text)      # 연속 공백 정리
+    """HTML 태그·이중 인코딩 엔티티 제거, 공백 정리"""
+    text = re.sub(r"<[^>]+>", "", text)     # 태그 제거
+    text = unescape_html_repeatedly(text)   # &amp;#34; 등 이중 인코딩 엔티티까지 디코딩
+    text = re.sub(r"\s+", " ", text)        # 연속 공백 정리
     return text.strip()
 
 
