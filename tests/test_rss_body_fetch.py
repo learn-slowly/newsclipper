@@ -8,6 +8,8 @@ RSS 매체 본문 가져오기 (feeds.yaml의 fetch_body 스위치) 테스트
 """
 
 import asyncio
+import base64
+import json
 import sqlite3
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
@@ -16,7 +18,13 @@ import httpx
 import yaml
 
 import src.main as main_module
-from src.collect import FEEDS_PATH, Article, collect_from_feed
+from src.collect import (
+    FEEDS_PATH,
+    Article,
+    collect_from_feed,
+    is_google_news_article_url,
+    resolve_google_news_url,
+)
 from src.scrape import (
     JinaFetchStats,
     enrich_rss_articles_with_body,
@@ -73,7 +81,7 @@ def test_스위치가_없으면_꺼져_있다():
     assert articles[0].fetch_body is False
 
 
-def test_실제_설정은_한겨레만_켜져_있다():
+def test_실제_설정은_한겨레와_구글뉴스경남도만_켜져_있다():
     with open(FEEDS_PATH, encoding="utf-8") as f:
         config = yaml.safe_load(f)
     on = [
@@ -81,7 +89,7 @@ def test_실제_설정은_한겨레만_켜져_있다():
         for feeds in config.values() if isinstance(feeds, list)
         for feed in feeds if feed.get("fetch_body")
     ]
-    assert on == ["한겨레"]
+    assert set(on) == {"한겨레", "구글뉴스-경남도"}
 
 
 # ── 대상 고르기 ─────────────────────────────────
@@ -204,3 +212,137 @@ def test_실패가_적으면_알리지_않는다(monkeypatch):
     asyncio.run(main_module.notify_jina_failures(stats, "token", "admin"))
 
     sent.assert_not_awaited()
+
+
+# ── 구글 뉴스 중계 주소 해석 + 본문 가져오기 ──────────────────
+
+
+def _encode_legacy_gnews_token(target_url: str) -> str:
+    raw = target_url.encode("utf-8")
+    if len(raw) < 0x80:
+        length_bytes = bytes([len(raw)])
+    else:
+        length_bytes = bytes([(len(raw) & 0x7F) | 0x80, len(raw) >> 7])
+    payload = b"\x08\x13\x22" + length_bytes + raw + b"\xd2\x01\x00"
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def test_구글뉴스_중계주소_판별():
+    assert is_google_news_article_url("https://news.google.com/rss/articles/CBMiTEST?oc=5") is True
+    assert is_google_news_article_url("https://news.google.com/articles/CBMiTEST") is True
+    assert is_google_news_article_url("https://news.google.com/read/CBMiTEST") is True
+    assert is_google_news_article_url("https://news.google.com/rss/search?q=test") is False
+    assert is_google_news_article_url("https://www.idomin.com/news/12345") is False
+
+
+def test_구글뉴스_구형_base64_주소는_네트워크_없이_해석():
+    real_url = "https://www.idomin.com/news/articleView.php?idxno=999999"
+    token = _encode_legacy_gnews_token(real_url)
+    gnews_url = f"https://news.google.com/rss/articles/{token}?oc=5"
+
+    def fail_if_called(req):
+        raise AssertionError("구형 토큰은 네트워크 요청 없이 해석되어야 함")
+
+    resolved = resolve_google_news_url(gnews_url, client=_client(fail_if_called))
+    assert resolved == real_url
+
+
+def test_구글뉴스_최신_batchexecute_해석_및_본문_추출(monkeypatch):
+    monkeypatch.setattr("src.scrape.time.sleep", lambda s: None)
+    gnews_url = "https://news.google.com/rss/articles/CBMiX0FVX3lxTE9uTestToken?oc=5"
+    real_url = "https://www.idomin.com/news/articleView.php?idxno=123456"
+    article = Article(
+        title="경남도, 노동자 산재 예방 종합대책 발표",
+        url=gnews_url,
+        source="구글뉴스-경남도",
+        summary="경남도, 노동자 산재 예방 종합대책 발표 경남도민일보",
+        fetch_body=True,
+    )
+    original_hash = article.url_hash
+    calls = []
+
+    def handler(req: httpx.Request):
+        url_str = str(req.url)
+        calls.append((req.method, url_str))
+        if "news.google.com/rss/articles/" in url_str:
+            html_page = (
+                '<c-wiz data-n-a-sg="TEST_SIG_123" data-n-a-ts="1796190000"></c-wiz>'
+            )
+            return httpx.Response(200, text=html_page)
+        if "news.google.com/_/DotsSplashUi/data/batchexecute" in url_str:
+            inner = json.dumps(["garturlres", real_url, 1])
+            line = json.dumps([["wrb.fr", "Fbv4je", inner, None, None, None, "generic"]])
+            return httpx.Response(200, text=f")]}}'\n\n123\n{line}\n")
+        if url_str.startswith("https://r.jina.ai/"):
+            # Jina 실패 → 직접 읽기 대체 경로까지 함께 검증
+            return httpx.Response(403, text="blocked")
+        if url_str == real_url:
+            body_html = (
+                "<html><body><article><p>"
+                + "경상남도가 도내 제조업 사업장의 산업재해 예방을 위해 안전 점검을 대폭 확대한다고 밝혔다. " * 6
+                + "</p></article></body></html>"
+            )
+            return httpx.Response(
+                200,
+                content=body_html.encode("utf-8"),
+                headers={"content-type": "text/html; charset=utf-8"},
+            )
+        raise AssertionError(f"예상치 못한 요청: {url_str}")
+
+    stats = enrich_rss_articles_with_body([article], KEYWORDS, _client(handler))
+
+    assert article.url == real_url
+    # 기존 중계 주소 기준 url_hash가 유지되어야 다음 실행에서 seen 중복 제거가 작동한다
+    assert article.url_hash == original_hash
+    assert len(article.summary) >= 80
+    assert len(article.summary) <= 500
+    assert article.body_fetched is True
+    assert stats.attempted == 1
+    assert stats.succeeded == 1
+    assert stats.direct_succeeded == 1
+    assert stats.failed == 0
+
+
+def test_구글뉴스_원문_해석_실패해도_예외없이_안전_통과(monkeypatch):
+    monkeypatch.setattr("src.scrape.time.sleep", lambda s: None)
+    gnews_url = "https://news.google.com/rss/articles/CBMiX0FVX3lxTE9uBroken?oc=5"
+    article = Article(
+        title="경남도, 노동 정책 브리핑",
+        url=gnews_url,
+        source="구글뉴스-경남도",
+        summary="경남도, 노동 정책 브리핑 부산일보",
+        fetch_body=True,
+    )
+
+    def handler(req: httpx.Request):
+        return httpx.Response(503, text="service unavailable")
+
+    stats = enrich_rss_articles_with_body([article], KEYWORDS, _client(handler))
+
+    # 예외 없이 넘어가며 원래 URL·요약 유지, body_fetched=False
+    assert article.url == gnews_url
+    assert article.summary == "경남도, 노동 정책 브리핑 부산일보"
+    assert article.body_fetched is False
+    assert stats.attempted == 1
+    assert stats.failed == 1
+    assert stats.reasons["구글뉴스 주소 해석 실패"] == 1
+    assert stats.failed_by_source["구글뉴스-경남도"] == 1
+
+
+def test_구글뉴스_본문_가져온_기사는_DB에_summary를_저장하지_않는다(tmp_path):
+    db_path = tmp_path / "seen.db"
+    storage = Storage(db_path)
+
+    gnews_article = Article(
+        title="경남도, 노동 대책 발표",
+        url="https://www.idomin.com/news/articleView.php?idxno=123456",
+        source="구글뉴스-경남도",
+        summary="가져온 본문 앞부분 " * 20,
+        fetch_body=True,
+        body_fetched=True,
+    )
+    storage.save_articles([gnews_article], briefing_date="2026-12-02")
+
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute("SELECT summary FROM articles").fetchone()
+    assert row == ("",)

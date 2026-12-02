@@ -23,7 +23,12 @@ from loguru import logger
 
 from src import MIN_CONTENT_LENGTH
 from src.body_fetch import fetch_body_directly
-from src.collect import Article, _legacy_ssl_context
+from src.collect import (
+    Article,
+    _legacy_ssl_context,
+    is_google_news_article_url,
+    resolve_google_news_url,
+)
 
 
 # ── 설정 ─────────────────────────────────────
@@ -676,13 +681,33 @@ def enrich_articles_with_body(
 
     for i, article in enumerate(articles):
         title_short = article.title[:30]
+        is_gnews = is_google_news_article_url(article.url)
 
         # 이미 목록에서 충분한 요약문이 추출된 경우 본문 조회 생략 (창원시청, 경남교육청 등)
-        if article.summary and len(article.summary) >= MIN_CONTENT_LENGTH:
+        # 단, 구글 뉴스 중계 주소는 RSS 소개글이 제목+언론사명뿐이므로 원문 URL 해석 후 본문을 가져온다.
+        if not is_gnews and article.summary and len(article.summary) >= MIN_CONTENT_LENGTH:
             logger.debug(f"[본문] 이미 요약문 있음 (생략): {title_short}")
             continue
 
-        # YouTube URL 스킵 (KBS경남 채널)
+        # 구글 뉴스 중계 주소(news.google.com/rss/articles/...)면 실제 원문 기사 URL을 먼저 해석한다.
+        # url_hash는 기존 중계 주소 기준을 유지해 다음 실행에서도 seen DB 중복 제거가 그대로 작동하게 한다.
+        if is_gnews:
+            resolved_url = resolve_google_news_url(article.url, client)
+            if not resolved_url:
+                stats.attempted += 1
+                stats.failed += 1
+                stats.reasons["구글뉴스 주소 해석 실패"] += 1
+                stats.failed_by_source[article.source] += 1
+                logger.warning(
+                    f"[구글뉴스] ✗ 원문 주소 해석 실패 (건너뜀) | {article.source} | {title_short}"
+                )
+                continue
+            article.url = resolved_url
+            logger.info(
+                f"[구글뉴스] ✓ 원문 주소 해석 완료 | {article.source} | {title_short}"
+            )
+
+        # YouTube URL 스킵 (KBS경남 채널 또는 유튜브로 연결된 구글뉴스)
         if "youtube.com/watch" in article.url or "youtu.be/" in article.url:
             logger.debug(f"[본문] YouTube URL 스킵: {title_short}")
             continue
@@ -807,8 +832,9 @@ def select_rss_body_targets(
     """RSS 기사 중 본문을 가져올 대상 고르기
 
     세 조건을 모두 만족해야 대상이 된다 (실행 시간·저작권 부담을 줄이려고 최소한만):
-    1. feeds.yaml에서 fetch_body: true 인 매체 (현재 한겨레만)
-    2. RSS 소개글이 비었거나 너무 짧음 (MIN_CONTENT_LENGTH 미만)
+    1. feeds.yaml에서 fetch_body: true 인 매체(한겨레·구글뉴스-경남도)이거나
+       구글 뉴스 중계 기사 주소(news.google.com/rss/articles/...)인 경우
+    2. RSS 소개글이 비었거나 너무 짧음 (MIN_CONTENT_LENGTH 미만) 또는 구글 뉴스 중계 주소
     3. 제목에 사전 필터 키워드(keywords.yaml의 prefilter_keywords)가 하나라도 있음
        — 한겨레는 신뢰 매체라 사전 필터를 무조건 통과하므로, 여기서 한 번 더 거른다.
     """
@@ -816,8 +842,11 @@ def select_rss_body_targets(
         return []
     return [
         a for a in articles
-        if a.fetch_body
-        and len(a.summary or "") < MIN_CONTENT_LENGTH
+        if (a.fetch_body or is_google_news_article_url(a.url))
+        and (
+            len(a.summary or "") < MIN_CONTENT_LENGTH
+            or is_google_news_article_url(a.url)
+        )
         and any(kw in a.title for kw in keywords)
     ]
 
