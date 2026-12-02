@@ -14,7 +14,8 @@ from difflib import SequenceMatcher
 
 from loguru import logger
 
-from src.collect import Article
+from src import MIN_CONTENT_LENGTH
+from src.collect import Article, is_google_news_article_url
 
 
 # 같은 사건으로 묶는 제목 유사도 임계값
@@ -271,14 +272,20 @@ def build_sections(
             if region is None and _matches_topic_section(a, category, scope_filter)
         ]
         if matched:
-            matched.sort(key=lambda a: a.importance, reverse=True)
+            matched.sort(
+                key=lambda a: (a.importance, _has_sufficient_content(a)),
+                reverse=True,
+            )
             per_section[number] = _group_similar(matched)
 
     if sigun_on:
         for region in regions:
             matched = [a for a, r in placed if r == region]
             if matched:
-                matched.sort(key=lambda a: a.importance, reverse=True)
+                matched.sort(
+                    key=lambda a: (a.importance, _has_sufficient_content(a)),
+                    reverse=True,
+                )
                 per_section[(SIGUN_SECTION_NUMBER, region)] = _group_similar(matched)
 
     # 5. 분량 제한
@@ -359,7 +366,7 @@ def _cap_groups(
     # 로그용: 일반 섹션의 실제 최소 보장
     effective_min = min(min_per_section, max_per_section)
 
-    _sort_key = lambda g: (g.primary.importance, len(g.related))
+    _sort_key = lambda g: (max(a.importance for a in g.all_articles), len(g.related))
 
     # 각 섹션을 중요도 내림차순 큐로 준비
     queues: dict = {
@@ -432,6 +439,44 @@ def _cap_groups(
     )
     return kept
 
+def _is_no_body_source_url(url: str) -> bool:
+    """본문을 직접 얻을 수 없는 영상·미해석 구글뉴스 중계 주소인지 확인한다."""
+    lowered = (url or "").lower()
+    return (
+        "youtube.com/watch" in lowered
+        or "youtu.be/" in lowered
+        or is_google_news_article_url(url)
+    )
+
+
+def _has_sufficient_content(article: Article) -> bool:
+    """AI 요약이 가능할 만큼 본문(요약문)이 충분한 기사인지 판정한다.
+
+    - low_content(본문 미확인) 플래그가 켜져 있으면 부족으로 본다.
+    - 유튜브 영상이나 원문 해석이 안 된 구글뉴스 중계 주소는 본문 부족으로 본다.
+    - 요약문(summary) 길이가 MIN_CONTENT_LENGTH(80자) 이상이어야 충분한 본문으로 본다.
+    """
+    if getattr(article, "low_content", False):
+        return False
+    if _is_no_body_source_url(article.url) and not getattr(article, "body_fetched", False):
+        return False
+    return len((article.summary or "").strip()) >= MIN_CONTENT_LENGTH
+
+
+def _primary_sort_key(article: Article) -> tuple[bool, int, int]:
+    """같은 사건 묶음에서 대표 기사(primary)를 고르는 우선순위 키
+
+    1. 본문이 충분한 기사를 본문 없는 기사보다 먼저 고른다 (요약 없음 방지)
+    2. 본문 확보 여부가 같으면 중요도가 높은 기사를 우선한다
+    3. 중요도까지 같으면 요약문이 더 긴 기사를 우선한다
+    """
+    return (
+        _has_sufficient_content(article),
+        article.importance,
+        len((article.summary or "").strip()),
+    )
+
+
 def _is_same_issue(a: Article, b: Article) -> bool:
     """두 기사가 같은 사건을 다루는지 판단 (제목 유사도만 사용)
 
@@ -444,8 +489,9 @@ def _is_same_issue(a: Article, b: Article) -> bool:
 def _group_similar(articles: list[Article]) -> list[ArticleGroup]:
     """같은 이슈를 다룬 기사를 그룹으로 묶기
 
-    중요도 높은 순으로 이미 정렬된 상태에서, 제목이 닮은 기사를 같은 묶음으로 합친다.
-    먼저 온 기사(중요도 높은 쪽)가 대표가 된다.
+    제목이 닮은 기사를 같은 묶음으로 합친 뒤,
+    본문이 충분한 기사(len(summary) >= MIN_CONTENT_LENGTH) → 중요도 → 요약문 길이 순으로
+    대표 기사(primary)를 선정한다.
     """
     groups: list[ArticleGroup] = []
 
@@ -465,6 +511,16 @@ def _group_similar(articles: list[Article]) -> list[ArticleGroup]:
             matched_group.related.append(article)
         else:
             groups.append(ArticleGroup(primary=article))
+
+    # 같은 사건 묶음 내에서 본문 있는 기사를 대표로 재선정한다
+    for group in groups:
+        if not group.related:
+            continue
+        members = group.all_articles
+        best = max(members, key=_primary_sort_key)
+        if best is not group.primary:
+            group.primary = best
+            group.related = [a for a in members if a is not best]
 
     grouped_count = sum(1 for g in groups if g.related)
     if grouped_count:

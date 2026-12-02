@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 
 import httpx
 
-from src.classify import classify_article
+from src.classify import PROMPT_PATH, classify_article
 from src.collect import Article
 
 
@@ -137,3 +137,16 @@ def test_Article_기본값_none():
     """Article 생성 시 response_needed 기본값이 none"""
     art = Article(title="테스트", url="http://x.com", source="test")
     assert art.response_needed == "none"
+
+
+def test_분류_프롬프트에_정의당_핵심발언_논평_4점_기준이_있다():
+    """자당 과대평가 방지(단순 행사·인사·일정 3점)와 핵심 발언·논평 4점 기준이 모두 명시된다."""
+    prompt = PROMPT_PATH.read_text(encoding="utf-8")
+    assert "정의당 단순 행사·인사·일정 보도자료는 기본적으로 3점" in prompt
+    assert "당대표·지도부 발언 및 인터뷰" in prompt
+    assert "정당 노선·진로·연대 논의" in prompt
+    assert "주요 정책·예산 논평" in prompt
+    assert "4점으로 분류한다" in prompt
+    # 프롬프트 템플릿 포맷팅(중괄호 이스케이프)이 깨지지 않아야 한다
+    formatted = prompt.format(title="정의당 당대표 인터뷰", summary="요약", source="테스트")
+    assert "정의당 당대표 인터뷰" in formatted

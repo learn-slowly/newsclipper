@@ -406,3 +406,101 @@ def test_텔레그램_시군_소식은_지역_소제목으로_나뉨():
     assert "📍 김해 (1건)" in text
     assert "📍 거제 (1건)" in text
     assert text.index("📍 김해") < text.index("김해시, 버스 노선 개편") < text.index("📍 거제")
+
+
+def test_같은_사건_묶기에서_본문_충분한_기사가_구글뉴스_짧은_기사보다_대표():
+    """같은 사건·같은 중요도면 본문 있는 지역지 기사가 짧은 구글뉴스 기사보다 대표가 된다."""
+    gnews = Article(
+        title="경남도, 제조업 산재 예방 대책 추진 발표",
+        url="https://news.google.com/rss/articles/CBMiSHORT?oc=5",
+        source="구글뉴스-경남도",
+        summary="경남도, 제조업 산재 예방 대책 추진 발표 부산일보",
+    )
+    gnews.category, gnews.importance, gnews.scope = "labor", 4, "gyeongnam"
+
+    local = Article(
+        title="경남도, 제조업 산재 예방 대책 추진 발표 — 현장 점검 강화",
+        url="https://www.idomin.com/news/articleView.php?idxno=55555",
+        source="경남도민일보",
+        summary="경상남도가 도내 제조업 사업장의 산업재해 예방을 위해 안전 점검을 대폭 확대하고 지원책을 마련한다고 밝혔다. " * 2,
+    )
+    local.category, local.importance, local.scope = "labor", 4, "gyeongnam"
+
+    # 구글뉴스 기사가 먼저 들어와도 본문이 충분한 지역지 기사가 대표가 되어야 한다
+    sections = build_sections([gnews, local], active_sections={1}, min_importance=4)
+    assert len(sections) == 1
+    assert len(sections[0].groups) == 1
+    group = sections[0].groups[0]
+    assert group.primary.source == "경남도민일보"
+    assert [a.source for a in group.related] == ["구글뉴스-경남도"]
+
+
+def test_같은_사건_묶기에서_본문_없는_5점_유튜브보다_본문_있는_4점_기사가_대표():
+    """본문 없는 5점 유튜브 기사보다 본문이 충분한 4점 기사가 대표로 선정된다."""
+    yt = Article(
+        title="창원 시내버스 노사 임금협상 극적 타결",
+        url="https://www.youtube.com/watch?v=abc12345",
+        source="KBS경남",
+        summary="",
+    )
+    yt.category, yt.importance, yt.scope = "labor", 5, "gyeongnam"
+
+    paper = Article(
+        title="창원 시내버스 노사 임금협상 극적 타결… 첫차부터 정상 운행",
+        url="https://www.idomin.com/news/articleView.php?idxno=77777",
+        source="경남도민일보",
+        summary="창원 시내버스 노사가 밤샘 교섭 끝에 임금협상에 합의해 파업을 철회하고 첫차부터 정상 운행에 들어갔다. " * 2,
+    )
+    paper.category, paper.importance, paper.scope = "labor", 4, "gyeongnam"
+
+    sections = build_sections([yt, paper], active_sections={1}, min_importance=4)
+    group = sections[0].groups[0]
+    assert group.primary.source == "경남도민일보"
+    assert [a.source for a in group.related] == ["KBS경남"]
+
+
+def test_둘_다_본문이_충분하면_중요도_높은_기사가_대표():
+    """본문이 둘 다 충분할 때는 기존처럼 중요도 높은 기사가 대표가 된다."""
+    high = Article(
+        title="경남도, 제조업 산재 예방 대책 발표",
+        url="https://www.idomin.com/news/1",
+        source="경남도민일보",
+        summary="가" * 120,
+    )
+    high.category, high.importance, high.scope = "labor", 5, "gyeongnam"
+
+    low = Article(
+        title="경남도, 제조업 산재 예방 대책 발표 — 세부 계획",
+        url="https://www.gnnews.co.kr/news/2",
+        source="경남일보",
+        summary="나" * 300,
+    )
+    low.category, low.importance, low.scope = "labor", 4, "gyeongnam"
+
+    sections = build_sections([low, high], active_sections={1}, min_importance=4)
+    group = sections[0].groups[0]
+    assert group.primary.source == "경남도민일보"
+    assert group.primary.importance == 5
+
+
+def test_미해석_구글뉴스는_요약이_길어도_본문_있는_지역지보다_후순위():
+    """원문 해석이 안 된 구글뉴스 중계 주소는 제목+언론사명이 80자를 넘어도 본문 기사에 양보한다."""
+    gnews = Article(
+        title="경남도, 제조업 산재 예방 대책 발표 및 하청 노동자 안전 지원 확대 방안 공개",
+        url="https://news.google.com/rss/articles/CBMiUNRESOLVED?oc=5",
+        source="구글뉴스-경남도",
+        summary="경남도, 제조업 산재 예방 대책 발표 및 하청 노동자 안전 지원 확대 방안 공개 - 경남도민일보 · 지역뉴스",
+    )
+    gnews.category, gnews.importance, gnews.scope = "labor", 4, "gyeongnam"
+
+    local = Article(
+        title="경남도, 제조업 산재 예방 대책 발표 및 하청 노동자 안전 지원 확대",
+        url="https://www.idomin.com/news/articleView.php?idxno=88888",
+        source="경남도민일보",
+        summary="경상남도가 도내 제조업 하청 노동자의 안전을 강화하기 위해 현장 점검과 장비 지원을 대폭 확대하기로 했다. " * 2,
+    )
+    local.category, local.importance, local.scope = "labor", 4, "gyeongnam"
+
+    sections = build_sections([gnews, local], active_sections={1}, min_importance=4)
+    group = sections[0].groups[0]
+    assert group.primary.source == "경남도민일보"

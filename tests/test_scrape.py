@@ -9,7 +9,8 @@ from datetime import datetime, timedelta
 
 import httpx
 
-from src.scrape import _extract_links_from_html, scrape_source
+from src.collect import _clean_html, unescape_html_repeatedly
+from src.scrape import _clean_title, _extract_links_from_html, scrape_source
 
 
 def _woongsang_html(now: datetime) -> str:
@@ -213,3 +214,90 @@ def test_경남교육청_보도자료_파싱():
     assert articles[0]["url"] == "https://www.gne.go.kr/pr/user/bbs/BD_selectBbs.do?q_bbsSn=1350&q_bbsDocNo=20260819111426335"
     assert articles[0]["published_at"] == datetime(2026, 8, 19)
     assert "디지털 미디어 문해교육" in articles[0]["summary"]
+
+
+def test_경남신문_카드형_기사에서_리드문_제외하고_제목만_추출():
+    """경남신문 홈페이지의 카드형 HTML 구조 5종에서 리드문을 제외하고 제목만 추출한다."""
+    html = """
+    <a href="../news/articleView.php?idxno=101">
+        <div class="title-group">
+            <img src="a.jpg" />
+            <p class="subtitle1">부제목 설명 문구</p>
+            <p class="title">도청 예산안 심사 돌입</p>
+            <p class="content">경상남도가 내년도 예산안을 도의회에 제출하며 본격적인 심사가 시작됐다. 이번 예산안에는 지역 현안 사업이 대거 포함됐다.</p>
+        </div>
+    </a>
+    <a href="../news/articleView.php?idxno=102">
+        <div id="headline_mid_div_2nd"><a href="../news/articleView.php?idxno=102"><img src="b.jpg" /></div>
+        <div id="headline_mid_div_3rd">창원 시내버스 노사 협상 재개</div>
+        <div id="headline_mid_div_4th">창원 시내버스 노사가 임금 협상을 둘러싸고 이견을 좁히지 못한 채 다시 협상 테이블에 마주 앉았다.</div>
+    </a>
+    <a href="../news/articleView.php?idxno=103">
+        <div class="headline_bottom_left_div">
+            <div class="headline_bottom_left_div_1st">진주 남강 수질 개선 대책 마련</div>
+            <div class="headline_bottom_left_div_2st">
+                <div class="headline_bottom_left_div_2st_pic"><img src="c.jpg" /></div>
+                <div class="headline_bottom_left_div_2st_detail">진주시가 여름철 녹조 발생에 대비해 남강 수질 개선 종합대책을 수립하고 점검에 나선다.</div>
+            </div>
+        </div>
+    </a>
+    <a href="../news/articleView.php?idxno=104">
+        <div id="mainnews_group_top_left_article_1st">
+            <div id="mainnews_group_top_left_article_1st_pic"><img src="d.jpg" /></div>
+            <div id="mainnews_group_top_left_article_1st_title">거제 조선소 안전 점검 강화</div>
+            <div id="mainnews_group_top_left_article_1st_sub">고용노동부와 지자체가 거제 지역 조선소 하청 사업장을 대상으로 특별 안전 점검을 실시한다.</div>
+        </div>
+    </a>
+    <a href="../news/articleView.php?idxno=105">
+        <img src="e.jpg" />
+        <div class="subtitle">기획 연재 부제</div>
+        <div class="title">김해 대중교통 개편안 공개</div>
+    </a>
+    """
+    config = {"name": "경남신문", "base_url": "https://www.knnews.co.kr"}
+    articles = _extract_links_from_html(html, config)
+
+    assert [a["title"] for a in articles] == [
+        "도청 예산안 심사 돌입",
+        "창원 시내버스 노사 협상 재개",
+        "진주 남강 수질 개선 대책 마련",
+        "거제 조선소 안전 점검 강화",
+        "김해 대중교통 개편안 공개",
+    ]
+    assert all(len(a["title"]) <= 70 for a in articles)
+
+
+def test_경남교육청_이중_인코딩_HTML_엔티티_복원():
+    """&amp;#34; 처럼 이중 인코딩된 따옴표가 원래 문자(")로 복원된다."""
+    html = """
+    <ul>
+        <li>
+            <a href="BD_selectBbs.do?q_bbsSn=1350&amp;q_bbsDocNo=202612020001">
+                <div class="cont">
+                    <p class="tit">경남교육청, &amp;#34;안전한 학교 만들기&amp;#34; 추진</p>
+                    <div class="comn">경남교육청이 &amp;#39;학생 안전&amp;#39; 대책을 발표했다.</div>
+                    <div class="info"><p class="date">2026-12-02</p></div>
+                </div>
+            </a>
+        </li>
+    </ul>
+    """
+    config = {
+        "name": "경남교육청",
+        "url": "https://www.gne.go.kr/pr/user/bbs/BD_selectBbsList.do?q_bbsSn=1350",
+        "base_url": "https://www.gne.go.kr",
+    }
+    articles = _extract_links_from_html(html, config)
+
+    assert len(articles) == 1
+    assert articles[0]["title"] == '경남교육청, "안전한 학교 만들기" 추진'
+    assert articles[0]["summary"] == "경남교육청이 '학생 안전' 대책을 발표했다."
+
+
+def test_제목_및_RSS_정제에서_이중_삼중_엔티티_반복_복원():
+    """_clean_title, _clean_html, unescape_html_repeatedly가 이중·삼중 엔티티를 복원한다."""
+    assert _clean_title("<b>&amp;#34;테스트&amp;#34;</b>") == '"테스트"'
+    assert _clean_html("&amp;amp;quot;인용&amp;amp;quot;") == '"인용"'
+    assert unescape_html_repeatedly("&amp;#34;제목&amp;#34;") == '"제목"'
+    # 일반 문자열은 1회 만에 변하지 않아 그대로 반환된다
+    assert unescape_html_repeatedly("일반 제목") == "일반 제목"

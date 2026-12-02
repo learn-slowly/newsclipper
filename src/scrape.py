@@ -23,7 +23,13 @@ from loguru import logger
 
 from src import MIN_CONTENT_LENGTH
 from src.body_fetch import fetch_body_directly
-from src.collect import Article, _legacy_ssl_context
+from src.collect import (
+    Article,
+    _legacy_ssl_context,
+    is_google_news_article_url,
+    resolve_google_news_url,
+    unescape_html_repeatedly,
+)
 
 
 # ── 설정 ─────────────────────────────────────
@@ -38,6 +44,30 @@ BROWSER_UA = (
 
 # HTML 태그 제거용
 TAG_RE = re.compile(r"<[^>]+>")
+
+# 경남신문 기사 카드 내부의 제목 요소 패턴 (본문 리드문·부제를 제외한 제목 태그만 추출)
+# 1) class="title" 또는 id="..._title" (subtitle/subtitle1/title-group 제외)
+# 2) id/class="headline_mid_div_3rd" (중단 헤드라인 제목; 4th가 리드문)
+# 3) id/class="headline_bottom_left_div_1st" (하단 좌측 헤드라인 제목; 2st_detail이 리드문)
+KNNEWS_TITLE_PATTERNS = (
+    re.compile(
+        r'<(p|div|h[1-6]|span)\b[^>]*\b(?:class|id)="(?:[^"]*[\s_-])?title(?=["\s])[^"]*"[^>]*>(.*?)</\1>',
+        re.DOTALL | re.IGNORECASE,
+    ),
+    re.compile(
+        r'<div\b[^>]*\b(?:id|class)="[^"]*headline_mid_div_3rd[^"]*"[^>]*>(.*?)</div>',
+        re.DOTALL | re.IGNORECASE,
+    ),
+    re.compile(
+        r'<div\b[^>]*\b(?:id|class)="[^"]*headline_bottom_left_div_1st[^"]*"[^>]*>(.*?)</div>',
+        re.DOTALL | re.IGNORECASE,
+    ),
+)
+# 경남신문 카드에 새 레이아웃이 생겨 제목 패턴에 안 걸려도 리드문 조각을 걷어내는 안전망
+KNNEWS_LEAD_STRIP_RE = re.compile(
+    r'<(p|div|span)\b[^>]*\b(?:class|id)="[^"]*(?:content|detail|_sub|headline_mid_div_4th)[^"]*"[^>]*>.*?</\1>',
+    re.DOTALL | re.IGNORECASE,
+)
 
 # MBC경남 NewsViewFunc(ID) 패턴
 MBC_ID_RE = re.compile(r"NewsViewFunc\((\d+)\)")
@@ -119,11 +149,25 @@ class JinaFetchStats:
 
 
 def _clean_title(text: str) -> str:
-    """기사 제목 정제: HTML 태그·엔티티 제거, 공백 정리"""
-    text = TAG_RE.sub("", text)           # HTML 태그 제거
-    text = html.unescape(text)            # &apos; &quot; &nbsp; &amp; 등 디코딩
-    text = re.sub(r"\s+", " ", text)      # 연속 공백·줄바꿈 → 공백 1개
+    """기사 제목 정제: HTML 태그·이중 인코딩 엔티티 제거, 공백 정리"""
+    text = TAG_RE.sub("", text)            # HTML 태그 제거
+    text = unescape_html_repeatedly(text)  # &amp;#34; 같은 이중 인코딩 엔티티까지 복원
+    text = re.sub(r"\s+", " ", text)       # 연속 공백·줄바꿈 → 공백 1개
     return text.strip()
+
+
+def _extract_knnews_title(inner_html: str) -> str:
+    """경남신문 기사 <a> 태그 내부에서 리드문을 제외하고 제목 요소만 추출한다."""
+    for pattern in KNNEWS_TITLE_PATTERNS:
+        match = pattern.search(inner_html)
+        if match:
+            raw_title = match.group(match.lastindex)
+            cleaned = _clean_title(raw_title)
+            if cleaned:
+                return cleaned
+
+    stripped = KNNEWS_LEAD_STRIP_RE.sub("", inner_html)
+    return _clean_title(stripped)
 
 
 def load_scrape_config(config_path: Optional[Path] = None) -> list[dict]:
@@ -203,9 +247,10 @@ def _extract_links_from_html(html_text: str, source_config: dict) -> list[dict]:
 
     elif name == "경남신문":
         # 상대경로: href="../news/articleView.php?idxno=1539710&gubun="
+        # 카드형 링크 안에는 제목 외에 본문 리드문이 함께 들어 있으므로 제목 요소만 꺼낸다.
         pattern = r'<a\s+[^>]*href="(?:\.\.)?(/news/articleView\.php\?idxno=\d+[^"]*)"[^>]*>(.*?)</a>'
-        for path, title in re.findall(pattern, html_text, re.DOTALL):
-            title = _clean_title(title)
+        for path, inner in re.findall(pattern, html_text, re.DOTALL):
+            title = _extract_knnews_title(inner)
             if not title or len(title) < 5:
                 continue
             url = urljoin(base_url, path)
@@ -676,13 +721,33 @@ def enrich_articles_with_body(
 
     for i, article in enumerate(articles):
         title_short = article.title[:30]
+        is_gnews = is_google_news_article_url(article.url)
 
         # 이미 목록에서 충분한 요약문이 추출된 경우 본문 조회 생략 (창원시청, 경남교육청 등)
-        if article.summary and len(article.summary) >= MIN_CONTENT_LENGTH:
+        # 단, 구글 뉴스 중계 주소는 RSS 소개글이 제목+언론사명뿐이므로 원문 URL 해석 후 본문을 가져온다.
+        if not is_gnews and article.summary and len(article.summary) >= MIN_CONTENT_LENGTH:
             logger.debug(f"[본문] 이미 요약문 있음 (생략): {title_short}")
             continue
 
-        # YouTube URL 스킵 (KBS경남 채널)
+        # 구글 뉴스 중계 주소(news.google.com/rss/articles/...)면 실제 원문 기사 URL을 먼저 해석한다.
+        # url_hash는 기존 중계 주소 기준을 유지해 다음 실행에서도 seen DB 중복 제거가 그대로 작동하게 한다.
+        if is_gnews:
+            resolved_url = resolve_google_news_url(article.url, client)
+            if not resolved_url:
+                stats.attempted += 1
+                stats.failed += 1
+                stats.reasons["구글뉴스 주소 해석 실패"] += 1
+                stats.failed_by_source[article.source] += 1
+                logger.warning(
+                    f"[구글뉴스] ✗ 원문 주소 해석 실패 (건너뜀) | {article.source} | {title_short}"
+                )
+                continue
+            article.url = resolved_url
+            logger.info(
+                f"[구글뉴스] ✓ 원문 주소 해석 완료 | {article.source} | {title_short}"
+            )
+
+        # YouTube URL 스킵 (KBS경남 채널 또는 유튜브로 연결된 구글뉴스)
         if "youtube.com/watch" in article.url or "youtu.be/" in article.url:
             logger.debug(f"[본문] YouTube URL 스킵: {title_short}")
             continue
@@ -807,8 +872,9 @@ def select_rss_body_targets(
     """RSS 기사 중 본문을 가져올 대상 고르기
 
     세 조건을 모두 만족해야 대상이 된다 (실행 시간·저작권 부담을 줄이려고 최소한만):
-    1. feeds.yaml에서 fetch_body: true 인 매체 (현재 한겨레만)
-    2. RSS 소개글이 비었거나 너무 짧음 (MIN_CONTENT_LENGTH 미만)
+    1. feeds.yaml에서 fetch_body: true 인 매체(한겨레·구글뉴스-경남도)이거나
+       구글 뉴스 중계 기사 주소(news.google.com/rss/articles/...)인 경우
+    2. RSS 소개글이 비었거나 너무 짧음 (MIN_CONTENT_LENGTH 미만) 또는 구글 뉴스 중계 주소
     3. 제목에 사전 필터 키워드(keywords.yaml의 prefilter_keywords)가 하나라도 있음
        — 한겨레는 신뢰 매체라 사전 필터를 무조건 통과하므로, 여기서 한 번 더 거른다.
     """
@@ -816,8 +882,11 @@ def select_rss_body_targets(
         return []
     return [
         a for a in articles
-        if a.fetch_body
-        and len(a.summary or "") < MIN_CONTENT_LENGTH
+        if (a.fetch_body or is_google_news_article_url(a.url))
+        and (
+            len(a.summary or "") < MIN_CONTENT_LENGTH
+            or is_google_news_article_url(a.url)
+        )
         and any(kw in a.title for kw in keywords)
     ]
 

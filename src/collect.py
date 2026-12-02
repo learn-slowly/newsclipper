@@ -4,7 +4,10 @@ RSS 뉴스 수집 모듈
 config/feeds.yaml에 정의된 RSS 피드에서 최근 24시간 내 뉴스를 수집한다.
 """
 
+import base64
 import hashlib
+import html
+import json
 import re
 import ssl
 from dataclasses import dataclass, field
@@ -12,7 +15,7 @@ from datetime import datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 from typing import Optional
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import feedparser
 import httpx
@@ -123,6 +126,251 @@ class Article:
 # ── 설정 파일 경로 ─────────────────────────
 FEEDS_PATH = Path(__file__).parent.parent / "config" / "feeds.yaml"
 KEYWORDS_PATH = Path(__file__).parent.parent / "config" / "keywords.yaml"
+
+# ── 구글 뉴스 중계 주소 해석 설정 ──────────────────────
+GOOGLE_NEWS_HOST = "news.google.com"
+GOOGLE_NEWS_BATCHEXECUTE_URL = (
+    "https://news.google.com/_/DotsSplashUi/data/batchexecute"
+)
+GOOGLE_NEWS_RESOLVE_TIMEOUT = 15
+GOOGLE_NEWS_BROWSER_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/125.0.0.0 Safari/537.36"
+)
+GOOGLE_NEWS_LEGACY_PREFIX = b"\x08\x13\x22"
+GOOGLE_NEWS_LEGACY_SUFFIX = b"\xd2\x01\x00"
+GOOGLE_NEWS_SG_RE = re.compile(r'data-n-a-sg="([^"]+)"')
+GOOGLE_NEWS_TS_RE = re.compile(r'data-n-a-ts="([^"]+)"')
+
+
+def is_google_news_article_url(url: str) -> bool:
+    """구글 뉴스 중계 기사 주소(news.google.com/rss/articles/... 등)인지 확인한다."""
+    if not url:
+        return False
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host != GOOGLE_NEWS_HOST:
+        return False
+    parts = [p for p in parsed.path.split("/") if p]
+    return len(parts) >= 2 and parts[-2] in ("articles", "read") and bool(parts[-1])
+
+
+def _extract_google_news_token(url: str) -> Optional[str]:
+    """구글 뉴스 중계 주소에서 인코딩된 기사 토큰을 꺼낸다."""
+    if not is_google_news_article_url(url):
+        return None
+    parts = [p for p in urlparse(url).path.split("/") if p]
+    return parts[-1]
+
+
+def _decode_google_news_legacy_url(token: str) -> Optional[str]:
+    """구형 구글 뉴스 base64(protobuf) 토큰에서 원문 URL을 네트워크 호출 없이 복원한다.
+
+    최신 토큰(AU_yqL... 형태)은 원문 URL이 직접 들어 있지 않으므로 None을 돌려준다.
+    """
+    if not token:
+        return None
+    padded = token + "=" * (-len(token) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(padded)
+    except Exception:
+        return None
+
+    if raw.startswith(GOOGLE_NEWS_LEGACY_PREFIX):
+        raw = raw[len(GOOGLE_NEWS_LEGACY_PREFIX):]
+    if raw.endswith(GOOGLE_NEWS_LEGACY_SUFFIX):
+        raw = raw[: -len(GOOGLE_NEWS_LEGACY_SUFFIX)]
+    if len(raw) < 2:
+        return None
+
+    # protobuf 길이(varint) 읽기: 128 미만이면 1바이트, 이상이면 2바이트
+    first = raw[0]
+    if first >= 0x80:
+        if len(raw) < 3:
+            return None
+        length = (first & 0x7F) | ((raw[1] & 0x7F) << 7)
+        payload = raw[2 : 2 + length]
+    else:
+        payload = raw[1 : 1 + first]
+
+    try:
+        decoded = payload.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+    if not decoded.startswith(("http://", "https://")):
+        return None
+    host = (urlparse(decoded).hostname or "").lower()
+    if host == GOOGLE_NEWS_HOST:
+        return None
+    return decoded
+
+
+def _parse_batchexecute_url(body_text: str) -> Optional[str]:
+    """구글 뉴스 batchexecute 응답에서 실제 원문 기사 URL(garturlres)을 꺼낸다."""
+    if not body_text:
+        return None
+    for line in body_text.splitlines():
+        if "garturlres" not in line:
+            continue
+        try:
+            outer = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(outer, list):
+            continue
+        for entry in outer:
+            if not (isinstance(entry, list) and len(entry) >= 3 and isinstance(entry[2], str)):
+                continue
+            try:
+                inner = json.loads(entry[2])
+            except json.JSONDecodeError:
+                continue
+            if (
+                isinstance(inner, list)
+                and len(inner) >= 2
+                and inner[0] == "garturlres"
+                and isinstance(inner[1], str)
+                and inner[1].startswith(("http://", "https://"))
+            ):
+                host = (urlparse(inner[1]).hostname or "").lower()
+                if host and host != GOOGLE_NEWS_HOST:
+                    return inner[1]
+    return None
+
+
+def resolve_google_news_url(
+    url: str,
+    client: Optional[httpx.Client] = None,
+) -> Optional[str]:
+    """구글 뉴스 중계 주소에서 실제 언론사 원문 URL을 해석한다.
+
+    1. 구형 base64 토큰이면 네트워크 호출 없이 즉시 복원한다.
+    2. 최신 토큰(AU_yqL...)이면 구글 뉴스 페이지에서 서명(sg)·시각(ts)을 읽어
+       batchexecute(Fbv4je) 요청으로 원문 URL을 받아온다.
+    3. 어떤 단계에서든 실패하면 예외를 던지지 않고 None을 반환한다.
+    """
+    token = _extract_google_news_token(url)
+    if not token:
+        return None
+
+    legacy = _decode_google_news_legacy_url(token)
+    if legacy:
+        return legacy
+
+    headers = {"User-Agent": GOOGLE_NEWS_BROWSER_UA}
+    own_client: Optional[httpx.Client] = None
+    http = client
+    try:
+        if http is None:
+            own_client = httpx.Client(
+                headers=headers,
+                follow_redirects=True,
+                timeout=GOOGLE_NEWS_RESOLVE_TIMEOUT,
+            )
+            http = own_client
+
+        # 서명(data-n-a-sg)·타임스탬프(data-n-a-ts) 확보 (/rss/articles 우선, 없으면 /articles)
+        sg: Optional[str] = None
+        ts: Optional[str] = None
+        for page_url in (
+            f"https://{GOOGLE_NEWS_HOST}/rss/articles/{token}",
+            f"https://{GOOGLE_NEWS_HOST}/articles/{token}",
+        ):
+            resp = http.get(
+                page_url,
+                headers=headers,
+                timeout=GOOGLE_NEWS_RESOLVE_TIMEOUT,
+            )
+            if not resp.is_success:
+                continue
+
+            # 서버가 바로 원문 언론사로 리다이렉트해 준 경우 그대로 사용
+            final_url = str(resp.url)
+            final_host = (urlparse(final_url).hostname or "").lower()
+            if (
+                final_url.startswith(("http://", "https://"))
+                and final_host
+                and final_host != GOOGLE_NEWS_HOST
+                and not final_host.endswith(".google.com")
+            ):
+                return final_url
+
+            sg_match = GOOGLE_NEWS_SG_RE.search(resp.text)
+            ts_match = GOOGLE_NEWS_TS_RE.search(resp.text)
+            if sg_match and ts_match:
+                sg = sg_match.group(1)
+                ts = ts_match.group(1)
+                break
+
+        if not (sg and ts):
+            return None
+
+        ts_value: int | str = int(ts) if ts.isdigit() else ts
+        inner_req = json.dumps(
+            [
+                "garturlreq",
+                [
+                    [
+                        "X",
+                        "X",
+                        ["X", "X"],
+                        None,
+                        None,
+                        1,
+                        1,
+                        "KR:ko",
+                        None,
+                        1,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        0,
+                        1,
+                    ],
+                    "X",
+                    "X",
+                    1,
+                    [1, 1, 1],
+                    1,
+                    1,
+                    None,
+                    0,
+                    0,
+                    None,
+                    0,
+                ],
+                token,
+                ts_value,
+                sg,
+            ],
+            separators=(",", ":"),
+        )
+        outer_req = json.dumps(
+            [[["Fbv4je", inner_req, None, "generic"]]],
+            separators=(",", ":"),
+        )
+        post_resp = http.post(
+            GOOGLE_NEWS_BATCHEXECUTE_URL,
+            headers={
+                **headers,
+                "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+            },
+            content="f.req=" + quote(outer_req),
+            timeout=GOOGLE_NEWS_RESOLVE_TIMEOUT,
+        )
+        if not post_resp.is_success:
+            return None
+        return _parse_batchexecute_url(post_resp.text)
+    except Exception as e:
+        logger.warning(f"[구글뉴스] 원문 주소 해석 중 오류(무시하고 계속): {e}")
+        return None
+    finally:
+        if own_client is not None:
+            own_client.close()
 
 
 def load_collect_exclude_rules(keywords_path: Optional[Path] = None) -> dict:
@@ -252,12 +500,28 @@ def _parse_date(entry) -> Optional[datetime]:
     return None
 
 
+# 이중·삼중 인코딩된 HTML 엔티티(&amp;#34; 등) 최대 복원 반복 횟수
+HTML_UNESCAPE_MAX_ROUNDS = 3
+
+
+def unescape_html_repeatedly(
+    text: str,
+    max_rounds: int = HTML_UNESCAPE_MAX_ROUNDS,
+) -> str:
+    """이중·삼중 인코딩된 HTML 엔티티가 더 이상 변하지 않을 때까지 복원한다."""
+    for _ in range(max_rounds):
+        unescaped = html.unescape(text)
+        if unescaped == text:
+            break
+        text = unescaped
+    return text
+
+
 def _clean_html(text: str) -> str:
-    """HTML 태그·엔티티 제거, 공백 정리"""
-    import html
-    text = re.sub(r"<[^>]+>", "", text)   # 태그 제거
-    text = html.unescape(text)            # &apos; &quot; &nbsp; 등 디코딩
-    text = re.sub(r"\s+", " ", text)      # 연속 공백 정리
+    """HTML 태그·이중 인코딩 엔티티 제거, 공백 정리"""
+    text = re.sub(r"<[^>]+>", "", text)     # 태그 제거
+    text = unescape_html_repeatedly(text)   # &amp;#34; 등 이중 인코딩 엔티티까지 디코딩
+    text = re.sub(r"\s+", " ", text)        # 연속 공백 정리
     return text.strip()
 
 

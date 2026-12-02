@@ -25,6 +25,8 @@ municipal:
     url: https://news.google.com/rss/search?q=%22%EA%B2%BD%EB%82%A8%EB%8F%84%EB%8A%94%22%20when%3A1d&hl=ko&gl=KR&ceid=KR:ko
     scope: gyeongnam
     trusted: false
+    # 중계 주소에서 실제 원문 URL을 해석한 뒤 앞부분(500자)만 가져와 분류·요약에 쓴다 (DB 미저장)
+    fetch_body: true
     # 제목 끝의 " - 매체명" 꼬리 지우기
     title_remove_pattern: '\s+-\s+[^-]+$'
 
