@@ -224,6 +224,9 @@ def test_keywords_yaml_has_required_collect_exclude_domains():
         "twitter.com", "brunch.co.kr", "tistory.com", "blog.naver.com",
     }
     assert expected.issubset(domains)
+    # 소유자 결정(2026-12-03): 유튜브·인스타그램·페이스북은 도메인으로 통째 차단하지 않고 내용으로 거른다
+    for kept in ("youtube.com", "youtu.be", "instagram.com", "facebook.com"):
+        assert kept not in domains
     assert "/tag/" in rules.get("url_path_patterns", [])
     assert "/newsList" in rules.get("url_path_patterns", [])
     assert rules.get("min_title_length") == 5

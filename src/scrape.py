@@ -69,6 +69,28 @@ KNNEWS_LEAD_STRIP_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 
+# KNN 기사 카드 제목 추출·분야 꼬리표 제거용 패턴
+KNN_CATEGORY_TAGS = (
+    "사건사고", "정치", "사회", "경제", "문화", "스포츠",
+    "국제", "교육", "날씨", "기획", "지역", "생활",
+)
+KNN_CATEGORY_GROUP = "|".join(KNN_CATEGORY_TAGS)
+# 제목 앞 꼬리표: 공백이 뒤따를 때만 제거 (예: "정치권"·"사회적" 훼손 방지)
+KNN_LEADING_CATEGORY_RE = re.compile(rf"^(?:{KNN_CATEGORY_GROUP})\s+")
+# 제목 끝 꼬리표: 앞쪽에 공백이 있을 때만 제거 (예: "지역정치"·"다문화" 훼손 방지)
+KNN_TRAILING_CATEGORY_RE = re.compile(rf"\s+(?:{KNN_CATEGORY_GROUP})$")
+# KNN 카드 HTML의 제목 전용 요소 (<div class="tit"> 우선, 없으면 <h2>/<h3>)
+KNN_TIT_ELEMENT_RE = re.compile(
+    r'<(div|p|span|strong|h[1-6])\b[^>]*\bclass="[^"]*\btit\b[^"]*"[^>]*>(.*?)</\1>',
+    re.DOTALL | re.IGNORECASE,
+)
+KNN_HEADING_RE = re.compile(r"<h[23][^>]*>(.*?)</h[23]>", re.DOTALL | re.IGNORECASE)
+# KNN 카드에서 제목 외 메타 요소(분야 꼬리표·날짜·본문 발췌)를 걷어내는 안전망
+KNN_META_STRIP_RE = re.compile(
+    r'<(div|span|li|p)\b[^>]*\bclass="[^"]*\b(?:cate|date|substance)\b[^"]*"[^>]*>.*?</\1>',
+    re.DOTALL | re.IGNORECASE,
+)
+
 # MBC경남 NewsViewFunc(ID) 패턴
 MBC_ID_RE = re.compile(r"NewsViewFunc\((\d+)\)")
 
@@ -182,6 +204,38 @@ def _clean_title(text: str) -> str:
     return text.strip()
 
 
+def _strip_knn_category_tags(title: str, *, strip_leading: bool = True) -> str:
+    """KNN 기사 제목 앞·끝에 붙은 분야 꼬리표(정치·사회·사건사고 등)를 제거한다.
+
+    공백 경계를 엄격히 확인해 정상 제목의 일부인 단어(예: '지역정치', '사회적')는 훼손하지 않는다.
+    """
+    cleaned = title.strip()
+    if strip_leading:
+        cleaned = KNN_LEADING_CATEGORY_RE.sub("", cleaned).strip()
+    cleaned = KNN_TRAILING_CATEGORY_RE.sub("", cleaned).strip()
+    return cleaned
+
+
+def _extract_knn_title(inner_html: str) -> str:
+    """KNN 기사 <a> 태그 내부에서 분야 꼬리표·날짜·본문 발췌를 제외하고 제목만 추출한다."""
+    tit_match = KNN_TIT_ELEMENT_RE.search(inner_html)
+    if tit_match:
+        title = _clean_title(tit_match.group(2))
+        if title:
+            # 전용 제목 요소(<div class="tit">)는 앞쪽 정상 단어('교육 재정' 등)를 보존한다
+            return _strip_knn_category_tags(title, strip_leading=False)
+
+    heading_match = KNN_HEADING_RE.search(inner_html)
+    if heading_match:
+        title = _clean_title(heading_match.group(1))
+        if title:
+            return _strip_knn_category_tags(title, strip_leading=False)
+
+    stripped = KNN_META_STRIP_RE.sub("", inner_html)
+    title = _clean_title(stripped)
+    return _strip_knn_category_tags(title, strip_leading=True)
+
+
 def _extract_knnews_title(inner_html: str) -> str:
     """경남신문 기사 <a> 태그 내부에서 리드문을 제외하고 제목 요소만 추출한다."""
     for pattern in KNNEWS_TITLE_PATTERNS:
@@ -256,16 +310,11 @@ def _extract_links_from_html(html_text: str, source_config: dict) -> list[dict]:
     elif name == "KNN":
         # 절대 URL: href="https://news.knn.co.kr/news/article/186658"
         # 또는 상대 URL: href="/news/article/186658"
+        # 카드 내부에 <div class="tit">제목</div>과 <div class="cate">정치</div>·<div class="date">가
+        # 함께 들어 있으므로 제목 요소만 추출하고 앞·끝 분야 꼬리표도 안전하게 제거한다.
         pattern = r'<a\s+[^>]*href="((?:https?://news\.knn\.co\.kr)?/news/article/\d+)"[^>]*>(.*?)</a>'
         for path, inner in re.findall(pattern, html_text, re.DOTALL):
-            # <h3> 또는 텍스트에서 제목 추출
-            title_match = re.search(r'<h[23][^>]*>(.*?)</h[23]>', inner, re.DOTALL)
-            if title_match:
-                title = _clean_title(title_match.group(1))
-            else:
-                title = _clean_title(inner)
-                # 카테고리 태그 등 짧은 텍스트 제거
-                title = re.sub(r'^(경제|정치|사회|스포츠|문화|날씨)\s*', '', title).strip()
+            title = _extract_knn_title(inner)
             url = path if path.startswith("http") else urljoin(base_url, path)
             if title and len(title) >= 5 and url not in seen_urls:
                 seen_urls.add(url)

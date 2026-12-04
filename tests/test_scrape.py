@@ -301,3 +301,51 @@ def test_제목_및_RSS_정제에서_이중_삼중_엔티티_반복_복원():
     assert unescape_html_repeatedly("&amp;#34;제목&amp;#34;") == '"제목"'
     # 일반 문자열은 1회 만에 변하지 않아 그대로 반환된다
     assert unescape_html_repeatedly("일반 제목") == "일반 제목"
+
+
+def test_KNN_제목_요소_추출_및_끝_꼬리표_제거():
+    """KNN 카드 HTML에서 <div class="tit">만 추출하고, 텍스트 폴백에서도 끝·앞 분야 꼬리표를 제거한다."""
+    html = """
+    <a href="https://news.knn.co.kr/news/article/195306">
+        <div class="title">
+            <div class="tit">&apos;광란의 마약파티&apos; 외국인 덮쳤더니...</div>
+            <div class="cate">사건사고</div>
+        </div>
+    </a>
+    <a href="https://news.knn.co.kr/news/article/195307">
+        <div class="title">
+            <div class="tit">교육 재정 축소 불가피…문제 해결 재원은?</div>
+            <div class="cate">교육</div>
+        </div>
+    </a>
+    <a href="https://news.knn.co.kr/news/article/195308">
+        <div class="txtbox">
+            <div class="tit">[취재수첩]-아파트 횡단보도 사고, 한쪽 눈까지 마비</div>
+            <div class="date">2026.12.04</div>
+        </div>
+    </a>
+    <a href="/news/article/195309">
+        경남도의회 "도비 줄어 시군 부담 증가" 정치
+    </a>
+    <a href="/news/article/195310">
+        부산대 1만 2천여 계정 유출..대학가 해킹 비상 사회
+    </a>
+    <a href="/news/article/195311">
+        정치 창원시의회 내년도 예산안 심사 돌입
+    </a>
+    <a href="/news/article/195312">
+        경남 지역정치 개혁과 사회적 약자 보호
+    </a>
+    """
+    config = {"name": "KNN", "base_url": "https://news.knn.co.kr"}
+    articles = _extract_links_from_html(html, config)
+
+    assert [a["title"] for a in articles] == [
+        "'광란의 마약파티' 외국인 덮쳤더니...",
+        "교육 재정 축소 불가피…문제 해결 재원은?",
+        "[취재수첩]-아파트 횡단보도 사고, 한쪽 눈까지 마비",
+        '경남도의회 "도비 줄어 시군 부담 증가"',
+        "부산대 1만 2천여 계정 유출..대학가 해킹 비상",
+        "창원시의회 내년도 예산안 심사 돌입",
+        "경남 지역정치 개혁과 사회적 약자 보호",
+    ]

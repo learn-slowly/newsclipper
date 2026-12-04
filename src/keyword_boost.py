@@ -93,22 +93,30 @@ def find_council_agenda_match(text: str, council_config: dict) -> str | None:
 
 
 def is_boost_excluded(title: str, exclude_config: dict) -> bool:
-    """가산을 주지 않을 기사(단체·기업의 기부·봉사·나눔·행사 성료 소식)인지 확인
+    """가산을 주지 않을 기사(기부·봉사·나눔·행사·상업 홍보 소식)인지 확인
 
     제목만 본다 (요약에는 '나눔'·'후원' 같은 말이 곁가지로 섞이는 일이 많아서).
-    제목에 정책·예산·노동 쟁점 말(exception_keywords)이 함께 있으면 예외로 가산을 그대로 준다.
+    - exclude_compounds(예: '성매매', '인신매매')는 먼저 지워 정상 사회·인권 기사를 보호한다.
+    - 제목에 정책·예산·노동 쟁점 말(exception_keywords)이 함께 있으면 예외로 가산을 그대로 준다.
 
     Args:
         title: 기사 제목
         exclude_config: keywords.yaml의 boost_exclude 설정
-            {"keywords": [...], "exception_keywords": [...]}
+            {"keywords": [...], "exclude_compounds": [...], "exception_keywords": [...]}
 
     Returns:
         가산 제외 대상이면 True
     """
-    if not any(kw in title for kw in exclude_config.get("keywords", [])):
+    normalized = title.lower()
+    for compound in exclude_config.get("exclude_compounds", []):
+        if compound:
+            normalized = normalized.replace(compound.lower(), " ")
+
+    if not any(kw.lower() in normalized for kw in exclude_config.get("keywords", [])):
         return False
-    has_issue = any(kw in title for kw in exclude_config.get("exception_keywords", []))
+    has_issue = any(
+        kw.lower() in normalized for kw in exclude_config.get("exception_keywords", [])
+    )
     return not has_issue
 
 
