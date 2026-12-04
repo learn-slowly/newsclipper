@@ -79,12 +79,17 @@ def test_연결_실패는_오류_종류를_남긴다():
 
 def test_집계와_로그에_실패_이유가_남는다(monkeypatch):
     monkeypatch.setattr(scrape, "JINA_RATE_LIMIT_SLEEP", 0)
-    ok_body = "Markdown Content:\n" + "나" * 100
+    monkeypatch.setattr(scrape, "DIRECT_FETCH_SLEEP", 0)
+    ok_html = "<html><body><article><p>" + "나" * 100 + "</p></article></body></html>"
 
     def handler(req):
         if "/bad/" in str(req.url):
             return httpx.Response(403, text="forbidden")
-        return httpx.Response(200, text=ok_body)
+        return httpx.Response(
+            200,
+            text=ok_html,
+            headers={"content-type": "text/html; charset=utf-8"},
+        )
 
     articles = [_article("프레시안", i, "bad") for i in range(3)] + [_article("KNN", 0)]
     messages: list[str] = []

@@ -234,7 +234,8 @@ async def run_pipeline():
 
         logger.info("📥 Step 1-b: 웹 스크래핑 (경남 지역 매체)")
         jina_stats = JinaFetchStats()
-        scraped = scrape_all(jina_stats=jina_stats)
+        seen_hashes = storage.get_seen_hashes()
+        scraped = scrape_all(jina_stats=jina_stats, skip_url_hashes=seen_hashes)
         articles.extend(scraped)
 
         # 본문 가져오기 대량 실패 알림은 RSS 매체 본문 가져오기(3-c)까지 합산해
@@ -516,9 +517,13 @@ async def run_alert_pipeline():
         for s in scrape_sources:
             trusted_sources.add(s["name"])
 
+        # 이미 처리한 기사 해시 (정기 브리핑 seen + 이미 속보 점검한 alert_seen)
+        # 스크래핑 단계에 미리 넘겨 이미 본 기사는 본문 읽기를 건너뛴다.
+        seen_hashes = storage.get_seen_hashes() | storage.get_alert_seen_hashes()
+
         # 1. 수집
         articles = collect_all(hours=6)
-        articles.extend(scrape_all())
+        articles.extend(scrape_all(skip_url_hashes=seen_hashes))
         if not articles:
             logger.info("수집된 기사가 없습니다")
             return
@@ -533,7 +538,6 @@ async def run_alert_pipeline():
         articles = unique
 
         # DB 중복 제거 (정기 브리핑 seen + 이미 속보 점검한 alert_seen)
-        seen_hashes = storage.get_seen_hashes().union(storage.get_alert_seen_hashes())
         articles = [a for a in articles if a.url_hash not in seen_hashes]
         if not articles:
             logger.info("신규 기사가 없습니다")

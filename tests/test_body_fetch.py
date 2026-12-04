@@ -18,9 +18,11 @@ from src.scrape import (
     JINA_BASE_URL,
     JINA_BLOCK_CIRCUIT_THRESHOLD,
     JINA_ERROR_CIRCUIT_THRESHOLD,
+    _clean_jina_markdown,
     build_jina_failure_alert,
     enrich_articles_with_body,
     enrich_rss_articles_with_body,
+    scrape_all,
 )
 from src.storage import Storage
 
@@ -224,9 +226,9 @@ def test_legacy_ssl_매체는_전용_클라이언트를_사용한다():
     assert "합성 테스트 문장입니다." in body
 
 
-# ── Jina 실패 → 직접 읽기 대체 + 빠른 전환(circuit breaker) ──
+# ── 직접 읽기 우선 → Jina 보조 + 마크다운 정제 + 회로 차단기 ──
 
-def test_Jina_401이면_직접_읽기로_대체해_본문을_채우고_500자로_자른다(monkeypatch):
+def test_직접_읽기가_성공하면_Jina를_호출하지_않고_500자로_자른다(monkeypatch):
     monkeypatch.setattr(scrape, "JINA_RATE_LIMIT_SLEEP", 0)
     monkeypatch.setattr(scrape, "DIRECT_FETCH_SLEEP", 0)
 
@@ -238,29 +240,100 @@ def test_Jina_401이면_직접_읽기로_대체해_본문을_채우고_500자로
         url = str(req.url)
         calls.append(url)
         if url.startswith(JINA_BASE_URL):
-            return httpx.Response(401, text='{"name":"AuthenticationRequiredError"}')
+            raise AssertionError("직접 읽기 성공 시 Jina를 호출하면 안 됨")
         return httpx.Response(200, text=html, headers={"content-type": "text/html; charset=utf-8"})
 
     art = _article("경남신문", 1)
     stats = enrich_articles_with_body([art], _client(handler))
 
-    assert len(calls) == 2
-    assert calls[0].startswith(JINA_BASE_URL)
-    assert calls[1] == art.url
+    assert calls == [art.url]
     assert len(art.summary) == BODY_TRUNCATE_LENGTH
     assert art.summary == "가" * BODY_TRUNCATE_LENGTH
     assert stats.attempted == 1
     assert stats.succeeded == 1
     assert stats.failed == 0
-    assert stats.jina_failed == 1
     assert stats.direct_succeeded == 1
+    assert stats.direct_failed == 0
+    assert stats.jina_succeeded == 0
+    assert stats.jina_failed == 0
 
 
-def test_Jina_401이_연속되면_남은_기사는_바로_직접_읽기로_전환한다(monkeypatch):
+def test_직접_읽기_실패_또는_본문부족이면_Jina_보조로_정제된_본문을_채운다(monkeypatch):
     monkeypatch.setattr(scrape, "JINA_RATE_LIMIT_SLEEP", 0)
     monkeypatch.setattr(scrape, "DIRECT_FETCH_SLEEP", 0)
 
-    html = _html_page(f"<div class='article_body'><p>{SYNTHETIC_PARAGRAPH}</p></div>")
+    jina_md = (
+        "Title: 테스트 기사\n"
+        "URL Source: https://news.example.com/article/1\n"
+        "Markdown Content:\n"
+        "[본문바로가기](https://news.example.com/#content)\n"
+        "[![Image 1: 로고](https://news.example.com/logo.png)](https://news.example.com/)\n"
+        "*   [정치](https://news.example.com/politics)\n"
+        "*   [사회](https://news.example.com/society)\n"
+        "[](https://youtube.com/c/test)[모바일](https://news.example.com/m)\n"
+        f"{SYNTHETIC_PARAGRAPH}\n"
+    )
+    calls = []
+
+    def handler(req):
+        url = str(req.url)
+        calls.append(url)
+        if url.startswith(JINA_BASE_URL):
+            return httpx.Response(200, text=jina_md)
+        return httpx.Response(403, text="forbidden")
+
+    art = _article("프레시안", 1)
+    stats = enrich_articles_with_body([art], _client(handler))
+
+    assert len(calls) == 2
+    assert calls[0] == art.url
+    assert calls[1].startswith(JINA_BASE_URL)
+    assert "합성 테스트 문장입니다." in art.summary
+    assert "본문바로가기" not in art.summary
+    assert "Image 1" not in art.summary
+    assert "youtube.com" not in art.summary
+    assert stats.attempted == 1
+    assert stats.succeeded == 1
+    assert stats.failed == 0
+    assert stats.direct_failed == 1
+    assert stats.jina_succeeded == 1
+
+
+def test_Jina_정제후_메뉴뿐이라_본문부족이면_실패로_처리한다(monkeypatch):
+    monkeypatch.setattr(scrape, "JINA_RATE_LIMIT_SLEEP", 0)
+    monkeypatch.setattr(scrape, "DIRECT_FETCH_SLEEP", 0)
+
+    menu_only = (
+        "Title: 메뉴 페이지\n"
+        "URL Source: https://news.example.com/article/1\n"
+        "Markdown Content:\n"
+        "[](https://youtube.com/a)[](https://facebook.com/b)[모바일](https://example.com/m)\n"
+        "![Image 1: 아이콘](https://example.com/icon.png)\n"
+        "* [정치](https://example.com/p) |\n"
+        "* [경제](https://example.com/e) |\n"
+    )
+
+    def handler(req):
+        if str(req.url).startswith(JINA_BASE_URL):
+            return httpx.Response(200, text=menu_only)
+        return httpx.Response(403, text="blocked")
+
+    art = _article("경남신문", 1)
+    stats = enrich_articles_with_body([art], _client(handler))
+
+    assert _clean_jina_markdown(menu_only) == ""
+    assert art.summary == ""
+    assert stats.attempted == 1
+    assert stats.succeeded == 0
+    assert stats.failed == 1
+    assert stats.direct_failed == 1
+    assert stats.jina_failed == 1
+
+
+def test_Jina_보조에서_401이_연속되면_남은_기사는_Jina_보조를_생략한다(monkeypatch):
+    monkeypatch.setattr(scrape, "JINA_RATE_LIMIT_SLEEP", 0)
+    monkeypatch.setattr(scrape, "DIRECT_FETCH_SLEEP", 0)
+
     jina_calls = []
     direct_calls = []
 
@@ -270,6 +343,11 @@ def test_Jina_401이_연속되면_남은_기사는_바로_직접_읽기로_전�
             jina_calls.append(url)
             return httpx.Response(401, text="You have been blocked")
         direct_calls.append(url)
+        # 앞 5건은 직접 읽기 실패(Jina 보조 유도), 뒤 5건은 직접 읽기 성공
+        idx = int(url.rsplit("/", 1)[-1])
+        if idx < 5:
+            return httpx.Response(403, text="direct blocked")
+        html = _html_page(f"<div class='article_body'><p>{SYNTHETIC_PARAGRAPH}</p></div>")
         return httpx.Response(200, text=html, headers={"content-type": "text/html; charset=utf-8"})
 
     articles = [_article("프레시안", i) for i in range(10)]
@@ -280,28 +358,25 @@ def test_Jina_401이_연속되면_남은_기사는_바로_직접_읽기로_전�
     finally:
         logger.remove(sink_id)
 
-    # 임계값(3회)만큼만 Jina를 호출하고 나머지 7건은 Jina를 건너뛴다
+    # 직접 읽기 실패 5건 중 앞 3건만 Jina를 시도하고, 3회 연속 401 감지 후 4·5번은 Jina 생략
     assert len(jina_calls) == JINA_BLOCK_CIRCUIT_THRESHOLD
     assert len(direct_calls) == 10
     assert stats.circuit_opened is True
     assert stats.attempted == 10
-    assert stats.succeeded == 10
-    assert stats.failed == 0
+    assert stats.succeeded == 5
+    assert stats.failed == 5
     assert stats.jina_succeeded == 0
     assert stats.jina_failed == JINA_BLOCK_CIRCUIT_THRESHOLD
-    assert stats.direct_succeeded == 10
-    assert all(len(a.summary) >= 80 for a in articles)
-    # 직접 읽기로 모두 성공했으므로 대량 실패 알림은 울리지 않는다
-    assert build_jina_failure_alert(stats, failure_ratio=0.5, min_attempts=10) is None
-    assert any("직접 읽기로 전환" in m for m in logs)
-    assert any("직접읽기 10건" in m for m in logs)
+    assert stats.direct_succeeded == 5
+    assert stats.direct_failed == 5
+    assert any("Jina 보조를 생략" in m for m in logs)
+    assert any("직접읽기 5건" in m for m in logs)
 
 
-def test_Jina_일반_오류가_연속_5회이면_직접_읽기로_전환한다(monkeypatch):
+def test_Jina_일반_오류가_연속_5회이면_Jina_보조를_중단한다(monkeypatch):
     monkeypatch.setattr(scrape, "JINA_RATE_LIMIT_SLEEP", 0)
     monkeypatch.setattr(scrape, "DIRECT_FETCH_SLEEP", 0)
 
-    html = _html_page(f"<div class='news-area'>{SYNTHETIC_PARAGRAPH}</div>")
     jina_calls = 0
 
     def handler(req):
@@ -309,15 +384,68 @@ def test_Jina_일반_오류가_연속_5회이면_직접_읽기로_전환한다(m
         if str(req.url).startswith(JINA_BASE_URL):
             jina_calls += 1
             raise httpx.ReadTimeout("timeout", request=req)
-        return httpx.Response(200, text=html, headers={"content-type": "text/html; charset=utf-8"})
+        return httpx.Response(503, text="direct fail")
 
     articles = [_article("KNN", i) for i in range(8)]
     stats = enrich_articles_with_body(articles, _client(handler))
 
     assert jina_calls == JINA_ERROR_CIRCUIT_THRESHOLD
     assert stats.circuit_opened is True
-    assert stats.succeeded == 8
-    assert stats.failed == 0
+    assert stats.succeeded == 0
+    assert stats.failed == 8
+
+
+def test_scrape_all이_skip_url_hashes에_있는_기사는_본문_읽기를_건너뛴다(monkeypatch, tmp_path):
+    monkeypatch.setattr(scrape, "JINA_RATE_LIMIT_SLEEP", 0)
+    monkeypatch.setattr(scrape, "DIRECT_FETCH_SLEEP", 0)
+
+    cfg = tmp_path / "scrape.yaml"
+    cfg.write_text(
+        "sources:\n"
+        "  - name: 프레시안\n"
+        "    url: https://www.pressian.com/pages/news-politics\n"
+        "    scope: national\n"
+        "    base_url: https://www.pressian.com\n",
+        encoding="utf-8",
+    )
+
+    seen_art = Article(
+        title="이미 본 기사 제목입니다",
+        url="https://www.pressian.com/pages/articles/111111",
+        source="프레시안",
+    )
+    new_art = Article(
+        title="새로 들어온 기사 제목입니다",
+        url="https://www.pressian.com/pages/articles/222222",
+        source="프레시안",
+    )
+
+    monkeypatch.setattr(scrape, "scrape_source", lambda cfg, client: [seen_art, new_art])
+
+    fetched_urls = []
+
+    def fake_enrich(targets, client, **kwargs):
+        fetched_urls.extend(a.url for a in targets)
+        for a in targets:
+            a.summary = SYNTHETIC_PARAGRAPH[:BODY_TRUNCATE_LENGTH]
+        return scrape.JinaFetchStats(attempted=len(targets), succeeded=len(targets), direct_succeeded=len(targets))
+
+    monkeypatch.setattr(scrape, "enrich_articles_with_body", fake_enrich)
+
+    stats = scrape.JinaFetchStats()
+    result = scrape_all(
+        config_path=cfg,
+        jina_stats=stats,
+        skip_url_hashes={seen_art.url_hash},
+    )
+
+    # 전체 수집 목록은 유지하되, 이미 본 기사는 본문 읽기를 건너뛴다
+    assert len(result) == 2
+    assert fetched_urls == [new_art.url]
+    assert seen_art.summary == ""
+    assert "합성 테스트 문장입니다." in new_art.summary
+    assert stats.attempted == 1
+    assert stats.succeeded == 1
 
 
 def test_Jina와_직접읽기_모두_실패해야_최종_실패로_집계하고_알림을_보낸다(monkeypatch):

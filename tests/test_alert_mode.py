@@ -136,7 +136,7 @@ def _patch_pipeline(monkeypatch, tmp_path, articles, send_fn):
     monkeypatch.setattr(main_module, "load_feeds", lambda: [])
     monkeypatch.setattr(scrape_module, "load_scrape_config", lambda: [])
     monkeypatch.setattr(main_module, "collect_all", lambda hours=6: list(articles))
-    monkeypatch.setattr(main_module, "scrape_all", lambda: [])
+    monkeypatch.setattr(main_module, "scrape_all", lambda **kwargs: [])
     monkeypatch.setattr(main_module, "deduplicate_similar", lambda a: a)
     monkeypatch.setattr(main_module, "prefilter_articles", lambda a, s: (a, 0))
     monkeypatch.setattr(main_module, "classify_articles", lambda a, k: (a, 0, 0))
@@ -182,3 +182,22 @@ async def test_run_alert_pipeline_failure_skips_seen(monkeypatch, tmp_path):
 
     assert art.url_hash not in storage.get_seen_hashes()
     assert art.url_hash not in storage.get_alert_seen_hashes()
+
+
+@pytest.mark.asyncio
+async def test_run_alert_pipeline_passes_skip_url_hashes_to_scrape_all(monkeypatch, tmp_path):
+    """속보 파이프라인은 seen + alert_seen 해시를 scrape_all에 넘겨 이미 본 기사의 본문 읽기를 건너뛴다"""
+    storage = _patch_pipeline(monkeypatch, tmp_path, [], _send_true)
+    storage.mark_seen("seen_hash_1", "https://example.com/1", "이미 본 기사")
+    storage.mark_alert_processed("alert_hash_2", "https://example.com/2", "이미 속보 점검한 기사", 3, False)
+
+    captured = {}
+
+    def fake_scrape_all(**kwargs):
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(main_module, "scrape_all", fake_scrape_all)
+    await run_alert_pipeline()
+
+    assert captured.get("skip_url_hashes") == {"seen_hash_1", "alert_hash_2"}
