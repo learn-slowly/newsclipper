@@ -151,3 +151,72 @@ def test_분류_프롬프트에_기부_봉사_기준이_있다():
     assert "정책·예산·노동 쟁점" in prompt
     # 프롬프트는 str.format으로 채우므로 새 문구가 중괄호를 깨지 않아야 한다
     prompt.format(title="t", summary="s", source="src")
+
+
+def test_유튜브_SNS_홍보_매매_맛집은_가산_제외하고_실질_지역뉴스는_유지():
+    """맛집·부동산 매매·임플란트·라이브 스트리밍은 가산 제외, 실질 지역 현안 SNS와 인권 복합어(성매매)는 보호."""
+    promo_articles = [
+        _article("[건-175] 거제 촌집 매매 집 옆 텃밭만 188평 - YouTube", 3, "gyeongnam", summary="거제 주거 공간"),
+        _article("마산역 40년 맛집 잉어회 소개 - YouTube", 3, "gyeongnam", summary="마산 지역 음식"),
+        _article("마산 치과 내비게이션 임플란트 비용 - YouTube", 3, "gyeongnam", summary="마산 의료 안내"),
+        _article("창원 병원 홍보 라이브 스트리밍 - YouTube", 3, "gyeongnam", summary="창원 의료 방송"),
+    ]
+    apply_keyword_boost(promo_articles)
+    assert [a.importance for a in promo_articles] == [3, 3, 3, 3]
+
+    # 실질적 지역 현안을 담은 SNS 글과 성매매/인신매매 사회 기사는 정상 가산
+    real_sns = _article(
+        "경남 김해 고등학교 학교폭력 피해자 보호 조치 미흡 - Instagram",
+        3,
+        "gyeongnam",
+    )
+    rights_news = _article(
+        "[사설] 창원 성매매 집결지 폐쇄 후 여성 인권 대책 서둘러야",
+        3,
+        "gyeongnam",
+    )
+    apply_keyword_boost([real_sns, rights_news])
+    assert real_sns.importance == 4
+    assert rights_news.importance == 4
+
+
+def test_분류_프롬프트에_타정당_정의당언급_및_유튜브SNS_내용판정_기준이_있다():
+    prompt = PROMPT_PATH.read_text(encoding="utf-8")
+    assert "다른 정당" in prompt
+    assert "유튜브·SNS" in prompt
+    assert "실질적 지역 현안" in prompt
+    prompt.format(title="t", summary="s", source="src")
+
+
+def test_행사_시상_표창_예방교육_보도자료는_가산_제외하고_실제_사고_쟁점은_보호():
+    """기념식·시상식·표창·예방교육·안전교육·수료식은 가산 제외 (산재 예방교육 포함), 사고·예산·민주항쟁은 보호."""
+    ceremonial_articles = [
+        _article("마산자유무역지역 기업협회, 산업재해·안전사고 예방교육 열어", 4, "gyeongnam", summary="마산 산재 예방"),
+        _article("창원공단, 산재 예방교육 실시", 3, "gyeongnam"),
+        _article("경남경영인의 날 기념식…노동 유공자 표창", 4, "gyeongnam"),
+        _article("국립마산병원, 대통령 표창 수상 - YouTube", 3, "gyeongnam", summary="마산 의료 기관"),
+        _article("거제시 청년 서포터즈 수료식 개최", 3, "gyeongnam"),
+        _article("거제시장애인체육상 시상식 개최", 3, "gyeongnam"),
+        _article("양산시 노동자 안전교육 실시", 3, "gyeongnam"),
+    ]
+    before = [a.importance for a in ceremonial_articles]
+    apply_keyword_boost(ceremonial_articles)
+    assert [a.importance for a in ceremonial_articles] == before
+
+    # 실제 사고·예산 삭감·민주항쟁 기념식은 예외로 가산 보호
+    protected = [
+        _article("부마민주항쟁 기념식에 창원 시장 참석", 3, "gyeongnam"),
+        _article("거제 조선소 산재 사망 사고…유족, 안전교육 부실 고발", 3, "gyeongnam"),
+        _article("경남도의회, 안전교육 예산 삭감 논란", 3, "gyeongnam"),
+    ]
+    apply_keyword_boost(protected)
+    assert all(a.importance >= 4 for a in protected)
+
+
+def test_분류_프롬프트에_중대재해_4점이상_및_행사성_3점이하_기준이_있다():
+    prompt = PROMPT_PATH.read_text(encoding="utf-8")
+    assert "중대재해·산업재해 사고 발생" in prompt
+    assert "4점 이상" in prompt
+    assert "행사성 보도자료" in prompt
+    assert "3점 이하" in prompt
+    prompt.format(title="t", summary="s", source="src")

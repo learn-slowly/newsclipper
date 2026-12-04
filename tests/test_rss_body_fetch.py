@@ -116,14 +116,20 @@ def test_본문을_채우고_가져왔다고_표시한다(monkeypatch):
     monkeypatch.setattr("src.scrape.time.sleep", lambda s: None)
     article = _hani("노동 기사")
     calls = []
+    ok_html = "<html><body><article><p>" + "가" * 300 + "</p></article></body></html>"
 
     def handler(req):
         calls.append(str(req.url))
-        return httpx.Response(200, text=JINA_BODY)
+        return httpx.Response(
+            200,
+            text=ok_html,
+            headers={"content-type": "text/html; charset=utf-8"},
+        )
 
     stats = enrich_rss_articles_with_body([article], KEYWORDS, _client(handler))
 
     assert len(calls) == 1
+    assert calls[0] == article.url
     assert article.summary == ("가" * 300)[:500]
     assert article.body_fetched is True
     assert stats.attempted == 1 and stats.succeeded == 1 and stats.failed == 0

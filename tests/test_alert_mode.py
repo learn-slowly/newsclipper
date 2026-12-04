@@ -73,12 +73,18 @@ def test_split_message_oversized_no_double_newline():
 from src.keyword_boost import load_keywords
 
 def test_urgent_keywords_configuration():
-    """config/keywords.yaml에 urgent_keywords 항목이 올바르게 정의되어 있는지 검증"""
+    """config/keywords.yaml에 urgent_keywords와 속보 제외 규칙이 올바르게 정의되어 있는지 검증"""
     settings = load_keywords()
     urgent = settings.get("urgent_keywords", [])
+    exclude_phrases = settings.get("urgent_exclude_phrases", [])
+    exclude_titles = settings.get("urgent_exclude_title_keywords", [])
     assert isinstance(urgent, list)
     assert "중대재해" in urgent
     assert "탄핵" in urgent
+    assert "중대재해예방" in exclude_phrases
+    assert "중대재해 예방" in exclude_phrases
+    for kw in ("기념식", "시상식", "표창", "예방교육", "안전교육", "캠페인", "수료식", "워크숍", "포럼", "세미나"):
+        assert kw in exclude_titles
 from src.main import is_urgent_article
 
 
@@ -105,6 +111,64 @@ def test_is_urgent_article_conditions():
     # 5. 3점 이하 기사 + 속보 키워드 -> False (4점 이상 필수)
     a3_kw = Article(title="중대재해 토론회 개최", url="u4", source="s4", importance=3)
     assert is_urgent_article(a3_kw, keywords) is False
+
+
+def test_is_urgent_article_excludes_ceremonial_and_prevention_phrases():
+    """예방·교육 복합어와 행사성 제목은 속보에서 제외하고, 진짜 사고 기사는 예방 언급이 있어도 통과한다"""
+    settings = load_keywords()
+    urgent_kw = settings["urgent_keywords"]
+    exclude_phrases = settings["urgent_exclude_phrases"]
+    exclude_titles = settings["urgent_exclude_title_keywords"]
+
+    # 1. 12/3 실제 오발송 사례: 기념식 + 본문 "중대재해예방 유공 표창" → False
+    false_alarm = Article(
+        title="경남도·경남경총, 경영인의 날 기념식…산업평화상 누구 - 뉴시스",
+        url="u_false1",
+        source="구글알리미-경남노동",
+        importance=5,
+        summary="이날 행사에서는 중대재해예방 유공 표창 수여가 진행됐다.",
+    )
+    assert is_urgent_article(false_alarm, urgent_kw, exclude_phrases, exclude_titles) is False
+
+    # 2. 제목에 '기념식'이 없더라도 본문에 '중대재해예방'만 있으면 복합어 제외로 False
+    prevention_only = Article(
+        title="경남도·경남경총, 경영인의 날 개최",
+        url="u_false2",
+        source="구글알리미-경남노동",
+        importance=5,
+        summary="중대재해예방 유공자에게 상을 전달했다.",
+    )
+    assert is_urgent_article(prevention_only, urgent_kw, exclude_phrases, exclude_titles) is False
+
+    # 3. 행사·교육 제목(예방교육·포럼·세미나 등)은 본문에 중대재해가 있어도 False
+    edu_event = Article(
+        title="마산자유무역지역 기업협회, 산업재해·안전사고 예방교육 열어",
+        url="u_false3",
+        source="경남도민일보",
+        importance=5,
+        summary="중대재해처벌법 대응 방안을 안내했다.",
+    )
+    assert is_urgent_article(edu_event, urgent_kw, exclude_phrases, exclude_titles) is False
+
+    # 4. 진짜 중대재해 사고 기사에 '예방 대책'이 곁가지로 들어가도 정상 통과 (True)
+    real_accident = Article(
+        title="여수산단서 청소 작업 중 석탄 무너져…노동자 1명 심정지·1명 중상",
+        url="u_real1",
+        source="경향신문",
+        importance=4,
+        summary="고용노동부는 중대재해처벌법 위반 여부를 조사하고 유사 사고 예방 대책을 점검하기로 했다.",
+    )
+    assert is_urgent_article(real_accident, urgent_kw, exclude_phrases, exclude_titles) is True
+
+    # 5. 진짜 사고 기사에 '중대재해 발생'과 '중대재해 예방 대책'이 함께 있어도 정상 통과 (True)
+    real_accident_both = Article(
+        title="창원 공장서 중대재해 발생…노동자 1명 사망",
+        url="u_real2",
+        source="경남도민일보",
+        importance=5,
+        summary="노동부는 사고 원인을 조사하고 중대재해 예방 대책을 마련하기로 했다.",
+    )
+    assert is_urgent_article(real_accident_both, urgent_kw, exclude_phrases, exclude_titles) is True
 
 
 import pytest
@@ -136,7 +200,7 @@ def _patch_pipeline(monkeypatch, tmp_path, articles, send_fn):
     monkeypatch.setattr(main_module, "load_feeds", lambda: [])
     monkeypatch.setattr(scrape_module, "load_scrape_config", lambda: [])
     monkeypatch.setattr(main_module, "collect_all", lambda hours=6: list(articles))
-    monkeypatch.setattr(main_module, "scrape_all", lambda: [])
+    monkeypatch.setattr(main_module, "scrape_all", lambda **kwargs: [])
     monkeypatch.setattr(main_module, "deduplicate_similar", lambda a: a)
     monkeypatch.setattr(main_module, "prefilter_articles", lambda a, s: (a, 0))
     monkeypatch.setattr(main_module, "classify_articles", lambda a, k: (a, 0, 0))
@@ -182,3 +246,49 @@ async def test_run_alert_pipeline_failure_skips_seen(monkeypatch, tmp_path):
 
     assert art.url_hash not in storage.get_seen_hashes()
     assert art.url_hash not in storage.get_alert_seen_hashes()
+
+
+@pytest.mark.asyncio
+async def test_run_alert_pipeline_passes_skip_url_hashes_to_scrape_all(monkeypatch, tmp_path):
+    """속보 파이프라인은 seen + alert_seen 해시를 scrape_all에 넘겨 이미 본 기사의 본문 읽기를 건너뛴다"""
+    storage = _patch_pipeline(monkeypatch, tmp_path, [], _send_true)
+    storage.mark_seen("seen_hash_1", "https://example.com/1", "이미 본 기사")
+    storage.mark_alert_processed("alert_hash_2", "https://example.com/2", "이미 속보 점검한 기사", 3, False)
+
+    captured = {}
+
+    def fake_scrape_all(**kwargs):
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(main_module, "scrape_all", fake_scrape_all)
+    await run_alert_pipeline()
+
+    assert captured.get("skip_url_hashes") == {"seen_hash_1", "alert_hash_2"}
+
+
+@pytest.mark.asyncio
+async def test_run_alert_pipeline_blocks_ceremonial_false_alarm(monkeypatch, tmp_path):
+    """속보 파이프라인이 keywords.yaml 제외 규칙으로 행사성 오발송을 차단하고 alert_seen에 미발송 기록한다"""
+    false_alarm = Article(
+        title="경남도·경남경총, 경영인의 날 기념식…산업평화상 누구",
+        url="https://example.com/ceremony-false-alarm",
+        source="구글알리미-경남노동",
+        summary="중대재해예방 유공 표창을 수여했다.",
+        importance=5,
+        classified_ok=True,
+    )
+    sent_called = []
+
+    async def spy_send(*args, **kwargs):
+        sent_called.append(args)
+        return True
+
+    storage = _patch_pipeline(monkeypatch, tmp_path, [false_alarm], spy_send)
+    monkeypatch.setattr(main_module, "load_keywords", load_keywords)
+
+    await run_alert_pipeline()
+
+    assert sent_called == []
+    assert false_alarm.url_hash in storage.get_alert_seen_hashes()
+    assert false_alarm.url_hash not in storage.get_seen_hashes()

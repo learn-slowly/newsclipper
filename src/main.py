@@ -116,13 +116,30 @@ def calculate_cost(
     )
 
 
-def is_urgent_article(article: Article, urgent_keywords: list[str]) -> bool:
-    """속보 대상 기사인지 판정 (중요도 4점 이상 + 속보 긴급 키워드 필수 포함)"""
+def is_urgent_article(
+    article: Article,
+    urgent_keywords: list[str],
+    exclude_phrases: list[str] | None = None,
+    exclude_title_keywords: list[str] | None = None,
+) -> bool:
+    """속보 대상 기사인지 판정한다.
+
+    - 중요도 4점 이상이어야 한다.
+    - 제목에 행사·시상·교육성 제외 키워드(exclude_title_keywords)가 있으면 제외한다.
+    - 제목+요약에서 예방·교육 복합 표현(exclude_phrases)을 먼저 걷어낸 뒤
+      속보 긴급 키워드(urgent_keywords)가 남아 있어야 속보로 판정한다.
+    """
     if article.importance < 4:
         return False
     if not urgent_keywords:
         return False
+    if exclude_title_keywords and any(kw in article.title for kw in exclude_title_keywords):
+        return False
     text = f"{article.title} {article.summary}"
+    if exclude_phrases:
+        for phrase in exclude_phrases:
+            if phrase:
+                text = text.replace(phrase, " ")
     return any(kw in text for kw in urgent_keywords)
 
 
@@ -234,7 +251,8 @@ async def run_pipeline():
 
         logger.info("📥 Step 1-b: 웹 스크래핑 (경남 지역 매체)")
         jina_stats = JinaFetchStats()
-        scraped = scrape_all(jina_stats=jina_stats)
+        seen_hashes = storage.get_seen_hashes()
+        scraped = scrape_all(jina_stats=jina_stats, skip_url_hashes=seen_hashes)
         articles.extend(scraped)
 
         # 본문 가져오기 대량 실패 알림은 RSS 매체 본문 가져오기(3-c)까지 합산해
@@ -516,9 +534,13 @@ async def run_alert_pipeline():
         for s in scrape_sources:
             trusted_sources.add(s["name"])
 
+        # 이미 처리한 기사 해시 (정기 브리핑 seen + 이미 속보 점검한 alert_seen)
+        # 스크래핑 단계에 미리 넘겨 이미 본 기사는 본문 읽기를 건너뛴다.
+        seen_hashes = storage.get_seen_hashes() | storage.get_alert_seen_hashes()
+
         # 1. 수집
         articles = collect_all(hours=6)
-        articles.extend(scrape_all())
+        articles.extend(scrape_all(skip_url_hashes=seen_hashes))
         if not articles:
             logger.info("수집된 기사가 없습니다")
             return
@@ -533,7 +555,6 @@ async def run_alert_pipeline():
         articles = unique
 
         # DB 중복 제거 (정기 브리핑 seen + 이미 속보 점검한 alert_seen)
-        seen_hashes = storage.get_seen_hashes().union(storage.get_alert_seen_hashes())
         articles = [a for a in articles if a.url_hash not in seen_hashes]
         if not articles:
             logger.info("신규 기사가 없습니다")
@@ -555,13 +576,21 @@ async def run_alert_pipeline():
         articles = apply_keyword_boost(articles)
         articles = apply_trusted_boost(articles, trusted_sources)
 
-        # 속보 판정 (중요도 5점 OR 중요도 4점 이상 + 속보 긴급 키워드 포함)
+        # 속보 판정 (중요도 4점 이상 + 속보 긴급 키워드 포함, 행사성 제목·예방 복합 표현 제외)
         settings = load_keywords()
         urgent_keywords = settings.get("urgent_keywords", [])
+        urgent_exclude_phrases = settings.get("urgent_exclude_phrases", [])
+        urgent_exclude_title_keywords = settings.get("urgent_exclude_title_keywords", [])
         # 비속보 기사는 alert_seen에 미리 기록 (미발송 상태, 재분류 방지)
         non_urgent = [
             a for a in articles
-            if a.classified_ok and not is_urgent_article(a, urgent_keywords)
+            if a.classified_ok
+            and not is_urgent_article(
+                a,
+                urgent_keywords,
+                exclude_phrases=urgent_exclude_phrases,
+                exclude_title_keywords=urgent_exclude_title_keywords,
+            )
         ]
         for article in non_urgent:
             storage.mark_alert_processed(
@@ -569,7 +598,15 @@ async def run_alert_pipeline():
             )
 
         # 속보 대상 추출
-        urgent_articles = [a for a in articles if is_urgent_article(a, urgent_keywords)]
+        urgent_articles = [
+            a for a in articles
+            if is_urgent_article(
+                a,
+                urgent_keywords,
+                exclude_phrases=urgent_exclude_phrases,
+                exclude_title_keywords=urgent_exclude_title_keywords,
+            )
+        ]
         if not urgent_articles:
             logger.info("속보 대상 기사가 없습니다")
             return
