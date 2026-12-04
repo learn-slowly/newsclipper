@@ -28,6 +28,7 @@ from src.keyword_boost import apply_keyword_boost, apply_trusted_boost, load_key
 from src.scrape import (
     JinaFetchStats,
     build_jina_failure_alert,
+    enrich_primary_articles_for_summary,
     enrich_rss_articles_with_body,
     load_jina_alert_config,
     scrape_all,
@@ -396,10 +397,20 @@ async def run_pipeline():
         for s in sections:
             logger.info(f"  {s.emoji} {s.name}: {len(s.groups)}건 (기사 {len(s.articles)}건)")
 
+        # 5-b. 요약 직전 짧은 소개글(주로 구글알리미) 대표 기사 본문 보완
+        # 최종 발송 묶음의 대표 기사 중 요약문이 짧고(200자 미만) 유튜브·SNS가 아닌 기사만
+        # 원문 앞부분(최대 500자)을 직접 읽어 Sonnet 요약 품질을 높인다.
+        # 새로 채운 본문은 body_fetched=True로 표시해 seen.db에 저장하지 않는다 (저작권).
+        to_summarize = [g.primary for s in sections for g in s.groups]
+        logger.info("📥 Step 5-b: 발송 대표 기사 짧은 본문 보완")
+        enrich_primary_articles_for_summary(
+            to_summarize,
+            skip_jina=jina_stats.circuit_opened,
+        )
+
         # 6. 2차 요약 (Sonnet) — 발송할 묶음의 대표 기사만 요약
         # 같은 사건 기사는 대표 하나만 요약하고, 나머지는 링크로만 붙는다.
         logger.info("📝 Step 6: AI 요약 (Sonnet)")
-        to_summarize = [g.primary for s in sections for g in s.groups]
         logger.info(f"요약 대상: {len(to_summarize)}건 (발송 묶음의 대표 기사만)")
         monthly_cost = storage.get_monthly_cost()
         _summarized, sonnet_in, sonnet_out = summarize_articles(

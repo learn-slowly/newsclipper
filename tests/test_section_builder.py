@@ -504,3 +504,29 @@ def test_미해석_구글뉴스는_요약이_길어도_본문_있는_지역지�
     sections = build_sections([gnews, local], active_sections={1}, min_importance=4)
     group = sections[0].groups[0]
     assert group.primary.source == "경남도민일보"
+
+
+def test_같은_사건_묶기에서_본문_넉넉한_일반매체가_짧은_구글알리미보다_대표():
+    """본문이 넉넉한 일반 매체(200자 이상)는 중요도가 같거나 1점 낮아도 짧은 구글알리미 미리보기(80~110자)보다 대표가 된다."""
+    alert = Article(
+        title="부산은행·경남은행 통합 논의 본격화 - 한겨레",
+        url="https://www.google.com/url?rct=j&sa=t&url=https://www.hani.co.kr/arti/1&ct=ga",
+        source="구글알리미-경남노동",
+        summary="부산은행과 경남은행 통합 논의가 본격화하면서 지역 노동계 반발이 커지고 있다. 짧은 미리보기 90자 수준.",
+    )
+    alert.category, alert.importance, alert.scope = "labor", 5, "gyeongnam"
+
+    local = Article(
+        title="부산은행·경남은행 통합 논의 본격화…지역 노동계 반발",
+        url="https://www.knnews.co.kr/news/articleView.php?idxno=99999",
+        source="경남신문",
+        summary="부산은행과 경남은행 통합 추진 움직임이 본격화되면서 경남 노동계와 정치권이 독립경영 보장을 요구하며 강하게 반발하고 있다. " * 4,
+    )
+    local.category, local.importance, local.scope = "labor", 4, "gyeongnam"
+
+    sections = build_sections([alert, local], active_sections={1}, min_importance=4)
+    assert len(sections) == 1
+    assert len(sections[0].groups) == 1
+    group = sections[0].groups[0]
+    assert group.primary.source == "경남신문"
+    assert [a.source for a in group.related] == ["구글알리미-경남노동"]

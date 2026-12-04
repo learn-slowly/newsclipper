@@ -27,8 +27,12 @@ from src.collect import (
 )
 from src.scrape import (
     JinaFetchStats,
+    SHORT_SUMMARY_ENRICH_THRESHOLD,
+    enrich_primary_articles_for_summary,
     enrich_rss_articles_with_body,
+    is_non_article_body_url,
     select_rss_body_targets,
+    select_short_summary_targets,
 )
 from src.storage import Storage
 
@@ -352,3 +356,135 @@ def test_구글뉴스_본문_가져온_기사는_DB에_summary를_저장하지_�
     with sqlite3.connect(db_path) as conn:
         row = conn.execute("SELECT summary FROM articles").fetchone()
     assert row == ("",)
+
+
+# ── 요약 직전 짧은 대표 기사(구글알리미 등) 본문 보완 ──────────
+
+
+def test_유튜브_SNS_주소_판별은_구글리다이렉트까지_풀어서_검사():
+    assert is_non_article_body_url("https://www.youtube.com/watch?v=abc") is True
+    assert is_non_article_body_url("https://youtu.be/abc") is True
+    assert is_non_article_body_url("https://www.instagram.com/p/xyz/") is True
+    assert is_non_article_body_url("https://m.facebook.com/story.php?id=1") is True
+    assert is_non_article_body_url("https://x.com/user/status/123") is True
+    assert is_non_article_body_url("https://twitter.com/user/status/123") is True
+    assert (
+        is_non_article_body_url(
+            "https://www.google.com/url?rct=j&sa=t&url=https://www.instagram.com/reel/abc/&ct=ga"
+        )
+        is True
+    )
+    assert (
+        is_non_article_body_url(
+            "https://www.google.com/url?rct=j&sa=t&url=https://www.idomin.com/news/123&ct=ga"
+        )
+        is False
+    )
+
+
+def test_요약직전_본문보완_대상은_200자미만_비SNS_대표기사만_선별():
+    short_alert = Article(
+        title="경남교육청, 이주배경 학생 진학 상담 - 전국매일신문",
+        url="https://www.google.com/url?rct=j&sa=t&url=https://www.jeonmae.co.kr/news/1318819&ct=ga",
+        source="구글알리미-경남정치",
+        summary="정치일반곽상언 국회의원, 종로 주얼리산업 육성 국비 20억 확보 등 타 기사 미리보기 " * 2,
+    )
+    assert len(short_alert.summary) < SHORT_SUMMARY_ENRICH_THRESHOLD
+
+    long_article = Article(
+        title="경남도민일보 일반 기사",
+        url="https://www.idomin.com/news/1",
+        source="경남도민일보",
+        summary="가" * 250,
+    )
+    already_fetched = Article(
+        title="한겨레 이미 본문 읽은 기사",
+        url="https://www.hani.co.kr/arti/1",
+        source="한겨레",
+        summary="나" * 120,
+        body_fetched=True,
+    )
+    yt_alert = Article(
+        title="유튜브 영상 - YouTube",
+        url="https://www.google.com/url?rct=j&sa=t&url=https://www.youtube.com/watch?v=xyz&ct=ga",
+        source="구글알리미-거제",
+        summary="짧은 유튜브 설명",
+    )
+    insta_alert = Article(
+        title="인스타그램 게시물 - Instagram",
+        url="https://www.google.com/url?rct=j&sa=t&url=https://www.instagram.com/p/abc/&ct=ga",
+        source="구글알리미-김해",
+        summary="짧은 인스타 설명",
+    )
+
+    targets = select_short_summary_targets(
+        [short_alert, long_article, already_fetched, yt_alert, insta_alert]
+    )
+    assert targets == [short_alert]
+
+
+def test_요약직전_구글알리미_원문URL_추출후_직접읽기_및_DB미저장(monkeypatch, tmp_path):
+    monkeypatch.setattr("src.scrape.time.sleep", lambda s: None)
+    real_url = "https://www.jeonmae.co.kr/news/articleView.html?idxno=1318819"
+    google_url = f"https://www.google.com/url?rct=j&sa=t&url={real_url}&ct=ga&usg=TEST"
+    article = Article(
+        title="경남교육청, 이주배경 학생 맞춤형 진학 상담 운영 - 전국매일신문",
+        url=google_url,
+        source="구글알리미-경남정치",
+        summary="짧은 구글알리미 미리보기 90자 " * 3,
+        low_content=True,
+    )
+    original_hash = article.url_hash
+    requested_urls = []
+    body_text = "경상남도교육청은 도내 이주배경 학생의 진학 격차를 해소하기 위해 맞춤형 진학 상담 프로그램을 본격 운영한다고 밝혔다. " * 10
+    ok_html = f"<html><body><article><p>{body_text}</p></article></body></html>"
+
+    def handler(req: httpx.Request):
+        requested_urls.append(str(req.url))
+        assert str(req.url) == real_url
+        return httpx.Response(
+            200,
+            content=ok_html.encode("utf-8"),
+            headers={"content-type": "text/html; charset=utf-8"},
+        )
+
+    stats = enrich_primary_articles_for_summary([article], client=_client(handler))
+
+    assert requested_urls == [real_url]
+    assert article.url == google_url
+    assert article.url_hash == original_hash
+    assert len(article.summary) == 500
+    assert article.summary.startswith("경상남도교육청은 도내 이주배경 학생")
+    assert article.body_fetched is True
+    assert article.low_content is False
+    assert stats.attempted == 1 and stats.direct_succeeded == 1 and stats.failed == 0
+
+    # 저작권 준수: 새로 읽어온 원문은 seen.db에 저장하지 않는다
+    db_path = tmp_path / "seen.db"
+    storage = Storage(db_path)
+    storage.save_articles([article], briefing_date="2026-12-04")
+    with sqlite3.connect(db_path) as conn:
+        saved_summary = conn.execute("SELECT summary FROM articles").fetchone()[0]
+    assert saved_summary == ""
+
+
+def test_요약직전_본문보완_실패_시간초과시_기존_소개글_유지(monkeypatch):
+    monkeypatch.setattr("src.scrape.time.sleep", lambda s: None)
+    original_snippet = "양산시가 내년부터 아동급식카드 결제 시스템을 개편해 배달앱 결제도 지원하기로 했다. 기존 소개글 유지 테스트."
+    article = Article(
+        title="양산 아동급식카드 확 바뀐다…배달앱 결제도 가능 - 부산일보",
+        url="https://www.google.com/url?rct=j&sa=t&url=https://www.busan.com/view/123&ct=ga",
+        source="구글알리미-양산",
+        summary=original_snippet,
+    )
+
+    def timeout_handler(req: httpx.Request):
+        raise httpx.ReadTimeout("timed out", request=req)
+
+    stats = enrich_primary_articles_for_summary(
+        [article], client=_client(timeout_handler), skip_jina=True
+    )
+
+    assert article.summary == original_snippet
+    assert article.body_fetched is False
+    assert stats.attempted == 1 and stats.failed == 1

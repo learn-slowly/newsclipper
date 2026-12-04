@@ -15,7 +15,7 @@ from difflib import SequenceMatcher
 from loguru import logger
 
 from src import MIN_CONTENT_LENGTH
-from src.collect import Article, is_google_news_article_url
+from src.collect import Article, _is_google_redirect_url, is_google_news_article_url
 
 
 # 같은 사건으로 묶는 제목 유사도 임계값
@@ -23,6 +23,9 @@ from src.collect import Article, is_google_news_article_url
 # 이전에는 "키워드 2개 이상 겹침" 규칙도 있었으나, 같은 사건이 아니라 비슷한 주제까지
 # 묶어버려(창원 시내버스 기사에 우체국 택배 기사가 붙는 식) 제거했다.
 TITLE_SIMILARITY_THRESHOLD = 0.45
+
+# 대표 기사 선정 시 "본문이 넉넉한 일반 기사"로 보는 기준 길이 (80~110자 구글알리미 미리보기와 구분)
+RICH_CONTENT_LENGTH = 200
 
 
 @dataclass
@@ -273,7 +276,7 @@ def build_sections(
         ]
         if matched:
             matched.sort(
-                key=lambda a: (a.importance, _has_sufficient_content(a)),
+                key=lambda a: (a.importance, _content_quality_tier(a), len((a.summary or "").strip())),
                 reverse=True,
             )
             per_section[number] = _group_similar(matched)
@@ -283,7 +286,7 @@ def build_sections(
             matched = [a for a, r in placed if r == region]
             if matched:
                 matched.sort(
-                    key=lambda a: (a.importance, _has_sufficient_content(a)),
+                    key=lambda a: (a.importance, _content_quality_tier(a), len((a.summary or "").strip())),
                     reverse=True,
                 )
                 per_section[(SIGUN_SECTION_NUMBER, region)] = _group_similar(matched)
@@ -463,17 +466,48 @@ def _has_sufficient_content(article: Article) -> bool:
     return len((article.summary or "").strip()) >= MIN_CONTENT_LENGTH
 
 
-def _primary_sort_key(article: Article) -> tuple[bool, int, int]:
+def _is_short_google_alert_preview(article: Article) -> bool:
+    """80~110자 수준의 짧은 구글알리미 검색 미리보기인지 판정한다.
+
+    구글알리미 미리보기는 종종 본문 일부나 옆줄 타 기사 목록만 담겨 있어
+    본문이 넉넉한 일반 매체 기사(200자 이상)보다 대표 기사 순위를 낮춘다.
+    """
+    if getattr(article, "body_fetched", False):
+        return False
+    is_alert = _is_google_redirect_url(article.url) or (article.source or "").startswith("구글알리미")
+    if not is_alert:
+        return False
+    return len((article.summary or "").strip()) < RICH_CONTENT_LENGTH
+
+
+def _content_quality_tier(article: Article) -> int:
+    """대표 기사 선정용 본문 충실도 등급을 반환한다 (높을수록 우선).
+
+    - 2: 본문이 충분한 일반 매체 기사 또는 200자 이상의 넉넉한 본문
+    - 1: 80~199자 수준의 짧은 구글알리미 검색 미리보기 (요약 전 본문 보완 가능)
+    - 0: 본문 없음·미확인·유튜브·미해석 구글뉴스 중계 주소
+    """
+    if not _has_sufficient_content(article):
+        return 0
+    if _is_short_google_alert_preview(article):
+        return 1
+    return 2
+
+
+def _primary_sort_key(article: Article) -> tuple[int, int, bool, int]:
     """같은 사건 묶음에서 대표 기사(primary)를 고르는 우선순위 키
 
-    1. 본문이 충분한 기사를 본문 없는 기사보다 먼저 고른다 (요약 없음 방지)
-    2. 본문 확보 여부가 같으면 중요도가 높은 기사를 우선한다
-    3. 중요도까지 같으면 요약문이 더 긴 기사를 우선한다
+    1. 본문 충실도 등급: 일반 매체 충분 본문(2) > 짧은 구글알리미 미리보기(1) > 본문 없음(0)
+    2. 등급이 같으면 중요도가 높은 기사를 우선한다
+    3. 중요도까지 같으면 200자 이상 넉넉한 본문을 우선한다
+    4. 마지막으로 요약문이 더 긴 기사를 우선한다
     """
+    summary_len = len((article.summary or "").strip())
     return (
-        _has_sufficient_content(article),
+        _content_quality_tier(article),
         article.importance,
-        len((article.summary or "").strip()),
+        summary_len >= RICH_CONTENT_LENGTH,
+        summary_len,
     )
 
 
