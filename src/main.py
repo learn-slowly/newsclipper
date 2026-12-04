@@ -104,6 +104,15 @@ SONNET_OUTPUT_COST_PER_TOKEN = 15.00 / 1_000_000
 # 일일 비용 경고 임계값
 DAILY_COST_WARNING = 1.5
 
+# 속보 실제 사건 예외 판정 전 제목에서 먼저 걷어낼 예정·전망 복합 표현
+# 예: "탄핵안 발의 예정"이 "탄핵안 발의" 예외에 잘못 걸리지 않게 방지한다.
+URGENT_PLANNED_PHRASES = (
+    "발의 예정",
+    "추진 예정",
+    "돌입 예정",
+    "청구 예정",
+)
+
 
 def calculate_cost(
     classify_in: int, classify_out: int, sonnet_in: int, sonnet_out: int
@@ -122,11 +131,16 @@ def is_urgent_article(
     urgent_keywords: list[str],
     exclude_phrases: list[str] | None = None,
     exclude_title_keywords: list[str] | None = None,
+    soft_exclude_title_keywords: list[str] | None = None,
+    confirmed_event_keywords: list[str] | None = None,
 ) -> bool:
     """속보 대상 기사인지 판정한다.
 
     - 중요도 4점 이상이어야 한다.
-    - 제목에 행사·시상·교육성 제외 키워드(exclude_title_keywords)가 있으면 제외한다.
+    - 제목에 행사·시상·교육·사설·칼럼·신문 요약 키워드(exclude_title_keywords)가 있으면 무조건 제외한다.
+    - 제목에 단순 발언·촉구·전망 키워드(soft_exclude_title_keywords)가 있으면 제외한다.
+      단, 제목에 실제 긴급 사건 발생 표현(confirmed_event_keywords: 총파업 돌입, 산재 사망,
+      구속영장 청구/발부, 탄핵안 발의/가결 등 — '발의 예정' 등 예정 표현 제외)이 함께 있으면 예외로 허용한다.
     - 제목+요약에서 예방·교육 복합 표현(exclude_phrases)을 먼저 걷어낸 뒤
       속보 긴급 키워드(urgent_keywords)가 남아 있어야 속보로 판정한다.
     """
@@ -134,9 +148,20 @@ def is_urgent_article(
         return False
     if not urgent_keywords:
         return False
-    if exclude_title_keywords and any(kw in article.title for kw in exclude_title_keywords):
+    title = article.title or ""
+    if exclude_title_keywords and any(kw in title for kw in exclude_title_keywords):
         return False
-    text = f"{article.title} {article.summary}"
+    if soft_exclude_title_keywords and any(kw in title for kw in soft_exclude_title_keywords):
+        title_without_planned = title
+        for planned in URGENT_PLANNED_PHRASES:
+            title_without_planned = title_without_planned.replace(planned, " ")
+        has_confirmed_event = bool(
+            confirmed_event_keywords
+            and any(ev in title_without_planned for ev in confirmed_event_keywords)
+        )
+        if not has_confirmed_event:
+            return False
+    text = f"{title} {article.summary}"
     if exclude_phrases:
         for phrase in exclude_phrases:
             if phrase:
@@ -587,11 +612,13 @@ async def run_alert_pipeline():
         articles = apply_keyword_boost(articles)
         articles = apply_trusted_boost(articles, trusted_sources)
 
-        # 속보 판정 (중요도 4점 이상 + 속보 긴급 키워드 포함, 행사성 제목·예방 복합 표현 제외)
+        # 속보 판정 (중요도 4점 이상 + 속보 긴급 키워드 포함, 사설·행사·단순 발언/전망·예방 복합 표현 제외)
         settings = load_keywords()
         urgent_keywords = settings.get("urgent_keywords", [])
         urgent_exclude_phrases = settings.get("urgent_exclude_phrases", [])
         urgent_exclude_title_keywords = settings.get("urgent_exclude_title_keywords", [])
+        urgent_soft_exclude_title_keywords = settings.get("urgent_soft_exclude_title_keywords", [])
+        urgent_confirmed_event_keywords = settings.get("urgent_confirmed_event_keywords", [])
         # 비속보 기사는 alert_seen에 미리 기록 (미발송 상태, 재분류 방지)
         non_urgent = [
             a for a in articles
@@ -601,6 +628,8 @@ async def run_alert_pipeline():
                 urgent_keywords,
                 exclude_phrases=urgent_exclude_phrases,
                 exclude_title_keywords=urgent_exclude_title_keywords,
+                soft_exclude_title_keywords=urgent_soft_exclude_title_keywords,
+                confirmed_event_keywords=urgent_confirmed_event_keywords,
             )
         ]
         for article in non_urgent:
@@ -616,6 +645,8 @@ async def run_alert_pipeline():
                 urgent_keywords,
                 exclude_phrases=urgent_exclude_phrases,
                 exclude_title_keywords=urgent_exclude_title_keywords,
+                soft_exclude_title_keywords=urgent_soft_exclude_title_keywords,
+                confirmed_event_keywords=urgent_confirmed_event_keywords,
             )
         ]
         if not urgent_articles:

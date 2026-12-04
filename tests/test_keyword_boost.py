@@ -220,3 +220,32 @@ def test_분류_프롬프트에_중대재해_4점이상_및_행사성_3점이하
     assert "행사성 보도자료" in prompt
     assert "3점 이하" in prompt
     prompt.format(title="t", summary="s", source="src")
+
+
+def test_일반_건강_생활상식_칼럼은_가산_제외된다():
+    """12/3 실사례 '[거제 건강 톡톡] 아픈 근로자, 업무에 복귀해도 괜찮을까?' 등 건강 칼럼은 가산을 받지 않는다."""
+    health_columns = [
+        _article(
+            "[거제 건강 톡톡] 아픈 근로자, 업무에 복귀해도 괜찮을까?",
+            4,
+            "gyeongnam",
+            summary="근로자의 건강 상태와 업무 환경을 함께 살펴보는 직업환경의학은 산업현장의 안전을 위한 접근이다.",
+        ),
+        _article("[거제 건강톡톡] 노동자 허리 디스크 예방법", 3, "gyeongnam", summary="거제 노동자 건강"),
+        _article("[건강칼럼] 산재 이후 재활 운동과 생활 습관", 3, "gyeongnam", summary="창원 산재 의료"),
+        _article("[건강상식] 겨울철 경남 어르신 낙상 예방", 3, "gyeongnam", summary="경남 노인 복지"),
+        _article("[의료상식] 양산 직장인 만성 피로 관리법", 3, "gyeongnam", summary="양산 의료"),
+    ]
+    before = [a.importance for a in health_columns]
+    apply_keyword_boost(health_columns)
+    assert [a.importance for a in health_columns] == before
+
+
+def test_분류_프롬프트에_건강칼럼_3점이하_및_주요노조_전면파업예고_4점이상_기준이_있다():
+    prompt = PROMPT_PATH.read_text(encoding="utf-8")
+    assert "일반 건강·생활 상식·교양 칼럼" in prompt
+    assert "전면파업 예고" in prompt
+    assert "총파업 예고" in prompt
+    assert "단식농성 돌입" in prompt
+    assert "근로복지공단" in prompt
+    prompt.format(title="t", summary="s", source="src")
