@@ -13,6 +13,8 @@ from typing import Optional, Set
 
 from loguru import logger
 
+from src.collect import _is_google_redirect_url, compute_url_hash
+
 
 # 기본 DB 경로
 DEFAULT_DB_PATH = Path(__file__).parent.parent / "state" / "seen.db"
@@ -20,8 +22,9 @@ DEFAULT_DB_PATH = Path(__file__).parent.parent / "state" / "seen.db"
 # 보존 정책 (state/seen.db는 매 실행마다 git에 커밋되므로 크기를 관리해야 한다)
 # GitHub은 파일 하나가 100MB를 넘으면 push를 거부하므로, 한참 아래에서 상한을 잡는다.
 DEFAULT_ARTICLE_RETENTION_DAYS = 45   # articles: 이슈 추적(7일)·주간 요약(7일)에 충분한 여유
-DEFAULT_SEEN_RETENTION_DAYS = 30      # seen/alert_seen: 중복 체크는 최근 7일만 조회
+DEFAULT_SEEN_RETENTION_DAYS = 30      # seen/alert_seen: 중복 체크 기본 조회 전체(30일 보관분)
 DEFAULT_MAX_DB_SIZE_MB = 50.0         # 이 크기를 넘으면 오래된 기사부터 추가 삭제
+DEFAULT_RECENT_SENT_HOURS = 48        # 회차 간 중복 발송 방지용 최근 발송 기사 조회 시간(시간)
 
 
 def _summary_for_storage(article) -> str:
@@ -146,17 +149,46 @@ class Storage:
             conn.commit()
             logger.debug("데이터베이스 초기화 완료")
 
-    def get_seen_hashes(self, days: int = 7) -> Set[str]:
-        """최근 N일간 처리한 기사의 URL 해시 목록 반환"""
-        cutoff = (datetime.now() - timedelta(days=days)).isoformat()
+    def get_seen_hashes(self, days: Optional[int] = None) -> Set[str]:
+        """처리 완료된 기사의 URL 해시 목록 반환.
 
+        Args:
+            days: None이면 seen 테이블 보관 전체(기본 30일치)를 반환해 7일 이상
+                  홈페이지에 남아 있는 기사의 반복 재발송을 막는다.
+                  정수를 넘기면 최근 N일간 기록만 반환한다(하위 호환).
+        """
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            if days is None:
+                cursor.execute("SELECT url_hash, url FROM seen")
+            else:
+                cutoff = (datetime.now() - timedelta(days=days)).isoformat()
+                cursor.execute(
+                    "SELECT url_hash, url FROM seen WHERE first_seen_at >= ?",
+                    (cutoff,),
+                )
+            hashes: Set[str] = set()
+            for url_hash, url in cursor.fetchall():
+                hashes.add(url_hash)
+                # 과거 구글 알리미 중계 주소 기준으로 저장된 seen 레코드도
+                # 실제 기사 주소 기준 해시와 즉시 호환되도록 함께 포함한다.
+                if url and _is_google_redirect_url(url):
+                    hashes.add(compute_url_hash(url))
+            return hashes
+
+    def get_recent_sent_titles(self, hours: int = DEFAULT_RECENT_SENT_HOURS) -> list[str]:
+        """최근 N시간 이내 실제로 발송된(ai_summary가 비어 있지 않은) 기사 제목 목록 반환."""
+        cutoff = (datetime.now() - timedelta(hours=hours)).isoformat()
         with sqlite3.connect(self.db_path) as conn:
             cursor = conn.cursor()
             cursor.execute(
-                "SELECT url_hash FROM seen WHERE first_seen_at >= ?",
+                """SELECT title FROM articles
+                   WHERE created_at >= ?
+                     AND ai_summary IS NOT NULL
+                     AND TRIM(ai_summary) != ''""",
                 (cutoff,),
             )
-            return {row[0] for row in cursor.fetchall()}
+            return [row[0] for row in cursor.fetchall()]
 
     def mark_seen(self, url_hash: str, url: str, title: str):
         """기사를 처리 완료로 기록"""

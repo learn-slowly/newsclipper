@@ -22,7 +22,7 @@ import argparse
 from dotenv import load_dotenv
 from loguru import logger
 
-from src.collect import Article, collect_all, load_feeds
+from src.collect import Article, collect_all, deduplicate_by_url_hash, load_feeds
 from src.classify import classify_articles
 from src.keyword_boost import apply_keyword_boost, apply_trusted_boost, load_keywords, prefilter_articles
 from src.scrape import (
@@ -288,14 +288,8 @@ async def run_pipeline():
                 logger.warning("수집된 기사가 없습니다")
                 return
 
-            # URL 기준 중복 제거 (RSS와 스크래핑 간 겹칠 수 있음)
-            seen_urls = set()
-            unique = []
-            for a in articles:
-                if a.url not in seen_urls:
-                    seen_urls.add(a.url)
-                    unique.append(a)
-            articles = unique
+            # URL 해시 기준 중복 제거 (RSS·스크래핑·구글알리미 간 겹치는 기사 통합, 원매체 우선)
+            articles = deduplicate_by_url_hash(articles)
 
             total_collected = len(articles)
 
@@ -309,7 +303,8 @@ async def run_pipeline():
 
             # 3. 제목 유사도 중복 제거
             logger.info("🔗 Step 3: 유사 제목 중복 제��")
-            articles = deduplicate_similar(articles)
+            recent_sent_titles = storage.get_recent_sent_titles()
+            articles = deduplicate_similar(articles, recent_titles=recent_sent_titles)
 
             if not articles:
                 logger.info("유사 중복 제거 후 기사가 없습니다")
@@ -581,14 +576,8 @@ async def run_alert_pipeline():
             logger.info("수집된 기사가 없습니다")
             return
 
-        # URL 중복 제거
-        seen_urls = set()
-        unique = []
-        for a in articles:
-            if a.url not in seen_urls:
-                seen_urls.add(a.url)
-                unique.append(a)
-        articles = unique
+        # URL 해시 기준 중복 제거 (원매체 직접 기사 우선)
+        articles = deduplicate_by_url_hash(articles)
 
         # DB 중복 제거 (정기 브리핑 seen + 이미 속보 점검한 alert_seen)
         articles = [a for a in articles if a.url_hash not in seen_hashes]

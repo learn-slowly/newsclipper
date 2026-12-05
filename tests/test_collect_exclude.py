@@ -230,3 +230,111 @@ def test_keywords_yaml_has_required_collect_exclude_domains():
     assert "/tag/" in rules.get("url_path_patterns", [])
     assert "/newsList" in rules.get("url_path_patterns", [])
     assert rules.get("min_title_length") == 5
+    # 구인·채용 도메인 및 타 시도 제외 키워드 포함 확인
+    job_domains = {
+        "albamon.com", "alba.co.kr", "carepartner.kr", "jobkorea.co.kr",
+        "saramin.co.kr", "incruit.com", "work.go.kr", "wanted.co.kr",
+        "nurse-link.co.kr", "catch.co.kr", "jobplanet.co.kr",
+    }
+    assert job_domains.issubset(domains)
+    assert "충북" in rules.get("other_region_exclude_keywords", [])
+    assert "경기도의회" in rules.get("other_region_exclude_keywords", [])
+
+
+def test_job_recruiting_domains_are_excluded():
+    """구인·채용 사이트 도메인은 구글 알리미 수집 단계에서 차단된다"""
+    rules = load_collect_exclude_rules()
+    job_cases = [
+        ("https://www.albamon.com/jobs/detail/12345", "KFC 김해장유점에서 정직원을 모집합니다. - 알바몬"),
+        ("https://www.carepartner.kr/jobs/999", "김해시 진영읍 요양보호사 구합니다. | 케어파트너"),
+        ("https://www.jobkorea.co.kr/Recruit/GI_Read/1", "김해보훈요양원 요양보호직 채용 | 잡코리아"),
+        ("https://www.saramin.co.kr/zf_user/company-info/view", "(주)마산 기업리뷰 - 사람인"),
+        ("https://m.incruit.com/job/12345", "창원캠퍼스 교육생 모집 - 인크루트"),
+        ("https://nurse-link.co.kr/jobs/77", "김해더큰병원 간호사 채용공고 - 널스링크"),
+        ("https://matchingbank.career.co.kr/job/1", "마산 어린이집 대체교사 채용"),
+    ]
+    for target, title in job_cases:
+        reason = get_collect_exclude_reason(_google_redirect(target), title, rules)
+        assert reason is not None and "제외 도메인" in reason
+
+
+def test_other_region_articles_excluded_only_for_untrusted_gyeongnam_feeds():
+    """경남 전용 비신뢰 피드에서 타 시도 기사는 제외하고, 경남 동시 언급 기사·전국 피드는 통과시킨다"""
+    rules = load_collect_exclude_rules()
+    news_url = _google_redirect("https://www.yna.co.kr/view/AKR202612040001")
+
+    # 1. 경남 비신뢰 피드 + 타 시도 단독 기사 → 제외
+    assert get_collect_exclude_reason(
+        news_url,
+        "충북도 '일하는 밥퍼' 중단 위기…도의회 예비심사서 칼질 - 연합뉴스",
+        rules,
+        scope="gyeongnam",
+        is_untrusted=True,
+    ) == "타 시도 기사(충북)"
+    assert get_collect_exclude_reason(
+        news_url,
+        "경기도의회 이영봉 의원, 노동복지사업 실효성 점검",
+        rules,
+        scope="gyeongnam",
+        is_untrusted=True,
+    ) == "타 시도 기사(경기도의회)"
+    assert get_collect_exclude_reason(
+        news_url,
+        "경북도의회 교육위, 2027년도 교육예산 5조 8447억 원 수정 가결 - 열린뉴스통신",
+        rules,
+        scope="gyeongnam",
+        is_untrusted=True,
+    ) == "타 시도 기사(경북)"
+
+    # 2. 타 시도 + 경남 지역명이 함께 있으면 경남 관련 기사로 보호
+    assert get_collect_exclude_reason(
+        news_url,
+        "경남·전북, 선택과목 강사비 지원…작은 고교는 공동수업 모색",
+        rules,
+        scope="gyeongnam",
+        is_untrusted=True,
+    ) is None
+    assert get_collect_exclude_reason(
+        news_url,
+        "서울·제주 고위험 산모 잇단 수용…양산부산대병원, 동남권 중증진료 이끈다",
+        rules,
+        scope="gyeongnam",
+        is_untrusted=True,
+    ) is None
+
+    # 3. 전국 비신뢰 피드(구글알리미-정의당 등)나 신뢰 매체는 타 시도 필터 대상이 아님
+    assert get_collect_exclude_reason(
+        news_url,
+        "충북도의회, 정의당 요구 노동 조례안 통과",
+        rules,
+        scope="national",
+        is_untrusted=True,
+    ) is None
+    assert get_collect_exclude_reason(
+        news_url,
+        "충북도 '일하는 밥퍼' 중단 위기",
+        rules,
+        scope="gyeongnam",
+        is_untrusted=False,
+    ) is None
+
+
+def test_collect_from_gyeongnam_untrusted_feed_drops_other_region_council_news():
+    """collect_from_feed가 scope=gyeongnam, trusted=False 피드의 타 시도 의회 기사를 실제 수집에서 제외한다"""
+    content = _rss_with_links([
+        ("충북도 '일하는 밥퍼' 중단 위기…도의회 예비심사서 칼질 - 연합뉴스", _google_redirect("https://www.yna.co.kr/1")),
+        ("경북도의회, 내년 예산안 심사 돌입 - 매일신문", _google_redirect("https://www.imaeil.com/2")),
+        ("경남도의회, 내년도 본예산안 심사 돌입 - 경남도민일보", _google_redirect("https://www.idomin.com/3")),
+        ("경남·전북, 작은 고교 공동수업 모색 - 연합뉴스", _google_redirect("https://www.yna.co.kr/4")),
+    ])
+    feed = {
+        "name": "구글알리미-경남도의회",
+        "url": "https://www.google.com/alerts/feeds/test",
+        "scope": "gyeongnam",
+        "trusted": False,
+    }
+    articles = _collect(feed, content)
+    assert [a.title for a in articles] == [
+        "경남도의회, 내년도 본예산안 심사 돌입 - 경남도민일보",
+        "경남·전북, 작은 고교 공동수업 모색 - 연합뉴스",
+    ]

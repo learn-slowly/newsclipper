@@ -118,14 +118,45 @@ class Article:
     ongoing_context: str = ""
 
     def __post_init__(self):
-        """URL 해시 자동 생성"""
+        """URL 해시 자동 생성 (구글 알리미 중계 주소는 실제 기사 주소 기준으로 정규화)"""
         if not self.url_hash and self.url:
-            self.url_hash = hashlib.sha256(self.url.encode()).hexdigest()
+            self.url_hash = compute_url_hash(self.url)
 
 
 # ── 설정 파일 경로 ─────────────────────────
 FEEDS_PATH = Path(__file__).parent.parent / "config" / "feeds.yaml"
 KEYWORDS_PATH = Path(__file__).parent.parent / "config" / "keywords.yaml"
+
+# RSS 요약문 저장 최대 길이 (저작권 준수: 원문 전체 복사 금지, 앞부분 요약만 유지)
+RSS_SUMMARY_MAX_LENGTH = 500
+
+# 영상 보도 도메인 (유튜브 등 — 설명란 정리·본문 없음 안내 문구·우선순위 판정에 공용 사용)
+VIDEO_URL_DOMAINS: tuple[str, ...] = (
+    "youtube.com",
+    "youtu.be",
+)
+
+# 유튜브 설명란에서 제거할 구독·홈페이지·저작권·제작진 안내 패턴
+_YOUTUBE_BOILERPLATE_PREFIXES: tuple[str, ...] = ("☞", "▶", "▷", "●", "■")
+_YOUTUBE_BOILERPLATE_MARKERS: tuple[str, ...] = (
+    "copyright ⓒ",
+    "copyright ©",
+    "all rights reserved",
+    "무단 전재",
+    "재배포",
+    "구독하기",
+    "제보하기",
+    "홈페이지 :",
+    "홈페이지:",
+    "공식 유튜브",
+    "공식 페이스북",
+    "촬영기자:",
+    "영상편집:",
+    "그래픽:",
+    "촬영:",
+)
+_YOUTUBE_URL_ONLY_RE = re.compile(r"^https?://\S+$", re.IGNORECASE)
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\ufeff]+")
 
 # ── 구글 뉴스 중계 주소 해석 설정 ──────────────────────
 GOOGLE_NEWS_HOST = "news.google.com"
@@ -419,15 +450,66 @@ def extract_real_url(url: str) -> str:
     return target
 
 
+def normalize_url_for_hash(url: str) -> str:
+    """중복 해시 생성용 URL 정규화.
+
+    구글 알리미 중계 주소(google.com/url?...)면 실제 기사 주소를 꺼낸 뒤
+    앞뒤 공백을 정리해 원매체 주소와 같은 해시가 나오도록 한다.
+    일반 언론사 주소는 기존 seen.db 해시 호환을 위해 원형을 유지한다.
+    """
+    return extract_real_url(url).strip()
+
+
+def compute_url_hash(url: str) -> str:
+    """정규화된 실제 기사 주소 기준 SHA-256 해시를 반환한다."""
+    canonical = normalize_url_for_hash(url)
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def deduplicate_by_url_hash(articles: list[Article]) -> list[Article]:
+    """URL 해시 기준으로 같은 기사를 한 건만 남긴다.
+
+    원매체 직접 주소와 구글 알리미 중계 주소가 같은 회차에 함께 수집되면
+    원매체 직접 기사(요약문·신뢰도 보존)를 우선 유지한다.
+    """
+    index_by_key: dict[str, int] = {}
+    unique: list[Article] = []
+
+    for article in articles:
+        key = article.url_hash or article.url
+        if key not in index_by_key:
+            index_by_key[key] = len(unique)
+            unique.append(article)
+        else:
+            existing_idx = index_by_key[key]
+            existing = unique[existing_idx]
+            if _is_google_redirect_url(existing.url) and not _is_google_redirect_url(article.url):
+                unique[existing_idx] = article
+
+    return unique
+
+
+# 경남 전용 비신뢰 피드 타 시도 필터링 기본 보호 지역명 (keywords.yaml 미지정 시 fallback)
+DEFAULT_GYEONGNAM_REGION_KEYWORDS: tuple[str, ...] = (
+    "경남", "경상남도", "부울경",
+    "창원", "마산", "진해", "진주", "통영", "사천", "김해", "밀양", "거제", "양산",
+    "물금", "웅상", "덕계", "평산", "서창", "사송",
+    "의령", "함안", "창녕", "고성", "남해", "하동", "산청", "함양", "거창", "합천",
+)
+
+
 def get_collect_exclude_reason(
     url: str,
     title: str,
     rules: dict,
+    *,
+    scope: str = "",
+    is_untrusted: bool = False,
 ) -> Optional[str]:
     """비신뢰 수집처 기사가 제외 대상인지 검사하고 사유를 돌려준다.
 
     구글 리다이렉트 주소면 실제 기사 주소를 꺼낸 뒤
-    제외 도메인 → 제외 URL 경로 패턴 → 짧은 제목 순으로 확인한다.
+    제외 도메인 → 제외 URL 경로 패턴 → 짧은 제목 → (경남 비신뢰 피드 한정) 타 시도 기사 순으로 확인한다.
     정상 기사면 None을 돌려준다.
     """
     if not rules:
@@ -455,6 +537,18 @@ def get_collect_exclude_reason(
     if isinstance(min_title_length, int) and min_title_length > 0:
         if len(clean_title) < min_title_length:
             return f"짧은 제목({len(clean_title)}자)"
+
+    # 경남 전용 비신뢰 수집처(구글 알리미 등)에 타 시도 도의회·지자체 기사가 섞여 들어오면 제외한다.
+    # 제목에 경남 지역명(경남·18개 시군·부울경)이 하나라도 함께 있으면 경남 관련 기사로 보아 유지한다.
+    if scope == "gyeongnam" and is_untrusted:
+        other_region_kws = rules.get("other_region_exclude_keywords") or []
+        gn_region_kws = rules.get("gyeongnam_region_keywords") or DEFAULT_GYEONGNAM_REGION_KEYWORDS
+        matched_other = next(
+            (str(kw).strip() for kw in other_region_kws if str(kw).strip() and str(kw).strip() in clean_title),
+            None,
+        )
+        if matched_other and not any(str(gn) in clean_title for gn in gn_region_kws):
+            return f"타 시도 기사({matched_other})"
 
     return None
 
@@ -517,12 +611,60 @@ def unescape_html_repeatedly(
     return text
 
 
+def is_video_url(url: str) -> bool:
+    """유튜브 등 영상 보도 도메인 주소인지 확인한다."""
+    if not url:
+        return False
+    host = (urlparse(extract_real_url(url)).hostname or "").lower()
+    return any(host == domain or host.endswith("." + domain) for domain in VIDEO_URL_DOMAINS)
+
+
 def _clean_html(text: str) -> str:
     """HTML 태그·이중 인코딩 엔티티 제거, 공백 정리"""
     text = re.sub(r"<[^>]+>", "", text)     # 태그 제거
     text = unescape_html_repeatedly(text)   # &amp;#34; 등 이중 인코딩 엔티티까지 디코딩
     text = re.sub(r"\s+", " ", text)        # 연속 공백 정리
     return text.strip()
+
+
+def _is_youtube_boilerplate_line(line: str) -> bool:
+    """유튜브 설명란 한 줄이 방송 원고가 아닌 구독·홈페이지·저작권·해시태그 안내문인지 판정한다."""
+    stripped = line.strip()
+    if not stripped:
+        return True
+    if stripped.startswith(_YOUTUBE_BOILERPLATE_PREFIXES):
+        return True
+    lowered = stripped.lower()
+    if any(marker in lowered for marker in _YOUTUBE_BOILERPLATE_MARKERS):
+        return True
+    if _YOUTUBE_URL_ONLY_RE.match(stripped):
+        return True
+    # 공백으로 나눈 모든 토큰이 해시태그(#...)로만 이루어진 줄은 제외
+    tokens = stripped.split()
+    if tokens and all(tok.startswith("#") for tok in tokens):
+        return True
+    return False
+
+
+def _clean_youtube_summary(text: str) -> str:
+    """유튜브 RSS 설명란에서 안내문·해시태그·저작권 문구를 걷어내고 실제 방송 원고만 정리한다.
+
+    ☞ KBS창원 홈페이지 안내문이나 구독 안내 줄만 있는 영상은 빈 문자열("")을 돌려준다.
+    """
+    if not text:
+        return ""
+    cleaned = re.sub(r"<[^>]+>", "", text)
+    cleaned = unescape_html_repeatedly(cleaned)
+    cleaned = _ZERO_WIDTH_RE.sub("", cleaned)
+
+    kept_lines = [
+        line.strip()
+        for line in cleaned.splitlines()
+        if not _is_youtube_boilerplate_line(line)
+    ]
+    if not kept_lines:
+        return ""
+    return re.sub(r"\s+", " ", " ".join(kept_lines)).strip()
 
 
 def collect_from_feed(
@@ -544,6 +686,7 @@ def collect_from_feed(
     """
     name = feed_config["name"]
     url = feed_config["url"]
+    feed_scope = str(feed_config.get("scope", ""))
     cutoff = datetime.now() - timedelta(hours=hours)
     is_untrusted = feed_config.get("trusted", True) is False
 
@@ -603,9 +746,16 @@ def collect_from_feed(
             link = entry.get("link", "")
             summary = ""
             if use_summary:
-                summary = _clean_html(
-                    entry.get("summary", entry.get("description", ""))
+                raw_summary = (
+                    entry.get("summary")
+                    or entry.get("description")
+                    or entry.get("media_description")
+                    or ""
                 )
+                if is_video_url(link) or is_video_url(url):
+                    summary = _clean_youtube_summary(raw_summary)
+                else:
+                    summary = _clean_html(raw_summary)
             pub_date = _parse_date(entry)
 
             # 빈 제목이나 링크는 스킵
@@ -621,7 +771,13 @@ def collect_from_feed(
             if is_untrusted or _is_google_redirect_url(link):
                 if rules is None:
                     rules = load_collect_exclude_rules()
-                exclude_reason = get_collect_exclude_reason(link, title, rules)
+                exclude_reason = get_collect_exclude_reason(
+                    link,
+                    title,
+                    rules,
+                    scope=feed_scope,
+                    is_untrusted=is_untrusted,
+                )
                 if exclude_reason:
                     excluded_count += 1
                     logger.debug(
@@ -633,7 +789,7 @@ def collect_from_feed(
                 title=title,
                 url=link,
                 source=name,
-                summary=summary[:500] if summary else "",
+                summary=summary[:RSS_SUMMARY_MAX_LENGTH] if summary else "",
                 published_at=pub_date,
                 fetch_body=fetch_body,
             )
@@ -685,13 +841,8 @@ def collect_all(
             )
             all_articles.extend(articles)
 
-    # URL 기준 중복 제거 (같은 기사가 여러 피드에 나올 수 있음)
-    seen_urls = set()
-    unique = []
-    for article in all_articles:
-        if article.url not in seen_urls:
-            seen_urls.add(article.url)
-            unique.append(article)
+    # URL 해시 기준 중복 제거 (같은 기사가 원매체·구글알리미 등 여러 피드에 나올 수 있음)
+    unique = deduplicate_by_url_hash(all_articles)
 
     logger.info(f"전체 수집: {len(all_articles)}건 → 중복 제거 후 {len(unique)}건")
     return unique
