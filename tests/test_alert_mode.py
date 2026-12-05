@@ -85,6 +85,14 @@ def test_urgent_keywords_configuration():
     assert "중대재해 예방" in exclude_phrases
     for kw in ("기념식", "시상식", "표창", "예방교육", "안전교육", "캠페인", "수료식", "워크숍", "포럼", "세미나"):
         assert kw in exclude_titles
+    for kw in ("[사설]", "[칼럼]", "[기고]", "톱뉴스", "주요 신문"):
+        assert kw in exclude_titles
+    soft_exclude = settings.get("urgent_soft_exclude_title_keywords", [])
+    confirmed_events = settings.get("urgent_confirmed_event_keywords", [])
+    for kw in ("촉구", "규탄", "신중론", "전망", "입장 낼까", "발의 예정"):
+        assert kw in soft_exclude
+    for kw in ("총파업 돌입", "산재 사망", "구속영장 청구", "구속영장 발부", "탄핵안 발의", "탄핵안 가결"):
+        assert kw in confirmed_events
 from src.main import is_urgent_article
 
 
@@ -292,3 +300,100 @@ async def test_run_alert_pipeline_blocks_ceremonial_false_alarm(monkeypatch, tmp
     assert sent_called == []
     assert false_alarm.url_hash in storage.get_alert_seen_hashes()
     assert false_alarm.url_hash not in storage.get_seen_hashes()
+
+
+def test_is_urgent_article_blocks_editorial_roundup_and_statements_but_allows_real_events():
+    """사설·칼럼·톱뉴스·단순 촉구/발언/전망 오발송을 차단하고, 실제 긴급 사건 발생은 예외로 정상 통과시킨다."""
+    settings = load_keywords()
+    kwargs = dict(
+        urgent_keywords=settings["urgent_keywords"],
+        exclude_phrases=settings["urgent_exclude_phrases"],
+        exclude_title_keywords=settings["urgent_exclude_title_keywords"],
+        soft_exclude_title_keywords=settings["urgent_soft_exclude_title_keywords"],
+        confirmed_event_keywords=settings["urgent_confirmed_event_keywords"],
+    )
+
+    # 최근 14일 실제 오발송 사례들 + 사설·칼럼·기고·규탄 → 전부 차단(False)
+    false_alarms = [
+        Article(title="[사설] 철도노사, 총파업 전에 합의 길 찾아라", url="f1", source="경남신문", importance=4),
+        Article(title="[사설] 총파업 돌입 앞둔 노사, 대화로 풀어야", url="f2", source="경향신문", importance=5),
+        Article(title="[사설]막 오른 판사회의, 사법 신뢰 훼손 성찰도 함께 가야", url="f3", source="경향신문", summary="조희대 탄핵 논란", importance=4),
+        Article(title="[칼럼] 중대재해처벌법 시행 4년, 현장의 과제", url="f4", source="한겨레", importance=4),
+        Article(title="[기고] 산재 사망 줄이려면 안전 투자 늘려야", url="f5", source="경남일보", importance=4),
+        Article(title="[전국 주요 신문 톱뉴스](26일 조간)", url="f6", source="구글알리미-경남정치", summary="탄핵 추진 관련 주요 신문 1면", importance=4),
+        Article(title="진주시민행동, 조희대 대법원장 탄핵·내란 청산 촉구", url="f7", source="단디뉴스", importance=5),
+        Article(title="정성호 \"조희대 탄핵, 민주당이 후과 책임져야\"…연일 신중론", url="f8", source="프레시안", importance=4),
+        Article(title="'曺 탄핵추진' 파장 속 30일 모이는 법관 대표들…공동 입장 낼까 - 미주한국일보", url="f9", source="구글알리미", importance=4),
+        Article(title="조희대 탄핵 추진에 법관들 대응 나설까…30일 대표회의 - 국제신문", url="f10", source="구글알리미", importance=4),
+        Article(title="내일 법관대표회의…'조희대 탄핵' 반대 입장 낼까 - 미주중앙일보", url="f11", source="구글알리미", importance=4),
+        Article(title="'조희대 탄핵 중단' 요구안, 30일 전국법관대표회의서 발의 예정 - 에포크타임스", url="f12", source="구글알리미", importance=4),
+        Article(title="야당, 대법원장 탄핵안 발의 예정…여당 반발 전망", url="f13", source="구글알리미", importance=4),
+        Article(title="민주당-진보 4당, 조희대 공동탄핵안 추진... 문구 조율중", url="f14", source="오마이뉴스", importance=4),
+        Article(title="경남 시민단체, 중대재해 기업 엄벌 규탄 기자회견", url="f15", source="경남도민일보", importance=5),
+    ]
+    for art in false_alarms:
+        assert is_urgent_article(art, **kwargs) is False, f"차단되어야 함: {art.title}"
+
+    # 실제 긴급 사건 발생 기사 (제목에 촉구·규탄·우려가 함께 있어도 통과해야 함) → 전부 통과(True)
+    real_events = [
+        Article(title="학교비정규직 오늘 총파업… 경남 262개교 대체 급식", url="r1", source="경남신문", importance=5),
+        Article(title="학교 비정규직 27일 총파업…급식·돌봄 차질 우려에 교육당국 비상 대응", url="r2", source="경향신문", importance=4),
+        Article(title="철도노조 오늘 총파업 돌입…정부, 원만한 합의 촉구", url="r3", source="경향신문", importance=5),
+        Article(title="창원 공장서 중대재해 발생…노동자 1명 사망, 노조 책임자 처벌 촉구", url="r4", source="경남도민일보", importance=5),
+        Article(title="창원 컨테이너 적재장서 트레일러에 깔린 60대 사망", url="r5", source="구글알리미", summary="고용노동부 중대재해 조사 착수", importance=5),
+        Article(title="거제 조선소 산재 사망 사고…하청노조 진상규명 규탄 집회", url="r6", source="거제신문", importance=5),
+        Article(title="검찰, 전 경남지사 구속영장 청구…야당 엄정 수사 촉구", url="r7", source="경남도민일보", importance=5),
+        Article(title="법원, 뇌물 혐의 현직 시장 구속영장 발부", url="r8", source="경남일보", importance=5),
+        Article(title="국회, 대법원장 탄핵안 발의…여야 공방 격화", url="r9", source="한겨레", importance=4),
+        Article(title="국회 본회의, 대법원장 탄핵안 가결…국민의힘 규탄", url="r10", source="경향신문", importance=5),
+        Article(title="사측 직장폐쇄 단행…노조 철회 촉구", url="r11", source="매일노동뉴스", importance=5),
+    ]
+    for art in real_events:
+        assert is_urgent_article(art, **kwargs) is True, f"통과되어야 함: {art.title}"
+
+
+@pytest.mark.asyncio
+async def test_run_alert_pipeline_blocks_editorial_and_statement_false_alarms(monkeypatch, tmp_path):
+    """속보 파이프라인이 사설·시민단체 촉구 오발송은 막고, 실제 총파업 돌입 기사는 정상 발송한다."""
+    editorial = Article(
+        title="[사설] 철도노사, 총파업 전에 합의 길 찾아라",
+        url="https://example.com/editorial-1",
+        source="경남신문",
+        importance=4,
+        classified_ok=True,
+    )
+    statement = Article(
+        title="진주시민행동, 조희대 대법원장 탄핵·내란 청산 촉구",
+        url="https://example.com/statement-1",
+        source="단디뉴스",
+        importance=5,
+        classified_ok=True,
+    )
+    real_strike = Article(
+        title="철도노조 오늘 총파업 돌입…정부 대책 촉구",
+        url="https://example.com/strike-1",
+        source="매일노동뉴스",
+        importance=5,
+        classified_ok=True,
+    )
+    sent_batches = []
+
+    async def spy_send(*args, **kwargs):
+        return True
+
+    storage = _patch_pipeline(monkeypatch, tmp_path, [editorial, statement, real_strike], spy_send)
+    monkeypatch.setattr(main_module, "load_keywords", load_keywords)
+    monkeypatch.setattr(
+        main_module,
+        "format_alert_message",
+        lambda arts: (sent_batches.append([a.title for a in arts]), "alert")[1],
+    )
+
+    await run_alert_pipeline()
+
+    assert sent_batches == [["철도노조 오늘 총파업 돌입…정부 대책 촉구"]]
+    assert real_strike.url_hash in storage.get_seen_hashes()
+    assert editorial.url_hash not in storage.get_seen_hashes()
+    assert statement.url_hash not in storage.get_seen_hashes()
+    assert editorial.url_hash in storage.get_alert_seen_hashes()
+    assert statement.url_hash in storage.get_alert_seen_hashes()

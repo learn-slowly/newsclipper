@@ -93,12 +93,12 @@ def find_council_agenda_match(text: str, council_config: dict) -> str | None:
 
 
 def is_boost_excluded(title: str, exclude_config: dict) -> bool:
-    """가산을 주지 않을 기사(기부·봉사·나눔·행사·시상·교육·상업 홍보 소식)인지 확인
+    """가산을 주지 않을 기사(기부·봉사·나눔·행사·시상·교육·상업 홍보·일반 건강 칼럼)인지 확인
 
     제목만 본다 (요약에는 '나눔'·'후원' 같은 말이 곁가지로 섞이는 일이 많아서).
     - exclude_compounds(예: '성매매', '인신매매')는 먼저 지워 정상 사회·인권 기사를 보호한다.
     - 제목에 정책·예산·노동 쟁점 말(exception_keywords)이 함께 있으면 예외로 가산을 그대로 준다.
-    - 단, strict_event_keywords(기념식·표창·예방교육 등)가 걸린 경우에는
+    - 단, strict_event_keywords(기념식·표창·예방교육·건강 상식 칼럼 등)가 걸린 경우에는
       strict_ignore_exceptions('산재'·'노동')만으로는 예외를 허용하지 않는다.
 
     Args:
@@ -282,7 +282,7 @@ def apply_keyword_boost(articles: list[Article], keywords_path: Path = KEYWORDS_
 
         if is_boost_excluded(article.title, exclude_config):
             excluded_count += 1
-            logger.debug(f"가산 제외 (기부·봉사·행사 소식): [{article.title[:30]}]")
+            logger.debug(f"가산 제외 (기부·봉사·행사·건강칼럼 등): [{article.title[:30]}]")
             continue
 
         total = calc_keyword_boost(bool(matches), council_match is not None, boost, council_boost, max_total)

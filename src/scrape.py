@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import httpx
 import yaml
@@ -26,6 +26,7 @@ from src.body_fetch import fetch_body_directly
 from src.collect import (
     Article,
     _legacy_ssl_context,
+    extract_real_url,
     is_google_news_article_url,
     resolve_google_news_url,
     unescape_html_repeatedly,
@@ -112,7 +113,20 @@ JINA_TIMEOUT = 15
 JINA_RATE_LIMIT_SLEEP = 0.5      # Jina 보조 호출 뒤 sleep (초)
 DIRECT_FETCH_SLEEP = 0.2         # 직접 읽기 호출 사이 sleep (초)
 BODY_TRUNCATE_LENGTH = 500       # Article.summary에 저장할 최대 길이
+SHORT_SUMMARY_ENRICH_THRESHOLD = 200  # 요약 직전 대표 기사 본문 보완 기준 길이 (이 미만이면 원문 앞부분 읽기)
 JINA_ERROR_SNIPPET_LENGTH = 120  # 실패 시 로그에 남길 Jina 오류 응답의 최대 길이
+
+# 본문 웹페이지 직접 읽기를 건너뛸 영상·SNS 도메인 (하위 도메인 포함)
+NON_ARTICLE_BODY_DOMAINS = (
+    "youtube.com",
+    "youtu.be",
+    "instagram.com",
+    "facebook.com",
+    "x.com",
+    "twitter.com",
+    "tiktok.com",
+    "threads.net",
+)
 
 # Jina 마크다운 본문 정제용 패턴 (헤더·메뉴·아이콘·이미지 링크 찌꺼기 제거)
 JINA_HEADER_LINE_RE = re.compile(
@@ -815,6 +829,18 @@ def _is_jina_block_reason(reason: str) -> bool:
     return int(parts[1]) in JINA_BLOCK_STATUS_CODES
 
 
+def is_non_article_body_url(url: str) -> bool:
+    """유튜브·SNS 등 기사 본문 직접 읽기가 적절하지 않은 주소인지 판별한다.
+
+    구글 알리미 리다이렉트 주소(google.com/url?...)는 실제 주소를 먼저 꺼낸 뒤 확인한다.
+    """
+    real_url = extract_real_url(url or "")
+    host = (urlparse(real_url).hostname or "").lower()
+    if not host:
+        return False
+    return any(host == domain or host.endswith("." + domain) for domain in NON_ARTICLE_BODY_DOMAINS)
+
+
 def enrich_articles_with_body(
     articles: list[Article],
     client: httpx.Client,
@@ -822,16 +848,19 @@ def enrich_articles_with_body(
     skip_jina: bool = False,
     legacy_ssl_sources: Optional[set[str]] = None,
     legacy_client: Optional[httpx.Client] = None,
+    min_summary_length: int = MIN_CONTENT_LENGTH,
 ) -> JinaFetchStats:
     """Article 리스트의 summary를 본문 앞부분으로 채운다 (직접 읽기 우선 + Jina 보조).
 
     in-place로 article.summary를 수정한다.
-    - 이미 요약문이 충분하거나 YouTube URL이면 건너뛴다.
+    - 이미 요약문이 충분하거나(min_summary_length 이상) 유튜브·SNS 주소면 건너뛴다.
+    - 구글 알리미 리다이렉트 주소(google.com/url?...)는 실제 원문 URL을 추출해 요청한다.
     - 먼저 기사 웹페이지를 직접 읽어 본문을 추출하고, 실패하거나 본문이 짧을 때만
-      Jina Reader를 보조 경로로 호출한다 (정제 후 MIN_CONTENT_LENGTH 미만이면 실패 처리).
+      Jina Reader를 보조 경로로 호출한다 (정제 후 기준 길이 미만이면 실패 처리).
     - 같은 실행에서 Jina 보조가 IP 차단(HTTP 401/402/429/451)이나 오류를 연속 반환하면
       남은 기사에서는 Jina 보조 호출을 생략하고 직접 읽기만 진행한다.
-    - 직접 읽기와 Jina 보조 모두 실패한 최종 건수만 실패(failed)로 집계한다.
+    - 직접 읽기와 Jina 보조 모두 실패한 최종 건수만 실패(failed)로 집계하며,
+      기존 소개글(summary)은 손상시키지 않고 그대로 유지한다.
 
     Args:
         articles: 본문을 채울 기사 목록
@@ -839,6 +868,7 @@ def enrich_articles_with_body(
         skip_jina: 이전 단계에서 이미 Jina 차단이 감지돼 Jina 보조를 처음부터 생략할지
         legacy_ssl_sources: 구형 SSL 서버를 쓰는 매체명 집합 (예: {"민중의소리"})
         legacy_client: 구형 SSL 매체용 재사용 httpx 클라이언트 (선택)
+        min_summary_length: 이 길이 이상의 요약문이 이미 있으면 본문 읽기를 건너뛴다
 
     Returns:
         이번 실행의 성공·실패 집계 (대량 실패 알림 판단용)
@@ -856,18 +886,20 @@ def enrich_articles_with_body(
 
     for i, article in enumerate(articles):
         title_short = article.title[:30]
-        is_gnews = is_google_news_article_url(article.url)
+        fetch_url = extract_real_url(article.url)
+        is_gnews = is_google_news_article_url(fetch_url)
+        existing_len = len((article.summary or "").strip())
 
-        # 이미 목록에서 충분한 요약문이 추출된 경우 본문 조회 생략 (창원시청, 경남교육청 등)
+        # 이미 충분한 요약문이 확보된 경우 본문 조회 생략 (창원시청, 경남교육청, 일반 RSS 등)
         # 단, 구글 뉴스 중계 주소는 RSS 소개글이 제목+언론사명뿐이므로 원문 URL 해석 후 본문을 가져온다.
-        if not is_gnews and article.summary and len(article.summary) >= MIN_CONTENT_LENGTH:
+        if not is_gnews and existing_len >= min_summary_length:
             logger.debug(f"[본문] 이미 요약문 있음 (생략): {title_short}")
             continue
 
         # 구글 뉴스 중계 주소(news.google.com/rss/articles/...)면 실제 원문 기사 URL을 먼저 해석한다.
         # url_hash는 기존 중계 주소 기준을 유지해 다음 실행에서도 seen DB 중복 제거가 그대로 작동하게 한다.
         if is_gnews:
-            resolved_url = resolve_google_news_url(article.url, client)
+            resolved_url = resolve_google_news_url(fetch_url, client)
             if not resolved_url:
                 stats.attempted += 1
                 stats.failed += 1
@@ -878,18 +910,19 @@ def enrich_articles_with_body(
                 )
                 continue
             article.url = resolved_url
+            fetch_url = resolved_url
             logger.info(
                 f"[구글뉴스] ✓ 원문 주소 해석 완료 | {article.source} | {title_short}"
             )
 
-        # YouTube URL 스킵 (KBS경남 채널 또는 유튜브로 연결된 구글뉴스)
-        if (
-            "youtube.com/watch" in article.url
-            or "youtube.com/shorts/" in article.url
-            or "youtu.be/" in article.url
-        ):
-            logger.debug(f"[본문] YouTube URL 스킵: {title_short}")
+        # 유튜브·SNS 영상/게시물 주소는 본문 직접 읽기 대상에서 제외한다
+        if is_non_article_body_url(fetch_url):
+            logger.debug(f"[본문] 영상·SNS URL 스킵: {title_short}")
             continue
+
+        # 기존 소개글이 이미 MIN_CONTENT_LENGTH 이상이면(예: 구글알리미 90자 미리보기),
+        # 새로 읽어온 본문이 기존보다 짧아지지 않도록 최소 길이 기준을 잡는다.
+        required_len = max(MIN_CONTENT_LENGTH, existing_len)
 
         stats.attempted += 1
         filled = False
@@ -900,13 +933,13 @@ def enrich_articles_with_body(
         # 1단계: 기사 웹페이지 직접 읽기 우선 시도 (빠르고 메뉴 찌꺼기 없음)
         is_legacy = article.source in legacy_names
         direct_body, direct_status, direct_reason = fetch_body_directly(
-            article.url,
+            fetch_url,
             client,
             legacy_ssl=is_legacy,
             legacy_client=legacy_client,
         )
 
-        if direct_status == "ok" and len(direct_body) >= MIN_CONTENT_LENGTH:
+        if direct_status == "ok" and len(direct_body) >= required_len:
             stats.succeeded += 1
             stats.direct_succeeded += 1
             article.summary = direct_body[:BODY_TRUNCATE_LENGTH]
@@ -926,9 +959,9 @@ def enrich_articles_with_body(
         # 2단계: 직접 읽기 실패 또는 본문 부족일 때만 Jina Reader 보조 시도 (차단 전환 전)
         if not filled and not circuit_open:
             used_jina = True
-            jina_body, jina_status, jina_reason = fetch_body_via_jina(article.url, client)
+            jina_body, jina_status, jina_reason = fetch_body_via_jina(fetch_url, client)
 
-            if jina_status == "ok" and len(jina_body) >= MIN_CONTENT_LENGTH:
+            if jina_status == "ok" and len(jina_body) >= required_len:
                 consecutive_jina_blocks = 0
                 consecutive_jina_errors = 0
                 stats.succeeded += 1
@@ -1073,6 +1106,78 @@ def enrich_rss_articles_with_body(
     for a in targets:
         if a.summary != before[id(a)]:
             a.body_fetched = True
+
+    return stats
+
+
+def select_short_summary_targets(
+    articles: list[Article],
+    min_summary_length: int = SHORT_SUMMARY_ENRICH_THRESHOLD,
+) -> list[Article]:
+    """요약 직전 본문 앞부분 보완이 필요한 대표 기사를 선별한다.
+
+    세 조건을 모두 만족하는 기사(주로 구글알리미 짧은 미리보기)만 고른다:
+    1. 아직 본문을 직접 가져오지 않음 (body_fetched=False)
+    2. 요약문(summary)이 짧음 (min_summary_length 미만, 기본 200자)
+    3. 유튜브·SNS 영상/게시물 주소가 아님 (구글 리다이렉트 해제 후 도메인 판별)
+    """
+    return [
+        a for a in articles
+        if not getattr(a, "body_fetched", False)
+        and len((a.summary or "").strip()) < min_summary_length
+        and not is_non_article_body_url(a.url)
+    ]
+
+
+def enrich_primary_articles_for_summary(
+    articles: list[Article],
+    client: Optional[httpx.Client] = None,
+    *,
+    skip_jina: bool = False,
+    min_summary_length: int = SHORT_SUMMARY_ENRICH_THRESHOLD,
+) -> JinaFetchStats:
+    """Step 6(Sonnet 요약) 직전, 요약문이 짧은 발송 대표 기사의 본문 앞부분을 보완한다.
+
+    - 구글알리미 등 80~110자짜리 짧은 검색 미리보기(200자 미만)만 대상으로 삼아
+      실제 기사 원문 URL에서 본문 앞부분(최대 500자)을 직접 읽어 채운다.
+    - 실패·시간초과 시 기존 소개글을 그대로 유지해 정상 진행한다 (graceful degradation).
+    - 저작권 준수: 새로 본문을 채운 기사는 body_fetched=True로 표시해
+      storage.save_articles()가 seen.db에 원문을 저장하지 않도록 한다.
+    - 앞선 분류 단계에서 low_content로 표시됐던 기사도 충분한 본문을 얻으면 해제한다.
+    """
+    targets = select_short_summary_targets(articles, min_summary_length=min_summary_length)
+    if not targets:
+        return JinaFetchStats()
+
+    logger.info(
+        f"📥 요약 직전 짧은 대표 기사 본문 보완 시작 "
+        f"({len(targets)}/{len(articles)}건, {min_summary_length}자 미만·유튜브/SNS 제외)"
+    )
+    before = {id(a): a.summary for a in targets}
+
+    if client is not None:
+        stats = enrich_articles_with_body(
+            targets,
+            client,
+            skip_jina=skip_jina,
+            min_summary_length=min_summary_length,
+        )
+    else:
+        with httpx.Client(
+            headers={"User-Agent": BROWSER_UA}, follow_redirects=True
+        ) as own_client:
+            stats = enrich_articles_with_body(
+                targets,
+                own_client,
+                skip_jina=skip_jina,
+                min_summary_length=min_summary_length,
+            )
+
+    for a in targets:
+        if a.summary != before[id(a)]:
+            a.body_fetched = True
+            if len((a.summary or "").strip()) >= MIN_CONTENT_LENGTH:
+                a.low_content = False
 
     return stats
 

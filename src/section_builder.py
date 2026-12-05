@@ -11,18 +11,110 @@
 
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
+import re
 
 from loguru import logger
 
 from src import MIN_CONTENT_LENGTH
-from src.collect import Article, is_google_news_article_url
+from src.collect import Article, _is_google_redirect_url, is_google_news_article_url
 
 
 # 같은 사건으로 묶는 제목 유사도 임계값
 # 2026-08-11 실측: 같은 사건 0.53~0.68, 다른 사건 0.19~0.25 → 0.45가 안전한 경계.
-# 이전에는 "키워드 2개 이상 겹침" 규칙도 있었으나, 같은 사건이 아니라 비슷한 주제까지
-# 묶어버려(창원 시내버스 기사에 우체국 택배 기사가 붙는 식) 제거했다.
+# 2026-12-04 보강: 비교용 정규화 제목(매체명·말머리·기호 제거) + 어순 무관 유사도 + 고유 핵심어 확인.
 TITLE_SIMILARITY_THRESHOLD = 0.45
+TITLE_SORTED_SIMILARITY_THRESHOLD = 0.48
+TITLE_HIGH_SIMILARITY_THRESHOLD = 0.72
+TITLE_SHORT_TOKEN_SIMILARITY_THRESHOLD = 0.55
+TITLE_SHARED_TOKEN_MIN_OVERLAP = 0.40
+TITLE_SHARED_TOKEN_MIN_SIMILARITY = 0.30
+TITLE_LONG_COMPOUND_MIN_LENGTH = 5
+TITLE_LONG_COMPOUND_MIN_SIMILARITY = 0.40
+
+# 대표 기사 선정 시 "본문이 넉넉한 일반 기사"로 보는 기준 길이 (80~110자 구글알리미 미리보기와 구분)
+RICH_CONTENT_LENGTH = 200
+
+# 비교용 제목 정규화 패턴 (화면 표시용 article.title은 절대 수정하지 않음)
+_TRAILING_MEDIA_RE = re.compile(r"\s+[-|ㅣ]\s+[^-|ㅣ]+$")
+_LEADING_BRACKET_TAG_RE = re.compile(r"^(?:\[[^\]]+\]\s*)+")
+# 한국어 가운뎃점 축약어 보완 (예: "경남·부산은행" → "경남은행 부산은행", 이미 풀어진 "부산은행·경남은행"은 제외)
+_SHARED_SUFFIX_ABBREV_RE = re.compile(
+    r"(?:^|(?<=[\s'\"‘’“”(\[]))([가-힣]{2})[·ㆍ]([가-힣]{2})(은행|노조|병원|공항|산단|항만|지부)"
+)
+_TITLE_PUNCT_RE = re.compile(r"['\"‘’“”`·ㆍ….,!?/()\[\]<>~:;–—\-]+")
+
+# 같은 사건 판정에서 제외할 일반 기관명·지역명·흔한 기사 동사 (오병합 방지용)
+# 예: "경남도의회 A의원 예산 지적" vs "경남도의회 B의원 조례 발의"가 기관명·의원만 겹쳐 묶이지 않게 한다.
+_GENERIC_TITLE_WORDS = frozenset({
+    "경남", "경남도", "경상남도", "경남도의회", "도의회", "시의회", "군의회",
+    "도의원", "시의원", "군의원", "의원", "경남교육청", "경남도교육청", "교육청",
+    "양산", "양산시", "양산시의회", "양산시장", "양산시청",
+    "김해", "김해시", "김해시의회", "김해시장", "김해시청",
+    "창원", "창원시", "창원특례시", "창원시의회", "창원특례시의회", "창원시장", "창원시청",
+    "진주", "진주시", "진주시의회", "진주시장", "진주시청",
+    "거제", "거제시", "거제시의회", "거제시장", "거제시청",
+    "통영", "통영시", "밀양", "밀양시", "사천", "사천시", "마산", "진해",
+    "부산", "울산", "전국", "지역", "도내", "시민", "도민",
+    "내년", "올해", "오늘", "내일", "지난", "최근", "내년부터", "앞으로", "역대", "최대",
+    "촉구", "발표", "추진", "개최", "운영", "지원", "강화", "대책", "방안",
+    "마련", "계획", "사업", "관련", "확대", "확산", "반발", "우려", "요구",
+    "지적", "발의", "통과", "채택", "논의", "검토", "진행", "실시", "논란",
+    "확보", "주요", "개선", "예산", "예산안", "조례", "조례안", "심사", "심의",
+    "대표발의", "본회의", "정례회", "예결위", "위원회", "기자회견", "성명",
+    "소식", "기사", "보도", "뉴스",
+    "국민의힘", "더불어민주당", "민주당", "정의당", "진보당", "녹색당", "노동당",
+})
+
+# 한국어 조사 제거용 접미사 (긴 조사부터 검사)
+_KOREAN_PARTICLES = (
+    "에서는", "에서도", "에서의", "으로는", "으로도", "에게는", "에게서",
+    "까지도", "부터는", "이라는", "라며", "라고",
+    "에서", "에게", "으로", "까지", "부터", "처럼", "보다", "마저", "조차",
+    "하고", "하며", "에도", "에는",
+    "은", "는", "이", "가", "을", "를", "의", "에", "도", "로", "와", "과", "서", "만",
+)
+
+# 서로 다른 시·군·타시도 기사 간 오병합을 막기 위한 지역명 매핑
+# 두 제목 모두 지역명을 명시했는데 겹치는 지역이 하나도 없으면 별개 지역 사건으로 본다.
+_LOCAL_CONFLICT_REGIONS: dict[str, tuple[str, ...]] = {
+    "양산": ("양산", "물금", "웅상", "덕계", "평산", "서창", "사송"),
+    "김해": ("김해",),
+    "진주": ("진주",),
+    "창원": ("창원", "마산", "진해"),
+    "거제": ("거제",),
+    "통영": ("통영",),
+    "밀양": ("밀양",),
+    "사천": ("사천",),
+    "의령": ("의령",),
+    "함안": ("함안",),
+    "창녕": ("창녕",),
+    "고성": ("고성",),
+    "남해": ("남해",),
+    "하동": ("하동",),
+    "산청": ("산청",),
+    "함양": ("함양",),
+    "거창": ("거창",),
+    "합천": ("합천",),
+    "서울": ("서울",),
+    "경기": ("경기",),
+    "인천": ("인천",),
+    "대전": ("대전",),
+    "대구": ("대구",),
+    "광주": ("광주",),
+    "세종": ("세종",),
+    "강원": ("강원",),
+    "충북": ("충북", "충청북"),
+    "충남": ("충남", "충청남"),
+    "전북": ("전북", "전라북"),
+    "전남": ("전남", "전라남"),
+    "경북": ("경북", "경상북"),
+    "제주": ("제주",),
+}
+
+# 섹션 간 같은 사건 병합 시 섹션 우선순위 (작을수록 우선: 주제·정당 > 일반 지역정치 > 시군)
+_REGIONAL_POLITICS_SECTION_NUMBER = 6
+_REGIONAL_POLITICS_PRIORITY = 50
+_SIGUN_SECTION_PRIORITY = 100
 
 
 @dataclass
@@ -273,7 +365,7 @@ def build_sections(
         ]
         if matched:
             matched.sort(
-                key=lambda a: (a.importance, _has_sufficient_content(a)),
+                key=lambda a: (a.importance, _content_quality_tier(a), len((a.summary or "").strip())),
                 reverse=True,
             )
             per_section[number] = _group_similar(matched)
@@ -283,10 +375,13 @@ def build_sections(
             matched = [a for a, r in placed if r == region]
             if matched:
                 matched.sort(
-                    key=lambda a: (a.importance, _has_sufficient_content(a)),
+                    key=lambda a: (a.importance, _content_quality_tier(a), len((a.summary or "").strip())),
                     reverse=True,
                 )
                 per_section[(SIGUN_SECTION_NUMBER, region)] = _group_similar(matched)
+
+    # 4-b. 섹션 간 같은 사건 중복 방지 (분량 제한 전에 병합해야 중복이 자리를 차지하지 않음)
+    per_section = _merge_groups_across_sections(per_section)
 
     # 5. 분량 제한
     if max_items is not None:
@@ -463,27 +558,277 @@ def _has_sufficient_content(article: Article) -> bool:
     return len((article.summary or "").strip()) >= MIN_CONTENT_LENGTH
 
 
-def _primary_sort_key(article: Article) -> tuple[bool, int, int]:
+def _is_short_google_alert_preview(article: Article) -> bool:
+    """80~110자 수준의 짧은 구글알리미 검색 미리보기인지 판정한다.
+
+    구글알리미 미리보기는 종종 본문 일부나 옆줄 타 기사 목록만 담겨 있어
+    본문이 넉넉한 일반 매체 기사(200자 이상)보다 대표 기사 순위를 낮춘다.
+    """
+    if getattr(article, "body_fetched", False):
+        return False
+    is_alert = _is_google_redirect_url(article.url) or (article.source or "").startswith("구글알리미")
+    if not is_alert:
+        return False
+    return len((article.summary or "").strip()) < RICH_CONTENT_LENGTH
+
+
+def _content_quality_tier(article: Article) -> int:
+    """대표 기사 선정용 본문 충실도 등급을 반환한다 (높을수록 우선).
+
+    - 2: 본문이 충분한 일반 매체 기사 또는 200자 이상의 넉넉한 본문
+    - 1: 80~199자 수준의 짧은 구글알리미 검색 미리보기 (요약 전 본문 보완 가능)
+    - 0: 본문 없음·미확인·유튜브·미해석 구글뉴스 중계 주소
+    """
+    if not _has_sufficient_content(article):
+        return 0
+    if _is_short_google_alert_preview(article):
+        return 1
+    return 2
+
+
+def _primary_sort_key(article: Article) -> tuple[int, int, bool, int]:
     """같은 사건 묶음에서 대표 기사(primary)를 고르는 우선순위 키
 
-    1. 본문이 충분한 기사를 본문 없는 기사보다 먼저 고른다 (요약 없음 방지)
-    2. 본문 확보 여부가 같으면 중요도가 높은 기사를 우선한다
-    3. 중요도까지 같으면 요약문이 더 긴 기사를 우선한다
+    1. 본문 충실도 등급: 일반 매체 충분 본문(2) > 짧은 구글알리미 미리보기(1) > 본문 없음(0)
+    2. 등급이 같으면 중요도가 높은 기사를 우선한다
+    3. 중요도까지 같으면 200자 이상 넉넉한 본문을 우선한다
+    4. 마지막으로 요약문이 더 긴 기사를 우선한다
     """
+    summary_len = len((article.summary or "").strip())
     return (
-        _has_sufficient_content(article),
+        _content_quality_tier(article),
         article.importance,
-        len((article.summary or "").strip()),
+        summary_len >= RICH_CONTENT_LENGTH,
+        summary_len,
     )
 
 
-def _is_same_issue(a: Article, b: Article) -> bool:
-    """두 기사가 같은 사건을 다루는지 판단 (제목 유사도만 사용)
+def normalize_title_for_comparison(title: str) -> str:
+    """같은 사건 비교 전용으로 제목을 정규화한다 (원본 article.title은 변경하지 않음).
 
-    여러 언론사가 같은 사건을 보도하면 제목이 비슷해진다.
-    주제가 비슷하다는 이유로 묶으면 다른 사건이 섞이므로 제목만 본다.
+    - 끝의 ` - 매체명`, ` | 매체명`, ` ㅣ 매체명` 꼬리표 제거
+    - 앞의 `[속보]`, `[단독]`, `[사설]`, `[노동부 개입했지만]` 등 대괄호 말머리 제거
+    - 따옴표·가운뎃점·말줄임표 등 기호를 공백으로 정리
     """
-    return SequenceMatcher(None, a.title, b.title).ratio() >= TITLE_SIMILARITY_THRESHOLD
+    text = (title or "").strip()
+    text = _TRAILING_MEDIA_RE.sub("", text).strip()
+    text = _LEADING_BRACKET_TAG_RE.sub("", text).strip()
+    text = _SHARED_SUFFIX_ABBREV_RE.sub(r"\1\3 \2\3", text)
+    text = _TITLE_PUNCT_RE.sub(" ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _strip_korean_particle(word: str) -> str:
+    """비교용 단어 끝의 한국어 조사를 가볍게 벗겨낸다."""
+    if len(word) <= 2:
+        return word
+    for particle in _KOREAN_PARTICLES:
+        if len(word) > len(particle) + 1 and word.endswith(particle):
+            return word[: -len(particle)]
+    return word
+
+
+def _extract_specific_tokens(normalized_title: str) -> set[str]:
+    """정규화 제목에서 일반 기관명·지역명·상투어를 뺀 사건 고유 핵심어를 뽑는다."""
+    tokens: set[str] = set()
+    for word in normalized_title.split():
+        if len(word) < 2:
+            continue
+        stemmed = _strip_korean_particle(word)
+        if len(stemmed) < 2 or stemmed in _GENERIC_TITLE_WORDS or word in _GENERIC_TITLE_WORDS:
+            continue
+        tokens.add(stemmed)
+    return tokens
+
+
+def _extract_local_conflict_regions(normalized_title: str) -> set[str]:
+    """제목에 명시된 시·군·타시도 지역 집합을 뽑는다."""
+    return {
+        canonical
+        for canonical, aliases in _LOCAL_CONFLICT_REGIONS.items()
+        if any(alias in normalized_title for alias in aliases)
+    }
+
+
+def _is_same_issue(a: Article, b: Article) -> bool:
+    """두 기사가 같은 사건을 다루는지 판단 (비교용 정규화 제목 기반)
+
+    - 원본 article.title은 건드리지 않고 비교용 정규화 제목만 사용한다.
+    - 서로 다른 시·군·타시도가 양쪽 제목에 각각 명시된 경우(예: 양산 vs 김해) 별개 사건으로 본다.
+    - 단순 기관명·의원명만 겹치는 오병합(예: 경남도의회 A의원 예산 지적 vs B의원 조례 발의)을
+      막기 위해 사건 고유 핵심어 일치를 함께 확인한다.
+    - 어순이 바뀐 제목(예: 부산은행·경남은행 통합 vs 경남은행·부산은행 통합)과
+      구체적 복합명사(5자 이상, 예: 아동급식카드)를 공유하는 같은 사건도 안전하게 묶는다.
+    """
+    norm_a = normalize_title_for_comparison(a.title)
+    norm_b = normalize_title_for_comparison(b.title)
+    if not norm_a or not norm_b:
+        return False
+
+    # 양쪽 제목에 서로 겹치지 않는 시군·타시도가 명시돼 있으면 다른 지역 사건으로 제외
+    regions_a = _extract_local_conflict_regions(norm_a)
+    regions_b = _extract_local_conflict_regions(norm_b)
+    if regions_a and regions_b and not (regions_a & regions_b):
+        return False
+
+    sim = SequenceMatcher(None, norm_a, norm_b).ratio()
+    sorted_a = " ".join(sorted(norm_a.split()))
+    sorted_b = " ".join(sorted(norm_b.split()))
+    sort_sim = SequenceMatcher(None, sorted_a, sorted_b).ratio()
+
+    tokens_a = _extract_specific_tokens(norm_a)
+    tokens_b = _extract_specific_tokens(norm_b)
+    shared = tokens_a & tokens_b
+
+    # 1. 기본 제목 유사도 통과 (단, 일반 기관명만 겹치는 오병합을 막기 위해 고유 핵심어 확인)
+    if sim >= TITLE_SIMILARITY_THRESHOLD and (
+        len(shared) >= 1 or sim >= TITLE_HIGH_SIMILARITY_THRESHOLD
+    ):
+        if (
+            len(shared) == 1
+            and max(len(w) for w in shared) <= 2
+            and sim < TITLE_SHORT_TOKEN_SIMILARITY_THRESHOLD
+        ):
+            return False
+        return True
+
+    # 2. 어순이 달라진 같은 사건 (정렬 유사도 + 고유 핵심어)
+    if sort_sim >= TITLE_SORTED_SIMILARITY_THRESHOLD and len(shared) >= 1:
+        if (
+            len(shared) == 1
+            and max(len(w) for w in shared) <= 2
+            and sort_sim < TITLE_SHORT_TOKEN_SIMILARITY_THRESHOLD
+        ):
+            return False
+        return True
+
+    # 3. 사건 고유 핵심어 2개 이상 일치 + 최소 겹침 비율 또는 유사도 충족
+    min_tokens = min(len(tokens_a), len(tokens_b))
+    best_sim = max(sim, sort_sim)
+    if (
+        len(shared) >= 2
+        and min_tokens > 0
+        and (
+            len(shared) / min_tokens >= TITLE_SHARED_TOKEN_MIN_OVERLAP
+            or best_sim >= TITLE_SHARED_TOKEN_MIN_SIMILARITY
+        )
+    ):
+        return True
+
+    # 4. 5글자 이상 구체적 복합명사(예: 아동급식카드) 공유 + 기본 유사도 충족
+    if (
+        any(len(w) >= TITLE_LONG_COMPOUND_MIN_LENGTH for w in shared)
+        and sim >= TITLE_LONG_COMPOUND_MIN_SIMILARITY
+    ):
+        return True
+
+    return False
+
+
+def _section_priority(section_key) -> int:
+    """섹션 간 병합 시 어느 섹션을 우선할지 정하는 순위 값 (작을수록 우선)."""
+    if isinstance(section_key, tuple):
+        return _SIGUN_SECTION_PRIORITY
+    if section_key == _REGIONAL_POLITICS_SECTION_NUMBER:
+        return _REGIONAL_POLITICS_PRIORITY
+    return int(section_key)
+
+
+def _groups_match(g1: ArticleGroup, g2: ArticleGroup) -> bool:
+    """두 기사 묶음에 같은 사건을 다룬 기사 쌍이 하나라도 있는지 확인한다."""
+    return any(
+        _is_same_issue(a, b)
+        for a in g1.all_articles
+        for b in g2.all_articles
+    )
+
+
+def _merge_groups_across_sections(per_section: dict) -> dict:
+    """서로 다른 섹션에 나뉘어 들어간 같은 사건 묶음을 하나로 합친다.
+
+    예: '경남은행·부산은행 합병' 기사가 노동(1)과 경남 지역 정치(6)에 나뉜 경우,
+    중요도 → 섹션 우선순위(주제·정당 > 지역정치 > 시군) → 본문 충실도 → 기사 수 기준으로
+    대표 섹션을 정해 관련 기사로 통합하고, 다른 섹션에서는 중복 노출하지 않는다.
+    """
+    entries: list[tuple] = [
+        (sec_key, group)
+        for sec_key, groups in per_section.items()
+        for group in groups
+    ]
+    n = len(entries)
+    if n < 2:
+        return per_section
+
+    # Union-Find로 연결된 같은 사건 묶음을 한 번에 통합 (순서 비의존적)
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            ri, rj = _find(i), _find(j)
+            if ri == rj:
+                continue
+            if _groups_match(entries[i][1], entries[j][1]):
+                parent[rj] = ri
+
+    # 연결 요소별로 합쳐진 기사 수집
+    components: dict[int, list[int]] = {}
+    for idx in range(n):
+        components.setdefault(_find(idx), []).append(idx)
+
+    merged_per_section: dict = {}
+    cross_merged_count = 0
+
+    for indices in components.values():
+        if len(indices) == 1:
+            sec_key, group = entries[indices[0]]
+            merged_per_section.setdefault(sec_key, []).append(group)
+            continue
+
+        # 어떤 섹션에 둘지 결정 (각 섹션이 가진 기사 기준으로 평가)
+        by_sec: dict = {}
+        all_members: list[Article] = []
+        seen_ids: set[int] = set()
+        for idx in indices:
+            sec_key, group = entries[idx]
+            for art in group.all_articles:
+                by_sec.setdefault(sec_key, []).append(art)
+                if id(art) not in seen_ids:
+                    seen_ids.add(id(art))
+                    all_members.append(art)
+
+        if len(by_sec) > 1:
+            cross_merged_count += len(indices) - 1
+
+        winning_sec = max(
+            by_sec.keys(),
+            key=lambda sk: (
+                max(a.importance for a in by_sec[sk]),
+                -_section_priority(sk),
+                max(_content_quality_tier(a) for a in by_sec[sk]),
+                len(by_sec[sk]),
+            ),
+        )
+        best_primary = max(all_members, key=_primary_sort_key)
+        related = [a for a in all_members if a is not best_primary]
+        merged_per_section.setdefault(winning_sec, []).append(
+            ArticleGroup(primary=best_primary, related=related)
+        )
+
+    if cross_merged_count:
+        logger.info(f"  섹션 간 중복 병합: {cross_merged_count}개 묶음을 우선 섹션으로 통합")
+
+    # 원래 섹션 키 순서 유지 (비어 있는 섹션 제외)
+    return {
+        sec_key: merged_per_section[sec_key]
+        for sec_key in per_section
+        if merged_per_section.get(sec_key)
+    }
 
 
 def _group_similar(articles: list[Article]) -> list[ArticleGroup]:

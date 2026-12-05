@@ -12,6 +12,7 @@ from src.section_builder import (
     build_sections,
     find_region,
     is_yangsan_article,
+    normalize_title_for_comparison,
 )
 
 
@@ -504,3 +505,152 @@ def test_미해석_구글뉴스는_요약이_길어도_본문_있는_지역지�
     sections = build_sections([gnews, local], active_sections={1}, min_importance=4)
     group = sections[0].groups[0]
     assert group.primary.source == "경남도민일보"
+
+
+def test_같은_사건_묶기에서_본문_넉넉한_일반매체가_짧은_구글알리미보다_대표():
+    """본문이 넉넉한 일반 매체(200자 이상)는 중요도가 같거나 1점 낮아도 짧은 구글알리미 미리보기(80~110자)보다 대표가 된다."""
+    alert = Article(
+        title="부산은행·경남은행 통합 논의 본격화 - 한겨레",
+        url="https://www.google.com/url?rct=j&sa=t&url=https://www.hani.co.kr/arti/1&ct=ga",
+        source="구글알리미-경남노동",
+        summary="부산은행과 경남은행 통합 논의가 본격화하면서 지역 노동계 반발이 커지고 있다. 짧은 미리보기 90자 수준.",
+    )
+    alert.category, alert.importance, alert.scope = "labor", 5, "gyeongnam"
+
+    local = Article(
+        title="부산은행·경남은행 통합 논의 본격화…지역 노동계 반발",
+        url="https://www.knnews.co.kr/news/articleView.php?idxno=99999",
+        source="경남신문",
+        summary="부산은행과 경남은행 통합 추진 움직임이 본격화되면서 경남 노동계와 정치권이 독립경영 보장을 요구하며 강하게 반발하고 있다. " * 4,
+    )
+    local.category, local.importance, local.scope = "labor", 4, "gyeongnam"
+
+    sections = build_sections([alert, local], active_sections={1}, min_importance=4)
+    assert len(sections) == 1
+    assert len(sections[0].groups) == 1
+    group = sections[0].groups[0]
+    assert group.primary.source == "경남신문"
+    assert [a.source for a in group.related] == ["구글알리미-경남노동"]
+
+
+def test_비교용_정규화_제목은_매체꼬리표와_말머리_기호만_걷어내고_원본은_유지():
+    """normalize_title_for_comparison이 매체명·말머리·기호를 정리하며, build_sections는 article.title을 바꾸지 않는다."""
+    assert (
+        normalize_title_for_comparison("부산은행·경남은행 통합 논의 본격화 - 한겨레")
+        == "부산은행 경남은행 통합 논의 본격화"
+    )
+    assert (
+        normalize_title_for_comparison("[노동부 개입했지만] 한화오션 원하청 교섭 여전히 공전 | 매일노동뉴스")
+        == "한화오션 원하청 교섭 여전히 공전"
+    )
+    assert (
+        normalize_title_for_comparison("[속보][단독] '경남·부산은행' 합병 중단…도의회 채택")
+        == "경남은행 부산은행 합병 중단 도의회 채택"
+    )
+
+    alert = Article(
+        title="부산은행·경남은행 통합 논의 본격화 - 한겨레",
+        url="https://www.google.com/url?rct=j&sa=t&url=https://www.hani.co.kr/1&ct=ga",
+        source="구글알리미-경남노동",
+        summary="구글알리미 짧은 미리보기 " * 6,
+    )
+    alert.category, alert.importance, alert.scope = "labor", 5, "gyeongnam"
+    sections = build_sections([alert], active_sections={1}, min_importance=4)
+    # 화면 표시용 제목의 " - 한겨레"는 그대로 보존되어야 한다
+    assert sections[0].groups[0].primary.title == "부산은행·경남은행 통합 논의 본격화 - 한겨레"
+
+
+def test_12월4일_경남은행_합병_4건이_노동과_지역정치_섹션을_넘어_한묶음으로_병합():
+    """12/4 아침 실사례: labor(2건) + regional_politics(2건)으로 흩어진 경남은행 합병 4건이 labor 1묶음으로 통합된다."""
+    a_knnews = Article(
+        title="경남은행 합병 반대 확산… 도의회·노동계 “독립경영 보장하라”",
+        url="https://www.knnews.co.kr/news/1",
+        source="경남신문",
+        summary="경남은행과 부산은행 합병 추진에 맞서 도의회와 노동계가 독립경영 보장을 요구하고 나섰다. " * 6,
+    )
+    a_knnews.category, a_knnews.importance, a_knnews.scope = "labor", 5, "gyeongnam"
+
+    a_hani_alert = Article(
+        title="부산은행·경남은행 통합 논의 본격화 - 한겨레",
+        url="https://www.google.com/url?rct=j&sa=t&url=https://www.hani.co.kr/1&ct=ga",
+        source="구글알리미-경남노동",
+        summary="부산은행과 경남은행 통합 논의가 본격화하면서 지역 노동계 반발이 이어지고 있다. 짧은 미리보기.",
+    )
+    a_hani_alert.category, a_hani_alert.importance, a_hani_alert.scope = "labor", 5, "gyeongnam"
+
+    a_gnnews = Article(
+        title="경남은행·부산은행 통합 움직임에 경남 정치권·노동계 반발 확산",
+        url="https://www.gnnews.co.kr/news/2",
+        source="경남일보",
+        summary="경남은행과 부산은행 통합 움직임이 가시화하면서 경남 정치권과 노동계 반발이 확산하고 있다. " * 4,
+    )
+    a_gnnews.category, a_gnnews.importance, a_gnnews.scope = "regional_politics", 5, "gyeongnam"
+
+    a_mbc = Article(
+        title="도의회 '경남·부산은행 합병 추진 중단' 건의안 채택",
+        url="https://www.youtube.com/watch?v=mbc123",
+        source="MBC경남",
+        summary="",
+    )
+    a_mbc.category, a_mbc.importance, a_mbc.scope = "regional_politics", 5, "gyeongnam"
+
+    sections = build_sections(
+        [a_knnews, a_hani_alert, a_gnnews, a_mbc],
+        active_sections=PHASE1_ACTIVE,
+        min_importance=4,
+    )
+
+    # 노동 섹션 1곳에만 1개 묶음(대표 1건 + 관련 3건)으로 통합되고 지역정치 섹션에는 중복 노출되지 않는다
+    assert len(sections) == 1
+    assert sections[0].number == 1
+    assert len(sections[0].groups) == 1
+    group = sections[0].groups[0]
+    assert group.primary.source == "경남신문"
+    assert len(group.related) == 3
+    # 구글알리미 원본 제목의 매체 꼬리표도 그대로 보존된다
+    assert any(a.title == "부산은행·경남은행 통합 논의 본격화 - 한겨레" for a in group.related)
+
+
+def test_12월4일_양산_아동급식카드_2건이_한묶음으로_병합되고_양산신문이_대표():
+    """12/4 아침 실사례: 양산 아동급식카드 개편 2건(양산신문 + 구글알리미 부산일보)이 1묶음으로 합쳐진다."""
+    ys = Article(
+        title="내년부터 아동급식카드 이용체계 개편한다",
+        url="http://www.yangsanilbo.com/news/1",
+        source="양산신문",
+        summary="양산시가 내년부터 결식아동 급식카드 이용체계를 대폭 개편해 배달앱 결제와 가맹점 확대를 추진한다. " * 4,
+    )
+    ys.category, ys.importance, ys.scope = "welfare_care", 5, "gyeongnam"
+
+    busan_alert = Article(
+        title="양산 아동급식카드 확 바뀐다…배달앱 결제도 가능 - 부산일보",
+        url="https://www.google.com/url?rct=j&sa=t&url=https://www.busan.com/1&ct=ga",
+        source="구글알리미-양산",
+        summary="양산시가 아동급식카드 결제 시스템을 개편해 내년부터 배달앱 결제를 도입한다고 밝혔다. 짧은 미리보기.",
+    )
+    busan_alert.category, busan_alert.importance, busan_alert.scope = "welfare_care", 5, "gyeongnam"
+
+    sections = build_sections([busan_alert, ys], active_sections={5}, min_importance=4)
+    assert len(sections) == 1
+    assert len(sections[0].groups) == 1
+    group = sections[0].groups[0]
+    assert group.primary.source == "양산신문"
+    assert [a.source for a in group.related] == ["구글알리미-양산"]
+    assert group.related[0].title == "양산 아동급식카드 확 바뀐다…배달앱 결제도 가능 - 부산일보"
+
+
+def test_오병합_방지_서로_다른_도의회_시의회_교육청_기사는_묶이지_않는다():
+    """서로 다른 의원·안건의 도의회/시의회 기사, 서로 다른 경남교육청 기사, 서로 다른 지자체 국비 기사는 분리 유지된다."""
+    articles = [
+        _article("경남도의회 A의원 예산 지적", "regional_politics", 5, "gyeongnam"),
+        _article("경남도의회 B의원 조례 발의", "regional_politics", 5, "gyeongnam"),
+        _article("유계현 도의원, 경남 대학지원체계 운영 근거 마련", "regional_politics", 5, "gyeongnam"),
+        _article("진상락 경남도의원 “경남 산업발전 이끈 숙련기술인, 예우 받아야”", "regional_politics", 5, "gyeongnam"),
+        _article("경남도,내년 국비 12조1826억 원 확보…역대 최대", "regional_politics", 5, "gyeongnam"),
+        _article("거제, 내년 주요 사업 국비 2746억원 확보…교통·조선산업에 집중", "regional_politics", 4, "gyeongnam"),
+        _article("‘학교용지부담금 갈등’ 일단락… 경남교육청 예산은 53억 삭감", "youth", 5, "gyeongnam"),
+        _article("경남교육청, 학교운동부 투명성·안전 강화 연수 교육", "youth", 5, "gyeongnam"),
+        _article("경남교육청, 이주배경 학생 맞춤형 진학 상담 운영 - 전국매일신문", "gender_minority", 5, "gyeongnam"),
+    ]
+    sections = build_sections(articles, active_sections=PHASE1_ACTIVE, min_importance=4, max_items=None)
+    total_groups = sum(len(s.groups) for s in sections)
+    assert total_groups == len(articles)
