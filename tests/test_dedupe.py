@@ -1,0 +1,152 @@
+"""
+중복 제거(dedupe.py) 및 URL 해시 정규화(collect.py) 단위 테스트
+
+1. 구글 알리미 중계 주소와 원매체 직접 주소가 같은 url_hash를 생성하는지 확인한다.
+2. 같은 회차에 원매체와 구글 알리미가 동시에 수집되면 원매체 기사를 우선 유지하는지 확인한다.
+3. 최근 48시간 발송 제목 대비 중복 재발송을 정확히 걸러내고,
+   시군·상임위·담당 부서가 다른 정상 기사는 오탐 없이 통과시키는지 검증한다.
+"""
+
+from urllib.parse import quote
+
+from src.collect import Article, deduplicate_by_url_hash
+from src.dedupe import deduplicate_similar, is_duplicate_of_sent_title
+
+
+def _google_redirect(target_url: str) -> str:
+    return (
+        f"https://www.google.com/url?rct=j&sa=t"
+        f"&url={quote(target_url, safe='')}&ct=ga&usg=AOvVawTEST"
+    )
+
+
+def test_google_redirect_and_direct_article_share_same_url_hash():
+    """구글 알리미 중계 주소와 원매체 직접 주소는 동일한 url_hash를 갖는다"""
+    real_url = "https://www.idomin.com/news/articleView.html?idxno=2021025"
+    direct = Article(title="한화오션 원·하청 단체교섭 9차서도 진전없어", url=real_url, source="경남도민일보")
+    alert = Article(
+        title="한화오션 원·하청 단체교섭 9차서도 진전없어 - 경남도민일보",
+        url=_google_redirect(real_url),
+        source="구글알리미-경남노동",
+    )
+
+    assert alert.url_hash == direct.url_hash
+    # 화면·외부 링크용 원본 URL은 유지한다
+    assert alert.url.startswith("https://www.google.com/url?")
+
+
+def test_deduplicate_by_url_hash_prefers_direct_media_over_google_alert():
+    """같은 기사가 구글 알리미와 원매체로 함께 수집되면 원매체 직접 기사를 우선 남긴다"""
+    real_url = "https://www.knnews.co.kr/news/articleView.php?idxno=12345"
+    alert = Article(
+        title="노동계, 30인 미만 사업장 감독 준비 미흡 - 경남신문",
+        url=_google_redirect(real_url),
+        source="구글알리미-경남노동",
+        summary="짧은 미리보기",
+    )
+    direct = Article(
+        title="노동계, 30인 미만 사업장 감독 준비 미흡",
+        url=real_url,
+        source="경남신문",
+        summary="충분한 원매체 본문 요약입니다. " * 10,
+    )
+
+    # 구글 알리미가 먼저 들어와도 원매체 직접 기사로 교체된다
+    unique = deduplicate_by_url_hash([alert, direct])
+    assert len(unique) == 1
+    assert unique[0].source == "경남신문"
+    assert unique[0].url == real_url
+
+
+def test_cross_run_duplicate_catches_real_resends_with_media_suffix_and_paraphrase():
+    """어제 발송된 기사가 다른 매체·구글알리미·말머리 형태로 다시 오면 정확히 제외한다"""
+    recent_sent = [
+        "한화오션 원·하청 단체교섭 9차서도 진전없어",
+        "진주시의회 예결특위, 제2회 추경서 20억 4400만 원 삭감",
+        "김해시, 2030년까지 온실가스 39.8% 감축…탄소중립생태도시 비전 선포",
+        "경남경찰청 6.3 지선 선거사범 255명 송치",
+        "“성평등이 성장 이끄는 여성친화도시 양산” - 경남포스트",
+    ]
+    incoming = [
+        Article(
+            title="[속보] 한화오션 원·하청 단체교섭 9차서도 진전없어 - 경남도민일보",
+            url="https://example.com/1",
+            source="구글알리미-경남노동",
+        ),
+        Article(
+            title="진주시의회 예결특위, 제2회 추경서 20억 4400만 원 삭감 - 경남저널",
+            url="https://example.com/2",
+            source="구글알리미-경남정치",
+        ),
+        Article(
+            title="김해시, 미세먼지 없는 탄소중립생태도시 비전 선포 - 저널25방송",
+            url="https://example.com/3",
+            source="구글알리미-김해",
+        ),
+        Article(
+            title="경남경찰, 6.3지방선거 선거사범 255명 송치",
+            url="https://example.com/4",
+            source="MBC경남",
+        ),
+        Article(
+            title="“성평등이 성장 이끄는 여성친화도시 양산”",
+            url="https://example.com/5",
+            source="양산시청",
+        ),
+        Article(
+            title="거제 조선소 하청 노동자 임금체불 해결 촉구 기자회견",
+            url="https://example.com/6",
+            source="거제신문",
+        ),
+    ]
+
+    kept = deduplicate_similar(incoming, recent_titles=recent_sent)
+    assert [a.url for a in kept] == ["https://example.com/6"]
+
+
+def test_cross_run_duplicate_avoids_false_positives_for_different_regions_and_committees():
+    """지역·시군·상임위·담당 부서·안건이 다른 기사는 절대 중복으로 제거하지 않는다"""
+    non_duplicate_pairs = [
+        # 서로 다른 시의회 추경 기사
+        ("양산시의회 제3회 추경 심사", "진주시의회 제2회 추경 삭감"),
+        ("양산시의회 예결특위, 제3회 추경서 20억 원 삭감", "진주시의회 예결특위, 제2회 추경서 20억 4400만 원 삭감"),
+        # 서로 다른 도의회 상임위·담당 부서 예산 심사
+        (
+            "경남도의회 문화복지위, 2027년도 보건의료국 예산안·식품진흥기금 운용계획안 심사",
+            "경남도의회 문화복지위원회, 2027년도 문화체육국 예산안 심사 - 코리아타임뉴스",
+        ),
+        (
+            "경남도의회 문화복지위원회, 2027년도 문화체육국 예산안 심사 - 코리아타임뉴스",
+            "경남도의회 교육위원회, 2027년 교육청 본예산 심사 돌입 - 코리아타임뉴스",
+        ),
+        # 교육청 서로 다른 교육·연수 기사
+        (
+            "경남교육청, 학교운동부 투명성·안전 강화 연수 교육",
+            "경남교육청, 학교 외부인 출입 통제 강화 교육",
+        ),
+        # 시군 조례 vs 광역 지원 사업 (범위 차이)
+        (
+            "김해 응급의료기관·달빛어린이병원·협력약국 지원 기반 마련",
+            "달빛어린이병원 협력약국 지원 첫발…확대·기준 마련 과제 - 서울신문",
+        ),
+        # 예산 심사 진행 단계 진전 (심사 돌입 → 수정의결)
+        (
+            "경남도의회 교육위원회, 학생 학력 향상 강조...2027년 교육청 예산안 수정의결",
+            "경남도의회 교육위원회, 2027년 교육청 본예산 심사 돌입 - 코리아타임뉴스",
+        ),
+    ]
+
+    for new_title, sent_title in non_duplicate_pairs:
+        assert not is_duplicate_of_sent_title(new_title, sent_title), (
+            f"오탐 발생: {new_title!r} vs {sent_title!r}"
+        )
+
+
+def test_within_batch_deduplicate_similar_respects_region_difference():
+    """동일 회차 내 유사 제목 비교에서도 시군이 다른 기사는 제거하지 않는다"""
+    articles = [
+        Article(title="양산시의회 제3회 추경 심사 돌입", url="https://example.com/a", source="양산신문"),
+        Article(title="진주시의회 제3회 추경 심사 돌입", url="https://example.com/b", source="단디뉴스"),
+    ]
+    kept = deduplicate_similar(articles)
+    assert len(kept) == 2

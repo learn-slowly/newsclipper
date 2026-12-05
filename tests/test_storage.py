@@ -125,3 +125,88 @@ def test_prune_enforces_size_cap():
         assert stats["forced_deleted"] > 0
         assert stats["size_after_bytes"] <= 1024 * 1024
         assert db_path.stat().st_size == stats["size_after_bytes"]
+
+
+def test_get_seen_hashes_returns_all_retained_by_default_and_supports_days_filter():
+    """get_seen_hashes()는 기본적으로 7일 넘은 기록까지 전체 반환하고, days 인자로 기간 필터도 유지한다"""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = Path(tmpdir) / "test_seen_days.db"
+        storage = Storage(db_path)
+
+        old_seen = (datetime.now() - timedelta(days=15)).isoformat()
+        recent_seen = (datetime.now() - timedelta(days=2)).isoformat()
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "INSERT INTO seen (url_hash, url, title, first_seen_at) VALUES (?, ?, ?, ?)",
+            ("old-15d", "https://example.com/old15", "15일 전 기사", old_seen),
+        )
+        conn.execute(
+            "INSERT INTO seen (url_hash, url, title, first_seen_at) VALUES (?, ?, ?, ?)",
+            ("recent-2d", "https://example.com/recent2", "2일 전 기사", recent_seen),
+        )
+        conn.commit()
+        conn.close()
+
+        # 기본 호출(days=None): 15일 전 기록까지 모두 포함 (7일 이후 무한 재발송 방지)
+        all_hashes = storage.get_seen_hashes()
+        assert all_hashes == {"old-15d", "recent-2d"}
+
+        # 명시적 days=7 호출: 하위 호환 기간 필터 유지
+        recent_only = storage.get_seen_hashes(days=7)
+        assert recent_only == {"recent-2d"}
+
+
+def test_get_seen_hashes_includes_real_url_hash_for_legacy_google_redirect():
+    """과거 구글 알리미 중계 주소로 저장된 seen 레코드도 실제 기사 URL 해시로 즉시 매칭된다"""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = Path(tmpdir) / "test_seen_redirect.db"
+        storage = Storage(db_path)
+
+        real_url = "https://www.idomin.com/news/articleView.html?idxno=2021025"
+        redirect_url = (
+            "https://www.google.com/url?rct=j&sa=t"
+            "&url=https%3A%2F%2Fwww.idomin.com%2Fnews%2FarticleView.html%3Fidxno%3D2021025&ct=ga"
+        )
+        storage.mark_seen("legacy-redirect-hash", redirect_url, "과거 구글알리미 기사")
+
+        hashes = storage.get_seen_hashes()
+        direct_article = Article(title="원매체 기사", url=real_url, source="경남도민일보")
+        assert "legacy-redirect-hash" in hashes
+        assert direct_article.url_hash in hashes
+
+
+def test_get_recent_sent_titles_only_returns_sent_within_hours():
+    """최근 N시간 이내 ai_summary가 있는(실제 발송된) 기사 제목만 반환한다"""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = Path(tmpdir) / "test_recent_sent.db"
+        storage = Storage(db_path)
+
+        now = datetime.now()
+        within_48h = (now - timedelta(hours=12)).isoformat()
+        older_72h = (now - timedelta(hours=72)).isoformat()
+        today = now.strftime("%Y-%m-%d")
+
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            """INSERT INTO articles
+               (url_hash, url, title, source, ai_summary, briefing_date, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            ("h1", "https://example.com/1", "최근 발송 기사", "경남도민일보", "요약문 있음", today, within_48h),
+        )
+        conn.execute(
+            """INSERT INTO articles
+               (url_hash, url, title, source, ai_summary, briefing_date, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            ("h2", "https://example.com/2", "최근 미발송 기사", "경남도민일보", "", today, within_48h),
+        )
+        conn.execute(
+            """INSERT INTO articles
+               (url_hash, url, title, source, ai_summary, briefing_date, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            ("h3", "https://example.com/3", "72시간 전 발송 기사", "경남도민일보", "오래된 요약", today, older_72h),
+        )
+        conn.commit()
+        conn.close()
+
+        titles = storage.get_recent_sent_titles(hours=48)
+        assert titles == ["최근 발송 기사"]

@@ -118,9 +118,9 @@ class Article:
     ongoing_context: str = ""
 
     def __post_init__(self):
-        """URL 해시 자동 생성"""
+        """URL 해시 자동 생성 (구글 알리미 중계 주소는 실제 기사 주소 기준으로 정규화)"""
         if not self.url_hash and self.url:
-            self.url_hash = hashlib.sha256(self.url.encode()).hexdigest()
+            self.url_hash = compute_url_hash(self.url)
 
 
 # ── 설정 파일 경로 ─────────────────────────
@@ -419,6 +419,45 @@ def extract_real_url(url: str) -> str:
     return target
 
 
+def normalize_url_for_hash(url: str) -> str:
+    """중복 해시 생성용 URL 정규화.
+
+    구글 알리미 중계 주소(google.com/url?...)면 실제 기사 주소를 꺼낸 뒤
+    앞뒤 공백을 정리해 원매체 주소와 같은 해시가 나오도록 한다.
+    일반 언론사 주소는 기존 seen.db 해시 호환을 위해 원형을 유지한다.
+    """
+    return extract_real_url(url).strip()
+
+
+def compute_url_hash(url: str) -> str:
+    """정규화된 실제 기사 주소 기준 SHA-256 해시를 반환한다."""
+    canonical = normalize_url_for_hash(url)
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def deduplicate_by_url_hash(articles: list[Article]) -> list[Article]:
+    """URL 해시 기준으로 같은 기사를 한 건만 남긴다.
+
+    원매체 직접 주소와 구글 알리미 중계 주소가 같은 회차에 함께 수집되면
+    원매체 직접 기사(요약문·신뢰도 보존)를 우선 유지한다.
+    """
+    index_by_key: dict[str, int] = {}
+    unique: list[Article] = []
+
+    for article in articles:
+        key = article.url_hash or article.url
+        if key not in index_by_key:
+            index_by_key[key] = len(unique)
+            unique.append(article)
+        else:
+            existing_idx = index_by_key[key]
+            existing = unique[existing_idx]
+            if _is_google_redirect_url(existing.url) and not _is_google_redirect_url(article.url):
+                unique[existing_idx] = article
+
+    return unique
+
+
 def get_collect_exclude_reason(
     url: str,
     title: str,
@@ -685,13 +724,8 @@ def collect_all(
             )
             all_articles.extend(articles)
 
-    # URL 기준 중복 제거 (같은 기사가 여러 피드에 나올 수 있음)
-    seen_urls = set()
-    unique = []
-    for article in all_articles:
-        if article.url not in seen_urls:
-            seen_urls.add(article.url)
-            unique.append(article)
+    # URL 해시 기준 중복 제거 (같은 기사가 원매체·구글알리미 등 여러 피드에 나올 수 있음)
+    unique = deduplicate_by_url_hash(all_articles)
 
     logger.info(f"전체 수집: {len(all_articles)}건 → 중복 제거 후 {len(unique)}건")
     return unique
