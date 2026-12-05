@@ -13,7 +13,9 @@ from loguru import logger
 
 from src.collect import Article
 from src.summarize import (
+    LOW_CONTENT_SUMMARY,
     MAX_SUMMARY_TOKENS,
+    VIDEO_CONTENT_SUMMARY,
     _parse_summary_json,
     summarize_article,
     summarize_articles,
@@ -164,3 +166,65 @@ def test_토큰한도_도달했지만_JSON_성공시에도_경고_로그():
 
     assert result["summary"] == "요약"
     assert any("길이 한도" in msg for msg in logs)
+
+
+def test_본문없는_영상기사는_Sonnet_스킵하고_영상_안내문구_반환():
+    """유튜브 영상 기사가 본문 부족이면 Sonnet을 호출하지 않고(비용 0원) 영상 안내 문구를 반환한다"""
+    client = MagicMock()
+    video_art = Article(
+        title="경남교육청, 지방교육교부금법 개정안 의결에 유감",
+        url="https://www.youtube.com/watch?v=2pccn7hfogQ",
+        source="MBC경남",
+        summary="",
+    )
+    video_art.importance = 4
+    video_art.category = "youth"
+    video_art.scope = "gyeongnam"
+
+    result = summarize_article(video_art, client, prompt_template=_SIMPLE_PROMPT)
+
+    assert not client.messages.create.called
+    assert video_art.low_content is True
+    assert result["summary"] == VIDEO_CONTENT_SUMMARY
+    assert result["tokens_in"] == 0
+    assert result["tokens_out"] == 0
+
+
+def test_본문없는_일반기사는_기존_본문미확인_문구_유지():
+    """영상이 아닌 일반 기사가 본문 부족이면 기존 LOW_CONTENT_SUMMARY를 반환한다"""
+    client = MagicMock()
+    text_art = Article(
+        title="짧은 기사 제목",
+        url="https://www.example.com/news/1",
+        source="경남신문",
+        summary="",
+    )
+    text_art.importance = 4
+    text_art.category = "labor"
+    text_art.scope = "gyeongnam"
+
+    result = summarize_article(text_art, client, prompt_template=_SIMPLE_PROMPT)
+
+    assert not client.messages.create.called
+    assert text_art.low_content is True
+    assert result["summary"] == LOW_CONTENT_SUMMARY
+
+
+def test_방송원고있는_KBS경남_유튜브기사는_정상_Sonnet_요약():
+    """KBS경남 유튜브 기사라도 방송 원고가 충분(80자 이상)하면 Sonnet으로 정상 요약한다"""
+    client = _make_mock_client('{"summary": "KBS 방송 요약입니다.", "comment": "도당 관점입니다."}')
+    kbs_art = Article(
+        title="BNK 경남-부산은행 합병 검토",
+        url="https://www.youtube.com/watch?v=0EZblgogbCc",
+        source="KBS경남",
+        summary="[앵커] BNK금융지주가 경남은행과 부산은행 합병 가능성을 공식 검토하기로 했습니다. " * 3,
+    )
+    kbs_art.importance = 5
+    kbs_art.category = "labor"
+    kbs_art.scope = "gyeongnam"
+
+    result = summarize_article(kbs_art, client, prompt_template=_SIMPLE_PROMPT)
+
+    assert client.messages.create.called
+    assert kbs_art.low_content is False
+    assert result["summary"] == "KBS 방송 요약입니다."

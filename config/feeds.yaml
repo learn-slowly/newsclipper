@@ -33,13 +33,15 @@ municipal:
 # ── 경남 방송사 (유튜브 공식 RSS) ──────────────────
 # 2026-11-29: 스크래핑(scrape.yaml)에서 옮김. 방송사 홈페이지는 해외 접속을 막고(MBC경남),
 # 유튜브 채널 화면 구조가 바뀌어 0건(KBS경남)이라, 유튜브가 공식 제공하는 채널 RSS로 받는다.
-# 영상 설명문은 구독 안내문이라 요약으로 쓰지 않는다(use_summary: false).
+# 2026-12-05: KBS경남 설명란(<media:description>)에는 [앵커]·[리포트] 방송 원고가 들어 있어
+# use_summary: true로 활성화하고, 구독·홈페이지 안내문만 있는 항목은 collect.py에서 자동 정리한다.
+# MBC경남은 설명란이 구독·제보 안내문뿐이므로 use_summary: false를 유지한다.
 broadcast:
   - name: KBS경남
     # 유튜브 "KBS뉴스 경남" 채널 (@kbsnews_gyeongnam)
     url: https://www.youtube.com/feeds/videos.xml?channel_id=UCRqnjMNlNDN_W28mvnrf8JQ
     scope: gyeongnam
-    use_summary: false
+    use_summary: true
     # "2026.11.28 (토) | 뉴스9" 같은 통째 방송본은 뺀다
     skip_title_pattern: '\|\s*뉴스'
     # 제목 끝 " / KBS 2026.11.27." 지우기

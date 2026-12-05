@@ -12,11 +12,12 @@ import anthropic
 from loguru import logger
 
 from src import MIN_CONTENT_LENGTH
-from src.collect import Article
+from src.collect import Article, is_video_url
 
 
 # ── 본문 미확인 시 사용자 친화 메시지 ─────────────────
 LOW_CONTENT_SUMMARY = "본문을 가져오지 못했습니다. 원문을 직접 확인해 주세요."
+VIDEO_CONTENT_SUMMARY = "🎬 영상 보도입니다. 원문 링크에서 영상을 확인해 주세요."
 
 
 # ── 상수 ────────────────────────────────────
@@ -95,12 +96,14 @@ def summarize_article(
     # 본문이 너무 짧으면 Sonnet 호출을 스킵 (환각 방지 + 비용 절감)
     if len(content) < MIN_CONTENT_LENGTH:
         article.low_content = True
+        is_video = is_video_url(article.url)
+        fallback_summary = VIDEO_CONTENT_SUMMARY if is_video else LOW_CONTENT_SUMMARY
         logger.info(
-            f"본문 미확인 — Sonnet 스킵 [{article.title[:30]}] "
-            f"(길이 {len(content)}자)"
+            f"{'영상 보도(본문 없음)' if is_video else '본문 미확인'} — Sonnet 스킵 "
+            f"[{article.title[:30]}] (길이 {len(content)}자)"
         )
         return {
-            "summary": LOW_CONTENT_SUMMARY,
+            "summary": fallback_summary,
             "comment": "",
             "tokens_in": 0,
             "tokens_out": 0,

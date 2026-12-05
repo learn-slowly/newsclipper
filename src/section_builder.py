@@ -16,7 +16,7 @@ import re
 from loguru import logger
 
 from src import MIN_CONTENT_LENGTH
-from src.collect import Article, _is_google_redirect_url, is_google_news_article_url
+from src.collect import Article, _is_google_redirect_url, is_google_news_article_url, is_video_url
 
 
 # 같은 사건으로 묶는 제목 유사도 임계값
@@ -383,7 +383,7 @@ def build_sections(
     # 4-b. 섹션 간 같은 사건 중복 방지 (분량 제한 전에 병합해야 중복이 자리를 차지하지 않음)
     per_section = _merge_groups_across_sections(per_section)
 
-    # 5. 분량 제한
+    # 5. 분량 제한 (제한이 없어도 섹션 내 정렬 기준은 동일하게 적용)
     if max_items is not None:
         region_keys = [k for k in per_section if isinstance(k, tuple)]
         kept = _cap_groups(
@@ -395,7 +395,10 @@ def build_sections(
             max_overrides={k: sigun_max_per_region for k in region_keys},
         )
     else:
-        kept = per_section
+        kept = {
+            k: sorted(gs, key=_group_sort_key, reverse=True)
+            for k, gs in per_section.items()
+        }
 
     # 섹션 객체 조립 (빈 섹션 생략)
     sections = []
@@ -461,11 +464,9 @@ def _cap_groups(
     # 로그용: 일반 섹션의 실제 최소 보장
     effective_min = min(min_per_section, max_per_section)
 
-    _sort_key = lambda g: (max(a.importance for a in g.all_articles), len(g.related))
-
-    # 각 섹션을 중요도 내림차순 큐로 준비
+    # 각 섹션을 중요도·본문 유무(본문 없는 영상 기사는 같은 중요도 내 후순위)·관련 기사 수 내림차순 큐로 준비
     queues: dict = {
-        n: sorted(gs, key=_sort_key, reverse=True)
+        n: sorted(gs, key=_group_sort_key, reverse=True)
         for n, gs in per_section.items()
     }
 
@@ -495,16 +496,16 @@ def _cap_groups(
     leftover: list[tuple[int, ArticleGroup]] = [
         (n, g) for n, q in queues.items() for g in q
     ]
-    leftover.sort(key=lambda t: _sort_key(t[1]), reverse=True)
+    leftover.sort(key=lambda t: _group_sort_key(t[1]), reverse=True)
 
     # 2. 같은 중요도 안에서는 섹션을 돌아가며 하나씩 (순서 편향 방지)
     i = 0
     while i < len(leftover) and budget > 0:
         # 현재 중요도 레벨의 항목들을 섹션별로 분류
-        level_key = _sort_key(leftover[i][1])
+        level_key = _group_sort_key(leftover[i][1])
         by_sec: dict[int, list[ArticleGroup]] = {}
         start = i
-        while i < len(leftover) and _sort_key(leftover[i][1]) == level_key:
+        while i < len(leftover) and _group_sort_key(leftover[i][1]) == level_key:
             n, g = leftover[i]
             by_sec.setdefault(n, []).append(g)
             i += 1
@@ -534,13 +535,29 @@ def _cap_groups(
     )
     return kept
 
-def _is_no_body_source_url(url: str) -> bool:
-    """본문을 직접 얻을 수 없는 영상·미해석 구글뉴스 중계 주소인지 확인한다."""
-    lowered = (url or "").lower()
+def _is_no_body_video_article(article: Article) -> bool:
+    """유튜브 등 영상 주소이면서 본문(요약문)이 비어 있거나 부족한 영상 기사인지 판정한다.
+
+    KBS경남처럼 방송 원고(80자 이상)가 추출된 영상 기사는 False(본문 있는 기사)로 본다.
+    """
+    if not is_video_url(article.url):
+        return False
+    if getattr(article, "body_fetched", False):
+        return False
+    return len((article.summary or "").strip()) < MIN_CONTENT_LENGTH
+
+
+def _group_sort_key(group: ArticleGroup) -> tuple[int, int, int]:
+    """섹션 내·전체 분량 제한 정렬 키 (높을수록 우선).
+
+    1. 묶음 내 최고 중요도
+    2. 같은 중요도 안에서는 본문 없는 영상 기사를 본문 있는 일반 기사보다 뒤로 보낸다
+    3. 관련 기사 수(여러 매체가 다룬 이슈 우선)
+    """
     return (
-        "youtube.com/watch" in lowered
-        or "youtu.be/" in lowered
-        or is_google_news_article_url(url)
+        max(a.importance for a in group.all_articles),
+        0 if _is_no_body_video_article(group.primary) else 1,
+        len(group.related),
     )
 
 
@@ -548,12 +565,16 @@ def _has_sufficient_content(article: Article) -> bool:
     """AI 요약이 가능할 만큼 본문(요약문)이 충분한 기사인지 판정한다.
 
     - low_content(본문 미확인) 플래그가 켜져 있으면 부족으로 본다.
-    - 유튜브 영상이나 원문 해석이 안 된 구글뉴스 중계 주소는 본문 부족으로 본다.
+    - 원문 해석이 안 된 구글뉴스 중계 주소는 제목+언론사명만 들어 있으므로 부족으로 본다.
+    - 본문이 비어 있거나 짧은 유튜브 영상 기사(MBC경남 등)는 부족으로 본다.
+      단, KBS경남처럼 RSS에서 방송 원고(80자 이상)를 추출한 영상 기사는 충분한 본문으로 본다.
     - 요약문(summary) 길이가 MIN_CONTENT_LENGTH(80자) 이상이어야 충분한 본문으로 본다.
     """
     if getattr(article, "low_content", False):
         return False
-    if _is_no_body_source_url(article.url) and not getattr(article, "body_fetched", False):
+    if is_google_news_article_url(article.url) and not getattr(article, "body_fetched", False):
+        return False
+    if _is_no_body_video_article(article):
         return False
     return len((article.summary or "").strip()) >= MIN_CONTENT_LENGTH
 

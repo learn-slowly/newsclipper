@@ -137,3 +137,73 @@ def test_real_feeds_yaml_patterns_work():
         ("경남도 시설원예 ‘A등급’ 국비 46억원 확보 전망 - 경남도민신문", "설명"),
     ]))
     assert gn[0].title == "경남도 시설원예 ‘A등급’ 국비 46억원 확보 전망"
+    assert feeds["KBS경남"].get("use_summary", True) is True
+    assert feeds["MBC경남"].get("use_summary") is False
+
+
+def test_kbs_youtube_atom_extracts_broadcast_script_and_strips_boilerplate():
+    """KBS경남 유튜브 Atom RSS에서 [앵커]·[리포트] 원고는 추출하고 안내문만 있는 항목은 비운다"""
+    with open(FEEDS_PATH, encoding="utf-8") as f:
+        config = yaml.safe_load(f)
+    kbs_feed = next(
+        feed
+        for group in config.values() if isinstance(group, list)
+        for feed in group
+        if feed.get("name") == "KBS경남"
+    )
+
+    iso_now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    long_script = (
+        "[앵커]\n\n"
+        "BNK금융지주가 경남은행과 부산은행의 합병 가능성을 공식적으로 검토하기로 했습니다.\n\n"
+        "[리포트]\n\n"
+        + ("경남 노동계와 지역 정치권이 독립경영 보장을 요구하며 반발하고 있습니다. " * 15)
+        + "\n\n촬영기자:박종권/영상편집:김태훈\n"
+        "Copyright ⓒ KBS. All rights reserved. 무단 전재, 재배포 및 이용(AI 학습 포함) 금지\n\n"
+        "#경남은행 #BNK금융지주 #합병"
+    )
+    boilerplate_only = (
+        "☞ KBS창원 홈페이지 : http://changwon.kbs.co.kr\n"
+        "☞ [KBS뉴스 경남] 공식 유튜브 : http://bit.ly/2MEkvUe\n"
+        "☞ [KBS뉴스 경남] 공식 페이스북 : http://bit.ly/2ojnO4u\n\n"
+        "#KBS창원\u200b\u200b #KBS뉴스9 #경남뉴스"
+    )
+
+    atom_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015"
+      xmlns:media="http://search.yahoo.com/mrss/"
+      xmlns="http://www.w3.org/2005/Atom">
+  <title>KBS뉴스 경남</title>
+  <entry>
+    <title>BNK “경남-부산은행 합병 검토”…“지역 금융 흔들” / KBS 2026.12.03.</title>
+    <link rel="alternate" href="https://www.youtube.com/watch?v=0EZblgogbCc"/>
+    <published>{iso_now}</published>
+    <media:group>
+      <media:description>{long_script}</media:description>
+    </media:group>
+  </entry>
+  <entry>
+    <title>2026.12.04 (금) | 경남도의회 합병 반대 건의안 송부</title>
+    <link rel="alternate" href="https://www.youtube.com/watch?v=9Ez1iKw1OHM"/>
+    <published>{iso_now}</published>
+    <media:group>
+      <media:description>{boilerplate_only}</media:description>
+    </media:group>
+  </entry>
+</feed>""".encode("utf-8")
+
+    articles = _collect(kbs_feed, atom_xml)
+    assert len(articles) == 2
+
+    # 방송 원고가 있는 항목: [앵커]·[리포트] 원고 추출 + 500자 제한 준수 + 저작권·해시태그 제거
+    script_art = articles[0]
+    assert script_art.title == "BNK “경남-부산은행 합병 검토”…“지역 금융 흔들”"
+    assert "[앵커]" in script_art.summary
+    assert "[리포트]" in script_art.summary
+    assert "Copyright" not in script_art.summary
+    assert "#경남은행" not in script_art.summary
+    assert 80 <= len(script_art.summary) <= 500
+
+    # ☞ 홈페이지 안내문 + 해시태그만 있는 항목: 빈 문자열로 정리
+    promo_art = articles[1]
+    assert promo_art.summary == ""

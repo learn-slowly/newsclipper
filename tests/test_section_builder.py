@@ -654,3 +654,68 @@ def test_오병합_방지_서로_다른_도의회_시의회_교육청_기사는_
     sections = build_sections(articles, active_sections=PHASE1_ACTIVE, min_importance=4, max_items=None)
     total_groups = sum(len(s.groups) for s in sections)
     assert total_groups == len(articles)
+
+
+def test_분량제한과_섹션정렬에서_본문없는_영상기사는_같은중요도_일반기사보다_후순위():
+    """같은 중요도에서는 본문 없는 유튜브 영상(MBC경남)이 본문 있는 일반 기사보다 뒤로 밀린다."""
+    mbc_video = Article(
+        title="강일 병원 휴업 장기화 주민 불편 가중",
+        url="https://www.youtube.com/watch?v=mbc_no_body",
+        source="MBC경남",
+        summary="",
+    )
+    mbc_video.category, mbc_video.importance, mbc_video.scope = "welfare_care", 4, "gyeongnam"
+
+    paper1 = Article(
+        title="경남도, 겨울철 취약계층 난방비 긴급 지원 확대",
+        url="https://www.idomin.com/news/101",
+        source="경남도민일보",
+        summary="경상남도가 겨울철 취약계층을 위해 긴급 난방비 지원을 확대하기로 했다. " * 4,
+    )
+    paper1.category, paper1.importance, paper1.scope = "welfare_care", 4, "gyeongnam"
+
+    paper2 = Article(
+        title="창원시 노인 돌봄 인력 처우 개선 대책 발표",
+        url="https://www.gnnews.co.kr/news/102",
+        source="경남일보",
+        summary="창원시가 지역 노인 돌봄 종사자들의 임금과 근무환경 개선 대책을 내놓았다. " * 4,
+    )
+    paper2.category, paper2.importance, paper2.scope = "welfare_care", 4, "gyeongnam"
+
+    # 분량 제한(max_items=2)에 걸리면 본문 없는 영상 기사가 먼저 밀리고 일반 기사 2건이 선택된다
+    capped = build_sections([mbc_video, paper1, paper2], active_sections={5}, min_importance=4, max_items=2)
+    assert {g.primary.source for g in capped[0].groups} == {"경남도민일보", "경남일보"}
+    assert "MBC경남" not in {g.primary.source for g in capped[0].groups}
+
+    # 분량 제한이 없어도 섹션 내 순서에서 본문 없는 영상 기사가 일반 기사 뒤에 배치된다
+    uncapped = build_sections([mbc_video, paper1, paper2], active_sections={5}, min_importance=4, max_items=None)
+    assert uncapped[0].groups[-1].primary.source == "MBC경남"
+
+    # 단, 중요도가 더 높은(5점) 영상 기사는 중요도 4점 일반 기사보다 우선순위를 유지한다
+    mbc_video.importance = 5
+    higher_video = build_sections([mbc_video, paper1], active_sections={5}, min_importance=4, max_items=1)
+    assert [g.primary.source for g in higher_video[0].groups] == ["MBC경남"]
+
+
+def test_방송원고_추출된_KBS경남_영상은_본문충분_기사로_인정된다():
+    """KBS경남 유튜브 기사라도 [앵커]·[리포트] 원고가 추출됐으면 본문 있는 기사로 정상 대우한다."""
+    kbs_with_script = Article(
+        title="BNK 경남·부산은행 합병 검토…지역 금융 흔들",
+        url="https://www.youtube.com/watch?v=0EZblgogbCc",
+        source="KBS경남",
+        summary="[앵커] BNK금융지주가 경남은행과 부산은행 합병 가능성을 공식 검토하기로 했습니다. " * 4,
+    )
+    kbs_with_script.category, kbs_with_script.importance, kbs_with_script.scope = "labor", 5, "gyeongnam"
+
+    mbc_empty = Article(
+        title="도의회 경남·부산은행 합병 추진 중단 건의안 채택",
+        url="https://www.youtube.com/watch?v=mbc_empty",
+        source="MBC경남",
+        summary="",
+    )
+    mbc_empty.category, mbc_empty.importance, mbc_empty.scope = "labor", 5, "gyeongnam"
+
+    sections = build_sections([mbc_empty, kbs_with_script], active_sections={1}, min_importance=4)
+    assert len(sections) == 1
+    assert len(sections[0].groups) == 1
+    assert sections[0].groups[0].primary.source == "KBS경남"
