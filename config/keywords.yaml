@@ -479,6 +479,20 @@ collect_exclude:
     - brunch.co.kr
     - tistory.com
     - blog.naver.com
+    # 구인·채용 사이트 (2026-12-05 추가 — 구인 공고가 노동·복지 기사로 오발송되는 것 차단)
+    - albamon.com
+    - alba.co.kr
+    - carepartner.kr
+    - jobkorea.co.kr
+    - saramin.co.kr
+    - incruit.com
+    - work.go.kr
+    - work24.go.kr
+    - wanted.co.kr
+    - nurse-link.co.kr
+    - catch.co.kr
+    - jobplanet.co.kr
+    - career.co.kr
   # 기사가 아닌 목록·태그 페이지 URL 경로 패턴 (대소문자 구분 없이 경로에 포함되면 제외)
   url_path_patterns:
     - /tag/
@@ -488,3 +502,57 @@ collect_exclude:
     - /sections.php
   # 비신뢰 수집처에서 이 글자 수 미만인 비정상 짧은 제목(매체명 단독 목록 페이지 등) 제외
   min_title_length: 5
+  # 경남 전용 비신뢰 수집처(scope: gyeongnam, trusted: false)에서 제외할 타 시도 키워드 (2026-12-05 추가)
+  # 제목에 아래 타 시도 키워드가 있고 경남 지역명(gyeongnam_region_keywords)이 전혀 없을 때만 수집 단계에서 제외한다.
+  other_region_exclude_keywords:
+    - 충북
+    - 충청북도
+    - 경북
+    - 경상북도
+    - 전북
+    - 전라북도
+    - 전남
+    - 전라남도
+    - 강원
+    - 충남
+    - 충청남도
+    - 제주
+    - 경기도의회
+    - 서울시의회
+    - 서울특별시의회
+    - 인천시의회
+    - 대전시의회
+    - 대구시의회
+    - 광주시의회
+    - 세종시의회
+  # 타 시도 키워드와 함께 제목에 등장하면 경남 관련 기사로 보아 제외하지 않는 경남 지역명(18개 시군 + 세부 지명 + 부울경)
+  gyeongnam_region_keywords:
+    - 경남
+    - 경상남도
+    - 부울경
+    - 창원
+    - 마산
+    - 진해
+    - 진주
+    - 통영
+    - 사천
+    - 김해
+    - 밀양
+    - 거제
+    - 양산
+    - 물금
+    - 웅상
+    - 덕계
+    - 평산
+    - 서창
+    - 사송
+    - 의령
+    - 함안
+    - 창녕
+    - 고성
+    - 남해
+    - 하동
+    - 산청
+    - 함양
+    - 거창
+    - 합천

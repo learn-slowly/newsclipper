@@ -458,15 +458,27 @@ def deduplicate_by_url_hash(articles: list[Article]) -> list[Article]:
     return unique
 
 
+# 경남 전용 비신뢰 피드 타 시도 필터링 기본 보호 지역명 (keywords.yaml 미지정 시 fallback)
+DEFAULT_GYEONGNAM_REGION_KEYWORDS: tuple[str, ...] = (
+    "경남", "경상남도", "부울경",
+    "창원", "마산", "진해", "진주", "통영", "사천", "김해", "밀양", "거제", "양산",
+    "물금", "웅상", "덕계", "평산", "서창", "사송",
+    "의령", "함안", "창녕", "고성", "남해", "하동", "산청", "함양", "거창", "합천",
+)
+
+
 def get_collect_exclude_reason(
     url: str,
     title: str,
     rules: dict,
+    *,
+    scope: str = "",
+    is_untrusted: bool = False,
 ) -> Optional[str]:
     """비신뢰 수집처 기사가 제외 대상인지 검사하고 사유를 돌려준다.
 
     구글 리다이렉트 주소면 실제 기사 주소를 꺼낸 뒤
-    제외 도메인 → 제외 URL 경로 패턴 → 짧은 제목 순으로 확인한다.
+    제외 도메인 → 제외 URL 경로 패턴 → 짧은 제목 → (경남 비신뢰 피드 한정) 타 시도 기사 순으로 확인한다.
     정상 기사면 None을 돌려준다.
     """
     if not rules:
@@ -494,6 +506,18 @@ def get_collect_exclude_reason(
     if isinstance(min_title_length, int) and min_title_length > 0:
         if len(clean_title) < min_title_length:
             return f"짧은 제목({len(clean_title)}자)"
+
+    # 경남 전용 비신뢰 수집처(구글 알리미 등)에 타 시도 도의회·지자체 기사가 섞여 들어오면 제외한다.
+    # 제목에 경남 지역명(경남·18개 시군·부울경)이 하나라도 함께 있으면 경남 관련 기사로 보아 유지한다.
+    if scope == "gyeongnam" and is_untrusted:
+        other_region_kws = rules.get("other_region_exclude_keywords") or []
+        gn_region_kws = rules.get("gyeongnam_region_keywords") or DEFAULT_GYEONGNAM_REGION_KEYWORDS
+        matched_other = next(
+            (str(kw).strip() for kw in other_region_kws if str(kw).strip() and str(kw).strip() in clean_title),
+            None,
+        )
+        if matched_other and not any(str(gn) in clean_title for gn in gn_region_kws):
+            return f"타 시도 기사({matched_other})"
 
     return None
 
@@ -583,6 +607,7 @@ def collect_from_feed(
     """
     name = feed_config["name"]
     url = feed_config["url"]
+    feed_scope = str(feed_config.get("scope", ""))
     cutoff = datetime.now() - timedelta(hours=hours)
     is_untrusted = feed_config.get("trusted", True) is False
 
@@ -660,7 +685,13 @@ def collect_from_feed(
             if is_untrusted or _is_google_redirect_url(link):
                 if rules is None:
                     rules = load_collect_exclude_rules()
-                exclude_reason = get_collect_exclude_reason(link, title, rules)
+                exclude_reason = get_collect_exclude_reason(
+                    link,
+                    title,
+                    rules,
+                    scope=feed_scope,
+                    is_untrusted=is_untrusted,
+                )
                 if exclude_reason:
                     excluded_count += 1
                     logger.debug(
