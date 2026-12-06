@@ -349,3 +349,139 @@ def test_KNN_제목_요소_추출_및_끝_꼬리표_제거():
         "창원시의회 내년도 예산안 심사 돌입",
         "경남 지역정치 개혁과 사회적 약자 보호",
     ]
+
+
+def test_목록_타임아웃시_백오프_재시도후_성공하면_Jina를_호출하지_않는다(monkeypatch):
+    """1회 타임아웃 후 백오프 대기 뒤 2회차 직접 접속이 성공하면 Jina 폴백 없이 수집한다."""
+    from src import scrape
+
+    sleep_calls: list[float] = []
+    requested_urls: list[str] = []
+    monkeypatch.setattr(scrape.time, "sleep", lambda sec: sleep_calls.append(sec))
+
+    html = '<a href="/pages/articles/2026120609000012345">프레시안 정상 재시도 수집 기사 제목</a>'
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        if len(requested_urls) == 1:
+            raise httpx.ReadTimeout("timeout", request=request)
+        return httpx.Response(200, text=html)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    config = {
+        "name": "프레시안",
+        "url": "https://www.pressian.com/pages/news-politics",
+        "base_url": "https://www.pressian.com",
+        "timeout": 30,
+    }
+
+    articles = scrape_source(config, client=client)
+
+    assert len(articles) == 1
+    assert articles[0].title == "프레시안 정상 재시도 수집 기사 제목"
+    assert sleep_calls == [scrape.SCRAPE_RETRY_BACKOFF_SECONDS]
+    assert all("r.jina.ai" not in u for u in requested_urls)
+
+
+def test_목록_2회_타임아웃시_Jina_폴백으로_프레시안_기사를_추출한다(monkeypatch):
+    """직접 접속이 2회 모두 타임아웃이면 Jina Reader 목록 폴백 1회로 기사 링크를 추출한다."""
+    from src import scrape
+
+    sleep_calls: list[float] = []
+    requested_urls: list[str] = []
+    monkeypatch.setattr(scrape.time, "sleep", lambda sec: sleep_calls.append(sec))
+
+    jina_md = """Title: 프레시안 정치
+URL Source: https://www.pressian.com/pages/news-politics
+
+Markdown Content:
+* [정치](https://www.pressian.com/pages/news-politics)
+* [![Image 1](https://img.pressian.com/a.jpg) **경남 지역 노동 현안 긴급 점검 토론회 열려**](https://www.pressian.com/pages/articles/2026120608100011111)
+* [정의당 경남도당, 공공돌봄 예산 확충 촉구](/pages/articles/2026120608200022222)
+* [짧음](https://www.pressian.com/pages/articles/2026120608300033333)
+"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requested_urls.append(url)
+        if url.startswith(scrape.JINA_BASE_URL):
+            return httpx.Response(200, text=jina_md)
+        raise httpx.ReadTimeout("timeout", request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    config = {
+        "name": "프레시안",
+        "url": "https://www.pressian.com/pages/news-politics",
+        "base_url": "https://www.pressian.com",
+        "timeout": 30,
+    }
+
+    articles = scrape_source(config, client=client)
+
+    assert len(articles) == 2
+    assert [a.title for a in articles] == [
+        "경남 지역 노동 현안 긴급 점검 토론회 열려",
+        "정의당 경남도당, 공공돌봄 예산 확충 촉구",
+    ]
+    assert [a.url for a in articles] == [
+        "https://www.pressian.com/pages/articles/2026120608100011111",
+        "https://www.pressian.com/pages/articles/2026120608200022222",
+    ]
+    assert sleep_calls == [scrape.SCRAPE_RETRY_BACKOFF_SECONDS]
+    assert len(requested_urls) == 3
+    assert requested_urls[2] == f"{scrape.JINA_BASE_URL}https://www.pressian.com/pages/news-politics"
+
+
+def test_skip_jina가_True이면_2회_타임아웃이어도_Jina_폴백을_생략한다(monkeypatch):
+    """skip_jina=True 정책이 켜져 있으면 2회 타임아웃 후에도 Jina를 호출하지 않는다."""
+    from src import scrape
+
+    monkeypatch.setattr(scrape.time, "sleep", lambda _sec: None)
+    requested_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        raise httpx.ReadTimeout("timeout", request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    config = {
+        "name": "프레시안",
+        "url": "https://www.pressian.com/pages/news-society",
+        "base_url": "https://www.pressian.com",
+        "timeout": 30,
+    }
+
+    articles = scrape_source(config, client=client, skip_jina=True)
+
+    assert articles == []
+    assert len(requested_urls) == 2
+    assert all("r.jina.ai" not in u for u in requested_urls)
+
+
+def test_정상_응답시_백오프_대기와_Jina_호출이_전혀_발생하지_않는다(monkeypatch):
+    """1회차에 정상 응답하면 sleep과 Jina 폴백이 전혀 호출되지 않는다."""
+    from src import scrape
+
+    sleep_calls: list[float] = []
+    requested_urls: list[str] = []
+    monkeypatch.setattr(scrape.time, "sleep", lambda sec: sleep_calls.append(sec))
+
+    html = '<a href="/pages/articles/2026120609000099999">프레시안 정상 1회차 수집 기사</a>'
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        return httpx.Response(200, text=html)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    config = {
+        "name": "프레시안",
+        "url": "https://www.pressian.com/pages/nation-kn",
+        "base_url": "https://www.pressian.com",
+        "timeout": 30,
+    }
+
+    articles = scrape_source(config, client=client)
+
+    assert len(articles) == 1
+    assert sleep_calls == []
+    assert len(requested_urls) == 1
