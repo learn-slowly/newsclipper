@@ -338,3 +338,116 @@ def test_collect_from_gyeongnam_untrusted_feed_drops_other_region_council_news()
         "경남도의회, 내년도 본예산안 심사 돌입 - 경남도민일보",
         "경남·전북, 작은 고교 공동수업 모색 - 연합뉴스",
     ]
+
+
+def test_yangsan_mass_production_homonym_is_excluded_without_affecting_real_yangsan():
+    """구글알리미-양산에서 대량생산(量産) 기사는 제외하고 실제 경남 양산시 기사는 통과시킨다"""
+    rules = load_collect_exclude_rules()
+    news_url = _google_redirect("https://newsfield.net/article/1")
+
+    # 1. 대량생산(量産) 맥락 + 양산 지명 근거 없음 → 제외
+    assert get_collect_exclude_reason(
+        news_url,
+        '삼성전자 1조6000억 들인 D램 기술 중국 유출 혐의…공소청 “피해만 10조원” - 뉴스필드',
+        rules,
+        scope="gyeongnam",
+        is_untrusted=True,
+        summary="",
+        source="구글알리미-양산",
+    ) is not None
+    assert get_collect_exclude_reason(
+        news_url,
+        "현대모비스, 로봇 부품 양산 채비···본업 개선에 주가 반등 기대 - 뉴스웨이",
+        rules,
+        scope="gyeongnam",
+        is_untrusted=True,
+        summary="액추에이터와 핸드그리퍼 양산 수주 전략 공개",
+        source="구글알리미-양산",
+    ) is not None
+    assert get_collect_exclude_reason(
+        news_url,
+        "대한항공 방산 날개다나…항공우주 매출 1조원 돌파 눈앞 - 연합뉴스",
+        rules,
+        scope="gyeongnam",
+        is_untrusted=True,
+        summary="중고도 정찰용 무인항공기 양산 1호기 출고식",
+        source="구글알리미-양산",
+    ) is not None
+
+    # 2. 실제 경남 양산시 지명 근거가 있으면 반도체·로봇·공장 단어가 나와도 통과
+    assert get_collect_exclude_reason(
+        news_url,
+        "양산시, 미래 모빌리티·로봇 부품 산단 기업 지원 확대 - 양산신문",
+        rules,
+        scope="gyeongnam",
+        is_untrusted=True,
+        summary="양산일반산단 입주 기업 대상 기술 지원",
+        source="구글알리미-양산",
+    ) is None
+    assert get_collect_exclude_reason(
+        news_url,
+        "어린이집 학예회 연습 뒤 머리 빠진 아들…40대 교사 학대 수사 - 네이트 뉴스",
+        rules,
+        scope="gyeongnam",
+        is_untrusted=True,
+        summary="",
+        source="구글알리미-양산",
+    ) is None
+    assert get_collect_exclude_reason(
+        news_url,
+        "“성평등이 성장 이끄는 여성친화도시 양산” - 경남포스트",
+        rules,
+        scope="gyeongnam",
+        is_untrusted=True,
+        summary="양산경찰서와 협력해 시민주도형 안전사업 추진",
+        source="구글알리미-양산",
+    ) is None
+
+
+def test_other_region_check_inspects_summary_and_protects_gyeongnam_and_buulgyeong():
+    """제목에 타 시도명이 없어도 미리보기(summary)에 경상북도의회 등이 있으면 제외하고, 경남·부울경은 보호한다"""
+    rules = load_collect_exclude_rules()
+    news_url = _google_redirect("https://www.c1news.kr/news/1")
+
+    # 제목에는 '고령'만 있으나 요약에 경상북도의회·경북도교육청 → 제외
+    reason = get_collect_exclude_reason(
+        news_url,
+        "교육 때문에 떠나는 고령에서 교육 때문에 찾아오는 고령으로 - 씨원뉴스(c1news)",
+        rules,
+        scope="gyeongnam",
+        is_untrusted=True,
+        summary="경상북도의회는 고령군 공교육 경쟁력 강화를 위한 정책토론회를 열고 경북도교육청 지원 방안을 논의했다.",
+        source="구글알리미-경남도의회",
+    )
+    assert reason is not None and "타 시도 기사" in reason
+
+    # 제목 끝 매체명이 '- 경남포스트'여도 본문이 경기도의회 단독 기사면 제외
+    reason_gg = get_collect_exclude_reason(
+        news_url,
+        "유수연 의원, 중소기업 현장 목소리 듣고 경기북부 균형발전 방안 모색 - 경남포스트",
+        rules,
+        scope="gyeongnam",
+        is_untrusted=True,
+        summary="경기도의회 경제노동위원회 유수연 의원은 의정부상담소에서 현안을 논의했다.",
+        source="구글알리미-경남노동",
+    )
+    assert reason_gg == "타 시도 기사(경기도의회)"
+
+    # 제목·요약에 경남 지역명이 함께 있으면 제외하지 않음
+    assert get_collect_exclude_reason(
+        news_url,
+        "고령·밀양 지역특화발전특구 동시 지정",
+        rules,
+        scope="gyeongnam",
+        is_untrusted=True,
+        summary="경북 고령 대가야 특구와 경남 밀양 스마트농업 특구가 함께 지정됐다.",
+        source="구글알리미-경남정치",
+    ) is None
+
+    # 부산·울산은 기존 부울경 정책상 제외 키워드에 포함하지 않음
+    other_kws = set(rules.get("other_region_exclude_keywords", []))
+    assert "부산" not in other_kws
+    assert "울산" not in other_kws
+    assert "경상북도의회" in other_kws
+    assert "경북도교육청" in other_kws
+    assert "경북도" in other_kws

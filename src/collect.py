@@ -497,6 +497,33 @@ DEFAULT_GYEONGNAM_REGION_KEYWORDS: tuple[str, ...] = (
     "의령", "함안", "창녕", "고성", "남해", "하동", "산청", "함양", "거창", "합천",
 )
 
+# 구글 알리미 제목 끝의 짧은 매체명 꼬리표(예: " - 경남포스트", " | 서울경제") 제거용
+# 부제(긴 문장이나 쉼표·따옴표 포함)는 훼손하지 않도록 짧은 매체명 형태만 제거한다.
+_TRAILING_SHORT_MEDIA_RE = re.compile(r"\s+[-|ㅣ]\s+([^\s\-|ㅣ,.\"'“”‘’…][^,\-|ㅣ\"'“”‘’…]{0,24})$")
+
+
+def _strip_trailing_media_suffix(title: str) -> str:
+    """지역명 판정 시 제목 끝의 짧은 매체명 꼬리표(' - 경남포스트' 등)를 제거한다."""
+    stripped = _TRAILING_SHORT_MEDIA_RE.sub("", title).strip()
+    return stripped or title
+
+
+def _find_keyword_in_text(text: str, keywords: list[str] | tuple[str, ...]) -> Optional[str]:
+    """텍스트에서 키워드 목록 중 처음 일치하는 항목을 돌려준다 (영문은 대소문자 무시)."""
+    if not text or not keywords:
+        return None
+    lowered = text.lower()
+    for raw_kw in keywords:
+        kw = str(raw_kw).strip()
+        if not kw:
+            continue
+        if kw.isascii():
+            if kw.lower() in lowered:
+                return kw
+        elif kw in text:
+            return kw
+    return None
+
 
 def get_collect_exclude_reason(
     url: str,
@@ -505,11 +532,14 @@ def get_collect_exclude_reason(
     *,
     scope: str = "",
     is_untrusted: bool = False,
+    summary: str = "",
+    source: str = "",
 ) -> Optional[str]:
     """비신뢰 수집처 기사가 제외 대상인지 검사하고 사유를 돌려준다.
 
     구글 리다이렉트 주소면 실제 기사 주소를 꺼낸 뒤
-    제외 도메인 → 제외 URL 경로 패턴 → 짧은 제목 → (경남 비신뢰 피드 한정) 타 시도 기사 순으로 확인한다.
+    제외 도메인 → 제외 URL 경로 패턴 → 짧은 제목 →
+    (경남 비신뢰 피드 한정) 양산 대량생산 동음이의어·타 시도 기사 순으로 확인한다.
     정상 기사면 None을 돌려준다.
     """
     if not rules:
@@ -538,17 +568,42 @@ def get_collect_exclude_reason(
         if len(clean_title) < min_title_length:
             return f"짧은 제목({len(clean_title)}자)"
 
-    # 경남 전용 비신뢰 수집처(구글 알리미 등)에 타 시도 도의회·지자체 기사가 섞여 들어오면 제외한다.
-    # 제목에 경남 지역명(경남·18개 시군·부울경)이 하나라도 함께 있으면 경남 관련 기사로 보아 유지한다.
+    clean_summary = (summary or "").strip()
+
+    # 경남 전용 비신뢰 수집처(구글 알리미 등) 필터링
     if scope == "gyeongnam" and is_untrusted:
+        # 1) 양산(대량 생산, 量産) 동음이의어 차단:
+        #    양산 지명 근거가 제목·요약에 전혀 없고 대량생산·산업/IT 맥락이면 수집 제외
+        yangsan_cfg = rules.get("yangsan_homonym_exclude") or {}
+        if isinstance(yangsan_cfg, dict):
+            target_sources = {
+                str(s).strip() for s in (yangsan_cfg.get("sources") or []) if str(s).strip()
+            }
+            if source and source in target_sources:
+                combined_text = f"{clean_title} {clean_summary}".strip()
+                place_kws = yangsan_cfg.get("place_keywords") or []
+                mass_kws = yangsan_cfg.get("mass_production_keywords") or []
+                if not _find_keyword_in_text(combined_text, place_kws):
+                    matched_mass = _find_keyword_in_text(combined_text, mass_kws)
+                    if matched_mass:
+                        return f"양산 대량생산 동음이의어({matched_mass})"
+
+        # 2) 타 시도 기사 차단 (제목 우선 검사 후, 짧은 미리보기 summary까지 보조 검사)
+        #    제목 끝 매체명("- 경남포스트", "- 투데이충남")은 지역명 오판을 막기 위해 걷어내고 검사한다.
         other_region_kws = rules.get("other_region_exclude_keywords") or []
         gn_region_kws = rules.get("gyeongnam_region_keywords") or DEFAULT_GYEONGNAM_REGION_KEYWORDS
-        matched_other = next(
-            (str(kw).strip() for kw in other_region_kws if str(kw).strip() and str(kw).strip() in clean_title),
-            None,
-        )
-        if matched_other and not any(str(gn) in clean_title for gn in gn_region_kws):
-            return f"타 시도 기사({matched_other})"
+        title_for_region = _strip_trailing_media_suffix(clean_title)
+
+        matched_other_in_title = _find_keyword_in_text(title_for_region, other_region_kws)
+        if matched_other_in_title and not _find_keyword_in_text(title_for_region, gn_region_kws):
+            return f"타 시도 기사({matched_other_in_title})"
+
+        if clean_summary:
+            matched_other_in_summary = _find_keyword_in_text(clean_summary, other_region_kws)
+            if matched_other_in_summary:
+                combined_for_region = f"{title_for_region} {clean_summary}"
+                if not _find_keyword_in_text(combined_for_region, gn_region_kws):
+                    return f"타 시도 기사({matched_other_in_summary})"
 
     return None
 
@@ -777,6 +832,8 @@ def collect_from_feed(
                     rules,
                     scope=feed_scope,
                     is_untrusted=is_untrusted,
+                    summary=summary,
+                    source=name,
                 )
                 if exclude_reason:
                     excluded_count += 1

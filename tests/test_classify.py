@@ -150,3 +150,12 @@ def test_분류_프롬프트에_정의당_핵심발언_논평_4점_기준이_있
     # 프롬프트 템플릿 포맷팅(중괄호 이스케이프)이 깨지지 않아야 한다
     formatted = prompt.format(title="정의당 당대표 인터뷰", summary="요약", source="테스트")
     assert "정의당 당대표 인터뷰" in formatted
+
+
+def test_분류_프롬프트에_양산_대량생산_구분_규칙이_있다():
+    """'양산'이 대량 생산(量産)을 뜻할 때 경남 양산시로 오분류하지 않도록 명시한다."""
+    prompt = PROMPT_PATH.read_text(encoding="utf-8")
+    assert "대량 생산(量産" in prompt
+    assert "scope=gyeongnam으로 분류하지 말고 national로 처리한다" in prompt
+    formatted = prompt.format(title="HBM4 양산 돌입", summary="반도체 양산", source="테스트")
+    assert "HBM4 양산 돌입" in formatted
