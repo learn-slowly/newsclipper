@@ -99,6 +99,24 @@ MBC_ID_RE = re.compile(r"NewsViewFunc\((\d+)\)")
 DEFAULT_SCRAPE_TIMEOUT = 15
 # 타임아웃 시 재시도 횟수 (느린 서버가 한 번에 응답 못 하는 경우 대비)
 SCRAPE_MAX_ATTEMPTS = 2
+# 타임아웃 발생 후 재시도 전 짧은 백오프 대기 시간(초)
+SCRAPE_RETRY_BACKOFF_SECONDS = 4
+# 목록 페이지 2회 연속 타임아웃 시 Jina Reader 1회 폴백 타임아웃(초)
+JINA_LIST_TIMEOUT = 20
+
+# Jina Reader 마크다운 목록에서 기사 링크([제목](URL)) 추출용 패턴
+# 링크 텍스트 안에 이미지 마크다운(![...](...))이 섞인 카드 링크도 함께 인식한다.
+_JINA_LIST_MD_LINK_RE = re.compile(
+    r"(?<!\!)\[((?:!\[[^\]]*\]\([^)]*\)|[^\[\]])+)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)"
+)
+# 매체별 기사 URL 경로 판별 패턴 (Jina 마크다운 목록 폴백 추출용)
+_JINA_SOURCE_URL_PATTERNS: dict[str, re.Pattern[str]] = {
+    "프레시안": re.compile(r"(?:^https?://(?:www\.)?pressian\.com)?/pages/articles/\d+/?$"),
+    "민중의소리": re.compile(r"(?:^https?://(?:www\.)?vop\.co\.kr)?/A\d{6,}\.html$"),
+    "KNN": re.compile(r"(?:^https?://news\.knn\.co\.kr)?/news/article/\d+/?$"),
+    "경남신문": re.compile(r"(?:^https?://(?:www\.)?knnews\.co\.kr)?/news/articleView\.php\?idxno=\d+"),
+    "양산웅상신문": re.compile(r"(?:^https?://m\.ungsangnews\.com/)?view\.php\?idx=\d+"),
+}
 
 # 목록에 날짜가 있는 스크래핑 매체(웅상신문)에서 몇 시간 이내 기사만 남길지.
 # 24시간으로 두면 하루 2회 실행 시 아침 수집분이 저녁에 다시 실릴 수 있어 48시간으로 넉넉히 잡는다.
@@ -601,28 +619,147 @@ def _extract_links_from_html(html_text: str, source_config: dict) -> list[dict]:
     return articles
 
 
+def _clean_jina_link_title(raw_text: str, source_name: str) -> str:
+    """Jina 마크다운 링크 텍스트에서 이미지·강조 기호를 걷어내고 기사 제목만 정리한다."""
+    cleaned = JINA_IMAGE_RE.sub("", raw_text or "")
+    cleaned = re.sub(r"^#{1,6}\s+", "", cleaned.strip())
+    cleaned = re.sub(r"[*_`]+", "", cleaned)
+    cleaned = _clean_title(cleaned)
+    if source_name == "KNN":
+        cleaned = _strip_knn_category_tags(cleaned, strip_leading=True)
+    return cleaned
+
+
+def _extract_links_from_jina_markdown(markdown_text: str, source_config: dict) -> list[dict]:
+    """Jina Reader가 반환한 마크다운 목록 페이지에서 매체별 기사 제목·URL을 추출한다."""
+    if not markdown_text:
+        return []
+
+    name = source_config["name"]
+    base_url = source_config.get("base_url") or source_config.get("url", "")
+    url_pattern = _JINA_SOURCE_URL_PATTERNS.get(name)
+    base_host = (urlparse(base_url).hostname or "").lower()
+
+    marker = "Markdown Content:"
+    idx = markdown_text.find(marker)
+    content = markdown_text[idx + len(marker):] if idx >= 0 else markdown_text
+
+    articles: list[dict] = []
+    seen_urls: set[str] = set()
+
+    for raw_text, raw_href in _JINA_LIST_MD_LINK_RE.findall(content):
+        href = raw_href.strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:")):
+            continue
+
+        if url_pattern is not None:
+            if not url_pattern.search(href):
+                continue
+        else:
+            full_candidate = urljoin(base_url, href) if not href.startswith("http") else href
+            cand_host = (urlparse(full_candidate).hostname or "").lower()
+            if base_host and cand_host != base_host:
+                continue
+
+        title = _clean_jina_link_title(raw_text, name)
+        if not title or len(title) < 5:
+            continue
+
+        full_url = href if href.startswith(("http://", "https://")) else urljoin(base_url, href)
+        if full_url not in seen_urls:
+            seen_urls.add(full_url)
+            articles.append({"title": title, "url": full_url})
+
+    return articles
+
+
+def _fetch_list_via_jina(
+    source_config: dict,
+    client: Optional[httpx.Client] = None,
+) -> tuple[list[dict], str]:
+    """목록 페이지 직접 접속이 모두 타임아웃됐을 때 Jina Reader로 1회 폴백 수집한다.
+
+    Returns:
+        (추출된 raw 기사 목록, 상태 문자열: "ok" | "blocked" | "error")
+    """
+    name = source_config["name"]
+    url = source_config["url"]
+    headers = {"User-Agent": BROWSER_UA, "Accept": "text/plain"}
+    api_key = os.getenv("JINA_API_KEY")
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    jina_url = f"{JINA_BASE_URL}{url}"
+    try:
+        if client is not None:
+            response = client.get(jina_url, headers=headers, timeout=JINA_LIST_TIMEOUT)
+        else:
+            response = httpx.get(
+                jina_url,
+                headers=headers,
+                timeout=JINA_LIST_TIMEOUT,
+                follow_redirects=True,
+            )
+    except httpx.TimeoutException:
+        logger.warning(f"[{name}] Jina 목록 보조 수집 시간초과 ({JINA_LIST_TIMEOUT}초)")
+        return [], "error"
+    except Exception as e:
+        logger.warning(f"[{name}] Jina 목록 보조 수집 오류: {e}")
+        return [], "error"
+
+    if not response.is_success:
+        status = "blocked" if response.status_code in JINA_BLOCK_STATUS_CODES else "error"
+        logger.warning(
+            f"[{name}] Jina 목록 보조 수집 실패 (HTTP {response.status_code})"
+        )
+        return [], status
+
+    raw_articles = _extract_links_from_jina_markdown(response.text, source_config)
+    return raw_articles, "ok"
+
+
+def _build_scraped_articles(raw_articles: list[dict], name: str) -> list[Article]:
+    """추출된 raw 기사 딕셔너리 목록을 최신 기사(SCRAPE_RECENCY_HOURS 이내) Article로 변환한다."""
+    cutoff = datetime.now() - timedelta(hours=SCRAPE_RECENCY_HOURS)
+    articles: list[Article] = []
+    for raw in raw_articles:
+        article = Article(
+            title=raw["title"],
+            url=raw["url"],
+            source=name,
+            summary=raw.get("summary", ""),
+            published_at=raw.get("published_at"),
+        )
+        if article.published_at and article.published_at < cutoff:
+            continue
+        articles.append(article)
+    return articles
+
+
 def scrape_source(
     source_config: dict,
     client: Optional[httpx.Client] = None,
+    *,
+    skip_jina: bool = False,
 ) -> list[Article]:
     """단일 매체에서 기사 스크래핑
 
     Args:
         source_config: scrape.yaml의 개별 소스 설정
         client: httpx 클라이언트 (재사용)
+        skip_jina: True이면 2회 타임아웃 후 Jina Reader 목록 폴백을 생략한다
 
     Returns:
         수집된 Article 리스트
     """
     name = source_config["name"]
     url = source_config["url"]
-    scope = source_config.get("scope", "gyeongnam")
     # 매체별 타임아웃 (scrape.yaml에 timeout 지정 시 우선, 없으면 기본값)
     timeout = source_config.get("timeout", DEFAULT_SCRAPE_TIMEOUT)
     # 낡은 SSL을 쓰는 서버(예: 민중의소리)는 보안 레벨 낮춘 전용 컨텍스트로 요청
     legacy_ssl = source_config.get("legacy_ssl", False)
 
-    # 타임아웃은 일시적일 수 있으므로 SCRAPE_MAX_ATTEMPTS회까지 재시도한다.
+    # 타임아웃은 일시적일 수 있으므로 짧은 백오프 후 SCRAPE_MAX_ATTEMPTS회까지 재시도한다.
     # HTTP 오류·파싱 오류 등은 재시도해도 같으므로 즉시 중단한다.
     for attempt in range(1, SCRAPE_MAX_ATTEMPTS + 1):
         try:
@@ -646,25 +783,10 @@ def scrape_source(
                 )
 
             response.raise_for_status()
-            html = response.text
+            html_text = response.text
 
-            raw_articles = _extract_links_from_html(html, source_config)
-
-            # 목록에 날짜가 있는 매체(웅상신문)의 오래된 기사 걸러내기
-            cutoff = datetime.now() - timedelta(hours=SCRAPE_RECENCY_HOURS)
-
-            articles = []
-            for raw in raw_articles:
-                article = Article(
-                    title=raw["title"],
-                    url=raw["url"],
-                    source=name,
-                    summary=raw.get("summary", ""),
-                    published_at=raw.get("published_at"),
-                )
-                if article.published_at and article.published_at < cutoff:
-                    continue
-                articles.append(article)
+            raw_articles = _extract_links_from_html(html_text, source_config)
+            articles = _build_scraped_articles(raw_articles, name)
 
             logger.info(f"[{name}] 스크래핑 {len(articles)}건 수집")
             return articles
@@ -673,11 +795,33 @@ def scrape_source(
             if attempt < SCRAPE_MAX_ATTEMPTS:
                 logger.warning(
                     f"[{name}] 타임아웃 (시도 {attempt}/{SCRAPE_MAX_ATTEMPTS}, "
-                    f"{timeout}초) — 재시도"
+                    f"{timeout}초) — {SCRAPE_RETRY_BACKOFF_SECONDS}초 대기 후 재시도"
                 )
+                if SCRAPE_RETRY_BACKOFF_SECONDS > 0:
+                    time.sleep(SCRAPE_RETRY_BACKOFF_SECONDS)
                 continue
+
+            if skip_jina:
+                logger.warning(
+                    f"[{name}] 스크래핑 실패: 타임아웃 {SCRAPE_MAX_ATTEMPTS}회 "
+                    f"({timeout}초, Jina 보조 생략)"
+                )
+                return []
+
             logger.warning(
-                f"[{name}] 스크래핑 실패: 타임아웃 {SCRAPE_MAX_ATTEMPTS}회 ({timeout}초)"
+                f"[{name}] 타임아웃 {SCRAPE_MAX_ATTEMPTS}회 ({timeout}초) — "
+                "Jina 목록 보조 경로 1회 시도"
+            )
+            fallback_raw, _status = _fetch_list_via_jina(source_config, client)
+            fallback_articles = _build_scraped_articles(fallback_raw, name)
+            if fallback_articles:
+                logger.info(
+                    f"[{name}] Jina 목록 보조 수집 성공: {len(fallback_articles)}건"
+                )
+                return fallback_articles
+
+            logger.warning(
+                f"[{name}] 스크래핑 실패: 타임아웃 {SCRAPE_MAX_ATTEMPTS}회 ({timeout}초) 및 Jina 보조 0건"
             )
             return []
         except httpx.HTTPStatusError as e:
@@ -1238,6 +1382,7 @@ def scrape_all(
     config_path: Optional[Path] = None,
     jina_stats: Optional[JinaFetchStats] = None,
     skip_url_hashes: Optional[set[str]] = None,
+    skip_jina: bool = False,
 ) -> list[Article]:
     """모든 스크래핑 대상에서 기사 수집
 
@@ -1246,6 +1391,7 @@ def scrape_all(
         jina_stats: 넘기면 본문 가져오기 성공·실패 집계를 여기에 채운다 (대량 실패 알림용)
         skip_url_hashes: 이미 DB(seen/alert_seen)에 기록된 기사 URL 해시 집합.
             여기에 포함된 기사는 본문 가져오기를 건너뛰어 실행 시간을 크게 줄인다.
+        skip_jina: True이면 목록 폴백 및 본문 보완에서 Jina Reader 호출을 생략한다.
 
     Returns:
         수집된 전체 Article 리스트
@@ -1256,6 +1402,7 @@ def scrape_all(
         return []
 
     legacy_ssl_sources = {s["name"] for s in sources if s.get("legacy_ssl")}
+    effective_skip_jina = skip_jina or bool(jina_stats and jina_stats.circuit_opened)
 
     all_articles = []
     with httpx.Client(
@@ -1263,7 +1410,10 @@ def scrape_all(
         follow_redirects=True,
     ) as client:
         for source_config in sources:
-            articles = scrape_source(source_config, client)
+            if effective_skip_jina:
+                articles = scrape_source(source_config, client, skip_jina=True)
+            else:
+                articles = scrape_source(source_config, client)
             all_articles.extend(articles)
 
         # URL 기준 중복 제거
@@ -1302,11 +1452,16 @@ def scrape_all(
                     result = enrich_articles_with_body(
                         body_targets,
                         client,
+                        skip_jina=effective_skip_jina,
                         legacy_ssl_sources=legacy_ssl_sources,
                         legacy_client=legacy_client,
                     )
             else:
-                result = enrich_articles_with_body(body_targets, client)
+                result = enrich_articles_with_body(
+                    body_targets,
+                    client,
+                    skip_jina=effective_skip_jina,
+                )
             if jina_stats is not None:
                 jina_stats.add(result)
 

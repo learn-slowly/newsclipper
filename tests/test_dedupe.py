@@ -150,3 +150,55 @@ def test_within_batch_deduplicate_similar_respects_region_difference():
     ]
     kept = deduplicate_similar(articles)
     assert len(kept) == 2
+
+
+def test_cross_run_duplicate_catches_reordered_and_event_token_overlap_resends():
+    """글자 순서 유사도가 0.48~0.61 수준이어도 같은 지역·사건 핵심어가 겹치면 재발송을 걸러낸다"""
+    duplicate_pairs = [
+        (
+            "창원특례시, 국가철도망 구축계획에 핵심 철도 사업 3개 반영",
+            "창원특례시, 5조원대 핵심 철도사업 3건 국가계획 반영 쾌거, 광역교통ㆍ물류 대동맥 확충",
+        ),
+        (
+            "진주시 조직개편안 시의회서 부결…찬성 11명, 정족수 미달",
+            '진주시, 조직개편안 부결에 "깊은 유감"',
+        ),
+        (
+            "[사건] 거제 캠핑장 주차 구역서 SUV에 어린이 3명 치여…6세 여아 숨져",
+            "거제 캠핑장서 SUV가 앉아있던 아이들 치어 3명 사상",
+        ),
+        (
+            "경남체육회장선거 신석민·김상석·서종락 3파전",
+            "민선 3기 경남체육회장 ‘김상석·서종락·신석민’ 3파전…16일 선거",
+        ),
+    ]
+    for new_title, sent_title in duplicate_pairs:
+        assert is_duplicate_of_sent_title(new_title, sent_title), (
+            f"재발송 미탐: {new_title!r} vs {sent_title!r}"
+        )
+
+
+def test_cross_run_duplicate_does_not_overmerge_distinct_developments_or_rhetoric():
+    """단순 상투어('깊은 유감')나 같은 주체의 다른 전개·사설은 오탐하지 않는다"""
+    distinct_pairs = [
+        (
+            '진주시, 조직개편안 부결에 "깊은 유감" - 경남뉴스',
+            '경남교육청, 교부금법 개정에 깊은 유감…“학생의 학력·인성·안전은 지키겠다”',
+        ),
+        (
+            "창원 청년 3명 중 1명 '타지로 떠나겠다'",
+            "청년 떠나는 조선소, 숙련 임금체계 도입 목소리",
+        ),
+        (
+            "진해신항 북극항로 용역비 2억 원 충분한가…박동철 경남도의원, 예산 적정성 따져",
+            "[사설] 북극항로 시대, 진해신항의 과제",
+        ),
+        (
+            "12·3 비상계엄 2년…국민의힘 제주도당, 도민 앞에 어떤 답을 내놓을 것인가",
+            "제주 진보 3개 정당, 12·3 비상계엄 2년 맞아 국민의힘 규탄 기자회견 예고",
+        ),
+    ]
+    for new_title, sent_title in distinct_pairs:
+        assert not is_duplicate_of_sent_title(new_title, sent_title), (
+            f"서로 다른 사건 오탐: {new_title!r} vs {sent_title!r}"
+        )

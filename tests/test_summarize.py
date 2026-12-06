@@ -228,3 +228,19 @@ def test_방송원고있는_KBS경남_유튜브기사는_정상_Sonnet_요약():
     assert client.messages.create.called
     assert kbs_art.low_content is False
     assert result["summary"] == "KBS 방송 요약입니다."
+
+
+def test_요약_프롬프트에_본문없는_사업장_경남연결_추측금지_명시():
+    """summarize.txt에 본문에 없는 기업 사업장 위치나 경남 지역 연결 추측 금지 규칙이 포함된다"""
+    from src.summarize import PROMPT_PATH
+
+    prompt = PROMPT_PATH.read_text(encoding="utf-8")
+    assert "본문에 없는 기업 사업장 위치나 경남 지역과의 연결을 추측·지어내지 말 것" in prompt
+    formatted = prompt.format(
+        title="삼성전자 D램 기술 유출",
+        source="뉴스필드",
+        category="other",
+        scope="national",
+        content="본문",
+    )
+    assert "삼성전자 D램 기술 유출" in formatted

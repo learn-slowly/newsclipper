@@ -27,11 +27,16 @@ TITLE_SIMILARITY_THRESHOLD = 0.7
 CROSS_RUN_SIMILARITY_HIGH = 0.80
 CROSS_RUN_SIMILARITY_MEDIUM = 0.70
 CROSS_RUN_SIMILARITY_MIN = 0.62
+CROSS_RUN_SORTED_SIMILARITY_MIN = 0.62
+CROSS_RUN_LOCAL_SIMILARITY_MIN = 0.48
+CROSS_RUN_LOCAL_MIN_OVERLAP = 0.45
+CROSS_RUN_TOKEN_SIMILARITY_MIN = 0.45
+CROSS_RUN_TOKEN_MIN_OVERLAP = 0.50
 CROSS_RUN_MIN_SHARED_HIGH = 1
 CROSS_RUN_MIN_SHARED_MEDIUM = 2
 CROSS_RUN_MIN_SHARED_STRICT = 3
 
-# 회차 간 비교 시 사건 고유 핵심어에서 추가 제외할 의회 상임위·예산·연도 등 일반어
+# 회차 간 비교 시 사건 고유 핵심어에서 추가 제외할 의회 상임위·예산·연도·상투어 등 일반어
 # 예: "경남도의회 문화복지위 2027년도 보건의료국 예산안 심사" vs
 #     "경남도의회 교육위원회 2027년 교육청 본예산 심사 돌입" 오탐 방지
 _CROSS_RUN_EXTRA_GENERIC_WORDS = frozenset({
@@ -39,10 +44,21 @@ _CROSS_RUN_EXTRA_GENERIC_WORDS = frozenset({
     "위원회", "교육위", "교육위원회", "문화복지위", "문화복지위원회",
     "경제환경위", "경제환경위원회", "기획행정위", "기획행정위원회",
     "농해양수산위", "건설소방위", "예결특위", "상임위", "특별위원회",
-    "내년도", "올해", "내년", "전년", "제1회", "제2회", "제3회", "제4회",
+    "내년도", "올해", "내년", "오늘", "어제", "전년",
+    "1년", "2년", "3년", "4년", "5년", "10년",
+    "제1회", "제2회", "제3회", "제4회",
     "국회", "정부", "도청", "시청", "군청", "경찰", "경찰청", "경남경찰", "경남경찰청",
+    "노동부", "고용노동부",
+    "경남도의원", "창원시의원", "양산시의원", "김해시의원", "진주시의원", "거제시의원",
+    "의원", "시장", "지사", "대통령", "장관", "대표", "회장", "원장", "청장", "교육감",
+    "유감", "깊은", "발생", "방문", "진행", "개최", "선정",
+    "비판", "촉구", "반발", "논란", "입장", "주장", "지적", "강조", "기대", "전망",
+    "개선", "대책", "대응", "지원", "확대", "강화", "현안", "논의", "점검", "확인",
+    "관련", "대상", "위해", "통해", "따라", "함께", "가운데", "대한", "위한",
+    "기자", "언론", "매체", "보도", "속보", "단독", "사설", "칼럼",
 })
 _YEAR_TOKEN_RE = re.compile(r"^\d{4}년?도?$")
+_PURE_NUMBER_RE = re.compile(r"^\d+$")
 
 
 def filter_seen(articles: list[Article], storage: Storage) -> list[Article]:
@@ -72,13 +88,46 @@ def _title_similarity(a: str, b: str) -> float:
 
 
 def _extract_event_tokens(normalized_title: str) -> set[str]:
-    """정규화 제목에서 일반 기관명·상임위·예산·연도 단어를 제외한 사건 고유 핵심어를 뽑는다."""
+    """정규화 제목에서 일반 기관명·상임위·예산·연도·상투어를 제외한 사건 고유 핵심어를 뽑는다."""
     tokens = _extract_specific_tokens(normalized_title)
     return {
         token
         for token in tokens
-        if token not in _CROSS_RUN_EXTRA_GENERIC_WORDS and not _YEAR_TOKEN_RE.match(token)
+        if token not in _CROSS_RUN_EXTRA_GENERIC_WORDS
+        and not _YEAR_TOKEN_RE.match(token)
+        and not _PURE_NUMBER_RE.match(token)
     }
+
+
+def _match_event_tokens(tokens_a: set[str], tokens_b: set[str]) -> tuple[set[str], set[str]]:
+    """두 사건 핵심어 집합의 정확 일치와 복합어 포함 일치를 함께 계산한다.
+
+    예: '철도' ↔ '철도사업', '인종' ↔ '인종혐오'처럼 한쪽 핵심어가 다른 쪽 복합어의
+    접두어(2자 이상)이거나 내부 핵심 어근(3자 이상)인 경우 보조 일치로 묶는다.
+
+    Returns:
+        (정확 일치 핵심어 집합, 정확+복합 일치 핵심어 집합)
+    """
+    exact = tokens_a & tokens_b
+    matched = set(exact)
+    rem_a = tokens_a - exact
+    rem_b = tokens_b - exact
+    used_b: set[str] = set()
+
+    for token_a in sorted(rem_a, key=len, reverse=True):
+        if len(token_a) < 2:
+            continue
+        for token_b in sorted(rem_b, key=len, reverse=True):
+            if token_b in used_b or len(token_b) < 2:
+                continue
+            shorter, longer = (token_a, token_b) if len(token_a) <= len(token_b) else (token_b, token_a)
+            if len(shorter) >= 2 and len(longer) >= len(shorter) + 1:
+                if longer.startswith(shorter) or (len(shorter) >= 3 and shorter in longer):
+                    matched.add(shorter)
+                    used_b.add(token_b)
+                    break
+
+    return exact, matched
 
 
 def _has_region_conflict(norm_a: str, norm_b: str) -> bool:
@@ -94,7 +143,8 @@ def is_duplicate_of_sent_title(title: str, sent_title: str) -> bool:
     - 끝의 `- 매체명`·`| 매체명` 및 앞의 `[속보]`·`[단독]` 말머리를 제거한 정규화 제목으로 비교한다.
     - 양쪽 제목에 서로 다른 시·군·타시도 지역명이 명시돼 있으면(예: 양산시의회 vs 진주시의회)
       제목 구조가 비슷해도 절대 중복으로 보지 않는다.
-    - 상임위·예산안·연도처럼 흔한 단어만 겹치는 오탐을 막기 위해 사건 고유 핵심어 일치를 함께 확인한다.
+    - 글자 순서 유사도뿐 아니라 어순 무관 유사도(정렬 비교)와 한국어 조사 제거 기반
+      사건 고유 핵심어 겹침을 함께 확인해 조사·어순이 바뀐 같은 사건 재발송도 걸러낸다.
     """
     norm_a = normalize_title_for_comparison(title)
     norm_b = normalize_title_for_comparison(sent_title)
@@ -105,24 +155,57 @@ def is_duplicate_of_sent_title(title: str, sent_title: str) -> bool:
         return False
 
     sim = _title_similarity(norm_a, norm_b)
-    if sim < CROSS_RUN_SIMILARITY_MIN:
+    sorted_a = " ".join(sorted(norm_a.split()))
+    sorted_b = " ".join(sorted(norm_b.split()))
+    sort_sim = _title_similarity(sorted_a, sorted_b)
+    best_sim = max(sim, sort_sim)
+
+    tokens_a = _extract_event_tokens(norm_a)
+    tokens_b = _extract_event_tokens(norm_b)
+    if not tokens_a or not tokens_b:
         return False
 
-    shared = _extract_event_tokens(norm_a) & _extract_event_tokens(norm_b)
-
-    if sim >= CROSS_RUN_SIMILARITY_HIGH and len(shared) >= CROSS_RUN_MIN_SHARED_HIGH:
-        return True
-    if sim >= CROSS_RUN_SIMILARITY_MEDIUM and len(shared) >= CROSS_RUN_MIN_SHARED_MEDIUM:
-        return True
-
-    # 중간 유사도 구간(0.62~0.70)은 사건 핵심어 3개 이상이거나
-    # 핵심어 2개 이상 + 지역 범위가 일치(같은 시군 또는 둘 다 광역)할 때만 중복으로 판정
+    exact_shared, matched_shared = _match_event_tokens(tokens_a, tokens_b)
     regions_a = _extract_local_conflict_regions(norm_a)
     regions_b = _extract_local_conflict_regions(norm_b)
-    same_scope = bool(regions_a & regions_b) or (not regions_a and not regions_b)
-    if len(shared) >= CROSS_RUN_MIN_SHARED_STRICT:
+    same_local_region = bool(regions_a & regions_b)
+    same_scope = same_local_region or (not regions_a and not regions_b)
+
+    # 1. 기존 글자 순서 유사도 기준 (0.80 / 0.70 / 0.62)
+    if sim >= CROSS_RUN_SIMILARITY_HIGH and len(exact_shared) >= CROSS_RUN_MIN_SHARED_HIGH:
         return True
-    if len(shared) >= CROSS_RUN_MIN_SHARED_MEDIUM and same_scope:
+    if sim >= CROSS_RUN_SIMILARITY_MEDIUM and len(exact_shared) >= CROSS_RUN_MIN_SHARED_MEDIUM:
+        return True
+    if sim >= CROSS_RUN_SIMILARITY_MIN:
+        if len(exact_shared) >= CROSS_RUN_MIN_SHARED_STRICT:
+            return True
+        if len(exact_shared) >= CROSS_RUN_MIN_SHARED_MEDIUM and same_scope:
+            return True
+
+    # 2. 어순 차이 보완: 단어 정렬 유사도가 높고 사건 핵심어가 충분히 일치할 때
+    if sort_sim >= CROSS_RUN_SORTED_SIMILARITY_MIN:
+        if len(matched_shared) >= CROSS_RUN_MIN_SHARED_STRICT:
+            return True
+        if len(matched_shared) >= CROSS_RUN_MIN_SHARED_MEDIUM and same_scope:
+            return True
+
+    min_tokens = min(len(tokens_a), len(tokens_b))
+    overlap_ratio = len(matched_shared) / min_tokens
+
+    # 3. 같은 시·군 지역명 명시 + 중간 유사도(0.48+) + 사건 핵심어 겹침
+    #    예: 창원특례시 핵심 철도사업 3건 반영 / 진주시 조직개편안 부결 / 거제 캠핑장 SUV 3명
+    if same_local_region and best_sim >= CROSS_RUN_LOCAL_SIMILARITY_MIN:
+        if len(matched_shared) >= CROSS_RUN_MIN_SHARED_STRICT:
+            return True
+        if len(exact_shared) >= CROSS_RUN_MIN_SHARED_MEDIUM and overlap_ratio >= CROSS_RUN_LOCAL_MIN_OVERLAP:
+            return True
+
+    # 4. 지역 충돌 없음 + 정확 사건 핵심어 3개 이상 & 겹침 비율 50% 이상 & 유사도 0.45+
+    if (
+        len(exact_shared) >= CROSS_RUN_MIN_SHARED_STRICT
+        and overlap_ratio >= CROSS_RUN_TOKEN_MIN_OVERLAP
+        and best_sim >= CROSS_RUN_TOKEN_SIMILARITY_MIN
+    ):
         return True
 
     return False
