@@ -159,3 +159,10 @@ def test_분류_프롬프트에_양산_대량생산_구분_규칙이_있다():
     assert "scope=gyeongnam으로 분류하지 말고 national로 처리한다" in prompt
     formatted = prompt.format(title="HBM4 양산 돌입", summary="반도체 양산", source="테스트")
     assert "HBM4 양산 돌입" in formatted
+
+
+def test_분류_프롬프트에_일반_채용공고_1_2점_기준이_있다():
+    """일반 직원·공무직 채용 공고는 노동 정책 뉴스가 아니므로 1~2점으로 분류하도록 명시한다."""
+    prompt = PROMPT_PATH.read_text(encoding="utf-8")
+    assert "일반 직원·공무직·기간제·강사 채용 공고" in prompt
+    assert "중요도 1~2점으로 분류하고" in prompt

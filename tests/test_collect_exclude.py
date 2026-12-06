@@ -451,3 +451,106 @@ def test_other_region_check_inspects_summary_and_protects_gyeongnam_and_buulgyeo
     assert "경상북도의회" in other_kws
     assert "경북도교육청" in other_kws
     assert "경북도" in other_kws
+
+
+def test_recruitment_notices_list_pages_and_stale_years_are_excluded():
+    """비신뢰 피드의 공공기관 채용 공고·지역 목록 페이지·수년 전 옛날 글을 차단하고 정상 뉴스는 통과시킨다"""
+    rules = load_collect_exclude_rules()
+    now_2026 = datetime(2026, 12, 6, 9, 0, 0)
+
+    # 1. 공공기관 채용·모집 공고·게시판 공지 차단
+    assert get_collect_exclude_reason(
+        _google_redirect("https://www.nts.go.kr/gimhae/na/ntt/selectNttInfo.do?nttSn=1355322"),
+        "김해세무서 공무직 근로자 채용 공고 - 국세청",
+        rules,
+        is_untrusted=True,
+        now=now_2026,
+    ) is not None
+    assert get_collect_exclude_reason(
+        _google_redirect("https://example.com/notice/18"),
+        "2023년 김해 진로교육 및 진로체험 전문 강사(멘토) 모집 안내 > 공지사항",
+        rules,
+        is_untrusted=True,
+        now=now_2026,
+    ) is not None
+    assert get_collect_exclude_reason(
+        _google_redirect("https://www.gne.go.kr/works/user/recruitment/BD_recruitmentDetail.do?regSn=1816038"),
+        "2026. 계약제교원(시간강사-한문) 채용 공고(마산제일여자고등학교) - 경상남도교육청",
+        rules,
+        is_untrusted=True,
+        now=now_2026,
+    ) is not None
+
+    # 실제 채용 관련 뉴스 보도는 절대 오차단하지 않음
+    news_url = _google_redirect("https://www.idomin.com/news/articleView.html?idxno=100")
+    for real_news in (
+        "춘천시 산하 공공기관 채용 비리 의혹 감사 착수",
+        "공공기관 채용 공고 특혜 논란…노조 진상조사 촉구",
+        "경남도 산하 기관 신규 채용 확대 발표",
+        "양산시, 2027년 노인일자리 6190명 모집 - 울산매일",
+        "거제 채용박람회에 기업 56곳 참여…280명 채용 예정 - 미디어이슈",
+    ):
+        assert get_collect_exclude_reason(
+            news_url,
+            real_news,
+            rules,
+            is_untrusted=True,
+            now=now_2026,
+        ) is None, f"실제 뉴스가 오차단됨: {real_news}"
+
+    # 2. 지역 기사 목록 페이지(/news/local/) 차단 + 뉴스미터 정상 기사는 통과
+    assert get_collect_exclude_reason(
+        _google_redirect("https://newsmeter.co.kr/news/local/r022"),
+        "진주시 - 뉴스미터",
+        rules,
+        is_untrusted=True,
+        now=now_2026,
+    ) == "제외 URL 경로(/news/local/)"
+    assert get_collect_exclude_reason(
+        _google_redirect("https://newsmeter.co.kr/article/1001676"),
+        "진주시, '정원 문화도시 구상' 실행계획 구체화 - 뉴스미터",
+        rules,
+        is_untrusted=True,
+        now=now_2026,
+    ) is None
+
+    # 3. 수년 전 옛날 공지·구기사 및 매우 오래된 발행일 차단
+    assert get_collect_exclude_reason(
+        news_url,
+        "양산, 2016. 학교운영위원장 협의회 개최 - 데일리뉴스",
+        rules,
+        is_untrusted=True,
+        now=now_2026,
+    ) == "과거 연도 게시물(2016년)"
+    assert get_collect_exclude_reason(
+        news_url,
+        "2022.12.06 진주 J 초등학교 교사교육 - 홈페이지",
+        rules,
+        is_untrusted=True,
+        now=now_2026,
+    ) == "과거 연도 게시물(2022년)"
+    assert get_collect_exclude_reason(
+        news_url,
+        "경남 세무서 근로자 안내",
+        rules,
+        is_untrusted=True,
+        published_at=datetime(2026, 10, 1, 9, 0, 0),
+        now=now_2026,
+    ) is not None
+
+    # 통계 비교·역사 회고·최근 기사 제목은 절대 오차단하지 않음
+    for safe_title in (
+        "2020년 대비 경남 청년 고용률 3.2%p 하락",
+        "2024년 기준 창원 산단 산재 통계 발표",
+        "2023년 전세 5억, 내년엔 7억? '전세 급등 청구서' 날아온다",
+        "1923년 백정 차별 철폐 형평운동 103주년 기념",
+        "비례 없애면 군소정당은 죽는다?…2024 총선 표 다시 대입해보니",
+        "경남 창원지법, 음주운전 공무원 벌금 2000만 원 선고",
+    ):
+        assert get_collect_exclude_reason(
+            news_url,
+            safe_title,
+            rules,
+            is_untrusted=True,
+            now=now_2026,
+        ) is None, f"정상 기사가 오차단됨: {safe_title}"

@@ -501,11 +501,45 @@ DEFAULT_GYEONGNAM_REGION_KEYWORDS: tuple[str, ...] = (
 # 부제(긴 문장이나 쉼표·따옴표 포함)는 훼손하지 않도록 짧은 매체명 형태만 제거한다.
 _TRAILING_SHORT_MEDIA_RE = re.compile(r"\s+[-|ㅣ]\s+([^\s\-|ㅣ,.\"'“”‘’…][^,\-|ㅣ\"'“”‘’…]{0,24})$")
 
+# 비신뢰 수집처 제목 맨 앞의 과거 연도 공지·구기사 판정용 (예: "2023년 김해 ...", "양산, 2016. ...")
+# 2000년대 연도만 대상으로 삼아 1923년·1960년·1979년 같은 역사 회고 기사는 건드리지 않는다.
+_LEADING_PAST_YEAR_RE = re.compile(
+    r"^(?:\[[^\]]+\]\s*|\([^)]+\)\s*|[가-힣]{2,6}\s*,\s*)?(20\d{2})(?:\s*(?:학년도|년도|년)|[./-])"
+)
+# 통계 비교·기준 시점 표현("2020년 대비", "2024년 기준", "2022년 이후" 등) 오차단 방지용
+_STALE_YEAR_STAT_EXCEPTION_RE = re.compile(
+    r"20\d{2}\s*년(?:대|도)?\s*(?:대비|기준|이후|부터|보다|까지|말|초|에\s+비해|과\s+비교)"
+)
+_CURRENT_COMPARISON_WORDS: tuple[str, ...] = ("올해", "내년", "현재", "지금")
+
 
 def _strip_trailing_media_suffix(title: str) -> str:
     """지역명 판정 시 제목 끝의 짧은 매체명 꼬리표(' - 경남포스트' 등)를 제거한다."""
     stripped = _TRAILING_SHORT_MEDIA_RE.sub("", title).strip()
     return stripped or title
+
+
+def _find_stale_leading_year(title: str, min_year_gap: int, current_year: int) -> Optional[int]:
+    """제목 맨 앞이 현재 연도보다 min_year_gap년 이상 과거인 공지·구기사면 해당 연도를 돌려준다.
+
+    통계 비교("2020년 대비"·"2024년 기준"·"올해"/"내년"·현재/내년 연도 동시 언급)나
+    1900년대 역사 기사는 정상 기사로 보아 None을 반환한다.
+    """
+    if min_year_gap <= 0 or not title:
+        return None
+    match = _LEADING_PAST_YEAR_RE.match(title)
+    if not match:
+        return None
+    year = int(match.group(1))
+    if year < 2000 or year > current_year - min_year_gap:
+        return None
+    if _STALE_YEAR_STAT_EXCEPTION_RE.search(title):
+        return None
+    if any(word in title for word in _CURRENT_COMPARISON_WORDS):
+        return None
+    if str(current_year) in title or str(current_year + 1) in title:
+        return None
+    return year
 
 
 def _find_keyword_in_text(text: str, keywords: list[str] | tuple[str, ...]) -> Optional[str]:
@@ -534,11 +568,14 @@ def get_collect_exclude_reason(
     is_untrusted: bool = False,
     summary: str = "",
     source: str = "",
+    published_at: Optional[datetime] = None,
+    now: Optional[datetime] = None,
 ) -> Optional[str]:
     """비신뢰 수집처 기사가 제외 대상인지 검사하고 사유를 돌려준다.
 
     구글 리다이렉트 주소면 실제 기사 주소를 꺼낸 뒤
     제외 도메인 → 제외 URL 경로 패턴 → 짧은 제목 →
+    (비신뢰 피드 한정) 채용·모집 공고/게시판 공지·과거 연도 공지/오래된 게시물 →
     (경남 비신뢰 피드 한정) 양산 대량생산 동음이의어·타 시도 기사 순으로 확인한다.
     정상 기사면 None을 돌려준다.
     """
@@ -569,6 +606,33 @@ def get_collect_exclude_reason(
             return f"짧은 제목({len(clean_title)}자)"
 
     clean_summary = (summary or "").strip()
+    ref_now = now or datetime.now()
+
+    # 비신뢰 수집처(구글 알리미 등) 공통 필터: 채용·모집 공고, 과거 연도 공지, 오래된 발행일
+    if is_untrusted:
+        notice_kws = rules.get("notice_title_keywords") or []
+        notice_exceptions = rules.get("notice_title_exceptions") or []
+        matched_notice = _find_keyword_in_text(clean_title, notice_kws)
+        if matched_notice and not _find_keyword_in_text(clean_title, notice_exceptions):
+            return f"공고·게시판 글({matched_notice})"
+
+        min_year_gap = rules.get("stale_title_min_year_gap", 0)
+        if isinstance(min_year_gap, int) and min_year_gap > 0:
+            stale_year = _find_stale_leading_year(clean_title, min_year_gap, ref_now.year)
+            if stale_year is not None:
+                return f"과거 연도 게시물({stale_year}년)"
+
+        max_age_days = rules.get("max_published_age_days", 0)
+        if isinstance(max_age_days, int) and max_age_days > 0 and published_at is not None:
+            pub_naive = (
+                published_at.replace(tzinfo=None)
+                if published_at.tzinfo is not None
+                else published_at
+            )
+            ref_naive = ref_now.replace(tzinfo=None) if ref_now.tzinfo is not None else ref_now
+            age_days = (ref_naive - pub_naive).days
+            if age_days >= max_age_days:
+                return f"오래된 게시물({age_days}일 전)"
 
     # 경남 전용 비신뢰 수집처(구글 알리미 등) 필터링
     if scope == "gyeongnam" and is_untrusted:
@@ -834,6 +898,7 @@ def collect_from_feed(
                     is_untrusted=is_untrusted,
                     summary=summary,
                     source=name,
+                    published_at=pub_date,
                 )
                 if exclude_reason:
                     excluded_count += 1

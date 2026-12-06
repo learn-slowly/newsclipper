@@ -493,15 +493,61 @@ collect_exclude:
     - catch.co.kr
     - jobplanet.co.kr
     - career.co.kr
-  # 기사가 아닌 목록·태그 페이지 URL 경로 패턴 (대소문자 구분 없이 경로에 포함되면 제외)
+  # 기사가 아닌 목록·태그 페이지 및 기관 채용 게시판 URL 경로 패턴 (대소문자 구분 없이 경로에 포함되면 제외)
   url_path_patterns:
     - /tag/
     - /tags/
     - /newsList
     - /articleList
     - /sections.php
+    - /news/local/
+    - /works/user/recruitment/
   # 비신뢰 수집처에서 이 글자 수 미만인 비정상 짧은 제목(매체명 단독 목록 페이지 등) 제외
   min_title_length: 5
+  # 비신뢰 수집처(trusted: false) 일반 채용·모집·입찰 공고 및 게시판 공지 차단 (2026-12-06 추가)
+  # 단, '채용 비리·논란·확대' 등 실제 뉴스 보도는 notice_title_exceptions로 보호한다.
+  notice_title_keywords:
+    - 채용 공고
+    - 채용공고
+    - 모집 공고
+    - 모집공고
+    - 모집 안내
+    - 모집안내
+    - "> 공지사항"
+    - "＞ 공지사항"
+    - 입찰 공고
+    - 입찰공고
+    - 고시공고
+    - 최종합격자 발표
+    - 서류전형 합격자
+    - 추가채용
+    - 대체인력 채용
+    - 기간제근로자 채용
+    - 계약제교원
+    - 공무직 근로자 채용
+    - 공무직 근로자 공개채용
+  notice_title_exceptions:
+    - 비리
+    - 의혹
+    - 논란
+    - 적발
+    - 수사
+    - 고발
+    - 감사
+    - 파업
+    - 해고
+    - 산재
+    - 부당
+    - 특혜
+    - 확대
+    - 박람회
+    - 신규 채용
+  # 비신뢰 수집처에서 명백한 과거 연도 공지·구기사 차단 기준 (2026-12-06 추가)
+  # 제목 맨 앞이 현재 연도보다 stale_title_min_year_gap년 이상 과거(2000년 이후)이면 제외한다.
+  # 통계 비교("2020년 대비"·"2024년 기준"·"올해"/"내년" 동시 언급)나 역사 회고(19XX년)는 제외하지 않는다.
+  stale_title_min_year_gap: 2
+  # 비신뢰 수집처에서 RSS 발행일(published_at)이 이 일수보다 오래된 게시물은 제외
+  max_published_age_days: 30
   # 경남 전용 비신뢰 수집처(scope: gyeongnam, trusted: false)에서 제외할 타 시도 키워드 (2026-12-05 추가, 2026-12-06 보완)
   # 제목·짧은 미리보기(summary)에 아래 타 시도 키워드가 있고 경남 지역명(gyeongnam_region_keywords)이 없을 때 수집 단계에서 제외한다.
   # 주의: 부산·울산은 부울경 권역 정책상 제외 키워드에 넣지 않는다.
