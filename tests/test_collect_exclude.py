@@ -554,3 +554,146 @@ def test_recruitment_notices_list_pages_and_stale_years_are_excluded():
             is_untrusted=True,
             now=now_2026,
         ) is None, f"정상 기사가 오차단됨: {safe_title}"
+
+
+def test_print_reply_broken_title_and_foreign_scraper_are_excluded():
+    """인쇄·댓글 페이지, 해외 복사 사이트, 매체 소개 문구 깨진 제목을 차단하고 정상 기사는 통과시킨다"""
+    rules = load_collect_exclude_rules()
+
+    # 1. 해외 자동 복사 사이트 차단 (하위 도메인 포함)
+    assert (
+        get_collect_exclude_reason(
+            _google_redirect("https://dosyahaber.com/post/gyeongnam-labor-123"),
+            "경남 노동자 임금 체불 논란",
+            rules,
+            is_untrusted=True,
+        )
+        == "제외 도메인(dosyahaber.com)"
+    )
+    assert (
+        get_collect_exclude_reason(
+            _google_redirect("https://www.dosyahaber.com/post/456"),
+            "경남도의회 예산 심사",
+            rules,
+            is_untrusted=True,
+        )
+        == "제외 도메인(dosyahaber.com)"
+    )
+
+    # 2. 쿠키뉴스 인쇄 페이지 및 대소문자 변형 차단
+    assert (
+        get_collect_exclude_reason(
+            _google_redirect("https://www.kukinews.com/article/print/kuk202610080084"),
+            "경남 산단 안전점검 강화",
+            rules,
+            is_untrusted=True,
+        )
+        == "제외 URL 경로(/article/print/)"
+    )
+    assert (
+        get_collect_exclude_reason(
+            _google_redirect("https://www.kukinews.com/ARTICLE/PRINT/kuk202610080084"),
+            "경남 산단 안전점검 강화",
+            rules,
+            is_untrusted=True,
+        )
+        == "제외 URL 경로(/article/print/)"
+    )
+
+    # 3. 댓글 페이지(replyView, 대소문자 무시) 차단
+    assert (
+        get_collect_exclude_reason(
+            _google_redirect("http://m.koreajn.co.kr/news/replyView.html?idxno=161547"),
+            "창원시 현안 기사 댓글",
+            rules,
+            is_untrusted=True,
+        )
+        == "제외 URL 경로(replyView)"
+    )
+    assert (
+        get_collect_exclude_reason(
+            _google_redirect("http://m.koreajn.co.kr/news/REPLYVIEW.HTML?idxno=161547"),
+            "창원시 현안 기사 댓글",
+            rules,
+            is_untrusted=True,
+        )
+        == "제외 URL 경로(replyView)"
+    )
+
+    # 4. 비신뢰 수집처에서 매체 소개 문구로 깨진 제목 차단 (일반 기사 경로여도 제목으로 걸러냄)
+    assert (
+        get_collect_exclude_reason(
+            _google_redirect("https://www.kukinews.com/article/view/kuk202612070099"),
+            "쿠키뉴스 - 정치, 경제, 사회, 건강, 의학, 연예, 스포츠 등 정보 제공.",
+            rules,
+            is_untrusted=True,
+        )
+        == "깨진 제목(쿠키뉴스 - 정치, 경제, 사회)"
+    )
+
+    # 5. 정상 쿠키뉴스 기사 및 일반 지역 매체 기사는 통과
+    assert (
+        get_collect_exclude_reason(
+            _google_redirect("https://www.kukinews.com/article/view/kuk202612070001"),
+            "경남 조선업 하청 노동자 처우 개선 협약 체결 - 쿠키뉴스",
+            rules,
+            is_untrusted=True,
+        )
+        is None
+    )
+    assert (
+        get_collect_exclude_reason(
+            _google_redirect("http://m.koreajn.co.kr/news/articleView.html?idxno=161547"),
+            "경남도의회, 내년도 복지 예산안 심사 착수 - 코리아저널",
+            rules,
+            is_untrusted=True,
+        )
+        is None
+    )
+    assert (
+        get_collect_exclude_reason(
+            _google_redirect("https://www.idomin.com/news/articleView.html?idxno=20261207"),
+            "창원 산단 노동자 안전 점검 확대",
+            rules,
+            is_untrusted=True,
+        )
+        is None
+    )
+
+
+def test_collect_from_untrusted_feed_excludes_print_reply_broken_title_and_dosyahaber():
+    """collect_from_feed가 비신뢰 피드의 인쇄·댓글·해외 복사·깨진 제목을 제외하고 정상 기사만 수집한다"""
+    normal_kuki = _google_redirect("https://www.kukinews.com/article/view/kuk202612070001")
+    normal_local = _google_redirect("http://m.koreajn.co.kr/news/articleView.html?idxno=161547")
+    content = _rss_with_links([
+        ("경남 조선업 하청 노동자 처우 개선 논의", normal_kuki),
+        ("경남도의회 내년도 복지 예산 심사 착수", normal_local),
+        (
+            "쿠키뉴스 - 정치, 경제, 사회, 건강, 의학, 연예, 스포츠 등 정보 제공.",
+            _google_redirect("https://www.kukinews.com/article/view/kuk202610080084"),
+        ),
+        (
+            "쿠키뉴스 인쇄 페이지 기사",
+            _google_redirect("https://www.kukinews.com/article/print/kuk202610080084"),
+        ),
+        (
+            "창원 현안 댓글 페이지",
+            _google_redirect("http://m.koreajn.co.kr/news/replyView.html?idxno=161547"),
+        ),
+        (
+            "해외 복사 사이트 옛날 기사",
+            _google_redirect("https://dosyahaber.com/post/old-article"),
+        ),
+    ])
+    feed = {
+        "name": "구글알리미-경남노동",
+        "url": "https://www.google.com/alerts/feeds/test",
+        "scope": "gyeongnam",
+        "trusted": False,
+    }
+
+    articles = _collect(feed, content)
+    assert [a.title for a in articles] == [
+        "경남 조선업 하청 노동자 처우 개선 논의",
+        "경남도의회 내년도 복지 예산 심사 착수",
+    ]
