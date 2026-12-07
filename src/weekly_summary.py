@@ -93,7 +93,6 @@ def generate_weekly_summary(
         response = client.messages.create(
             model=SONNET_MODEL,
             max_tokens=1500,
-            temperature=0.3,
             messages=[{"role": "user", "content": prompt}],
         )
 
