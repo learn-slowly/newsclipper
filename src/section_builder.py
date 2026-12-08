@@ -22,6 +22,7 @@ from src.collect import Article, _is_google_redirect_url, is_google_news_article
 # 같은 사건으로 묶는 제목 유사도 임계값
 # 2026-08-11 실측: 같은 사건 0.53~0.68, 다른 사건 0.19~0.25 → 0.45가 안전한 경계.
 # 2026-12-04 보강: 비교용 정규화 제목(매체명·말머리·기호 제거) + 어순 무관 유사도 + 고유 핵심어 확인.
+# 2026-12-08 보강: 숫자/금액·동의어 정규화 + 지역 충돌 없는 고유 사건 핵심어 기반 저유사도(0.15+) 병합.
 TITLE_SIMILARITY_THRESHOLD = 0.45
 TITLE_SORTED_SIMILARITY_THRESHOLD = 0.48
 TITLE_HIGH_SIMILARITY_THRESHOLD = 0.72
@@ -30,6 +31,9 @@ TITLE_SHARED_TOKEN_MIN_OVERLAP = 0.40
 TITLE_SHARED_TOKEN_MIN_SIMILARITY = 0.30
 TITLE_LONG_COMPOUND_MIN_LENGTH = 5
 TITLE_LONG_COMPOUND_MIN_SIMILARITY = 0.40
+EVENT_TOKEN_MIN_SIMILARITY = 0.15
+EVENT_TOKEN_COMPOUND_MIN_LENGTH = 6
+EVENT_TOKEN_MATCHED_MIN_CHARS = 5
 
 # 대표 기사 선정 시 "본문이 넉넉한 일반 기사"로 보는 기준 길이 (80~110자 구글알리미 미리보기와 구분)
 RICH_CONTENT_LENGTH = 200
@@ -41,7 +45,69 @@ _LEADING_BRACKET_TAG_RE = re.compile(r"^(?:\[[^\]]+\]\s*)+")
 _SHARED_SUFFIX_ABBREV_RE = re.compile(
     r"(?:^|(?<=[\s'\"‘’“”(\[]))([가-힣]{2})[·ㆍ]([가-힣]{2})(은행|노조|병원|공항|산단|항만|지부)"
 )
-_TITLE_PUNCT_RE = re.compile(r"['\"‘’“”`·ㆍ….,!?/()\[\]<>~:;–—\-]+")
+# 숫자 내부 쉼표("7,866억" → "7866억"), 한글 단위 숫자("7천8백억" → "7800억"), 금액 공백("7866억 원" → "7866억원") 정리
+_DIGIT_COMMA_RE = re.compile(r"(?<=\d),(?=\d)")
+_KOREAN_UNIT_NUM_RE = re.compile(r"(?:(\d+)천)?(?:(\d+)백)?(?:(\d+)십)?(\d)?(억|만|조)")
+_AMOUNT_WON_SPACE_RE = re.compile(r"(\d+(?:억|만|조))\s+원")
+_TITLE_PUNCT_RE = re.compile(r"['\"‘’“”`·ㆍ….,!?/()\[\]<>~:;–—\-*]+")
+
+# 사설·칼럼·기고 등 의견 기사 말머리 판별 (스트레이트 보도와 저유사도 오병합 방지)
+_EDITORIAL_PREFIX_RE = re.compile(
+    r"^(?:\[(?:사설|칼럼|기고|시론|촉석루|세상을\s*보며|독자투고|오피니언|데스크칼럼)[^\]]*\]|사설\])"
+)
+# 전국 다수 지역 나열 표현(예: "서울 등 5개 지역")은 특정 단일 지역 충돌로 보지 않는다
+_MULTI_REGION_LIST_RE = re.compile(r"[가-힣]{2,4}\s+등\s+\d+개\s*(?:지역|시도|시군|곳)")
+
+# 비교 전용 동의어·표기 변형 통일 규칙 (순서대로 적용, 원본 article.title은 건드리지 않음)
+_CANONICAL_PHRASE_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"필수경비"), "의무경비"),
+    (re.compile(r"의무경비\s+부족"), "의무경비 미편성"),
+    (re.compile(r"돌려막기식?\s*예산"), "돌려막기예산"),
+    (re.compile(r"돌려막기식"), "돌려막기"),
+    (re.compile(r"지방노동감독(?:제|관)"), "지방노동감독"),
+    (re.compile(r"(?<![A-Za-z0-9가-힣])bnk\s*은행", re.IGNORECASE), "경남은행"),
+    (re.compile(r"(?<![가-힣])합병"), "통합"),
+    (re.compile(r"선거법\s+무혐의"), "사법리스크"),
+    (re.compile(r"쇄신"), "개혁"),
+    (re.compile(r"섬\s+진료"), "병원선 진료"),
+    (re.compile(r"세관\s+출입국"), "국제공항 세관 출입국"),
+    (re.compile(r"탄핵소추안"), "탄핵안"),
+)
+
+# 6자 이상 복합어라도 단독 일치만으로 병합하지 않을 기관·단체 접미사 (예: 달빛어린이병원 등 오병합 방지)
+_ORG_TOKEN_SUFFIXES = (
+    "은행", "공사", "공단", "병원", "학교", "협회", "재단", "센터",
+    "의회", "교육청", "위원회", "구청", "시청", "도청", "경찰청",
+    "조합", "노조", "그룹", "지주", "도당", "시당", "정당", "구단",
+)
+
+# 경남도 단일 고유 자산·현안 명사 (양쪽 제목 모두 경남/경남도 맥락일 때 같은 사안으로 인정)
+_UNIQUE_PROVINCIAL_ISSUE_TOKENS = frozenset({"병원선"})
+
+# 사건 고유 핵심어 추출 시 추가 제외할 상임위·예산·연도·타시도·상투어
+# (서로 다른 상임위 심사나 일반 기관 보도 오병합 방지)
+_EXTRA_GENERIC_EVENT_WORDS = frozenset({
+    "교육", "학교", "학생", "국비", "사업", "추경", "본예산", "예산", "예산안",
+    "위원회", "교육위", "교육위원회", "문화복지위", "문화복지위원회",
+    "경제환경위", "경제환경위원회", "기획행정위", "기획행정위원회",
+    "농해양수산위", "건설소방위", "예결특위", "상임위", "특별위원회",
+    "내년도", "올해", "내년", "오늘", "어제", "전년",
+    "1년", "2년", "3년", "4년", "5년", "10년",
+    "제1회", "제2회", "제3회", "제4회",
+    "국회", "정부", "도청", "시청", "군청", "경찰", "경찰청", "경남경찰", "경남경찰청",
+    "노동부", "고용노동부",
+    "경남도의원", "창원시의원", "양산시의원", "김해시의원", "진주시의원", "거제시의원",
+    "의원", "시장", "지사", "대통령", "장관", "대표", "회장", "원장", "청장", "교육감",
+    "유감", "깊은", "발생", "방문", "진행", "개최", "선정",
+    "비판", "촉구", "반발", "논란", "입장", "주장", "지적", "강조", "기대", "전망",
+    "개선", "대책", "대응", "지원", "확대", "강화", "현안", "논의", "점검", "확인",
+    "관련", "대상", "위해", "통해", "따라", "함께", "가운데", "대한", "위한",
+    "기자", "언론", "매체", "보도", "속보", "단독", "사설", "칼럼",
+    "서울", "경기", "인천", "대전", "대구", "광주", "세종", "강원",
+    "충북", "충남", "전북", "전남", "경북", "제주", "전남광주",
+})
+_YEAR_TOKEN_RE = re.compile(r"^\d{4}년?도?$")
+_PURE_NUMBER_RE = re.compile(r"^\d+$")
 
 # 같은 사건 판정에서 제외할 일반 기관명·지역명·흔한 기사 동사 (오병합 방지용)
 # 예: "경남도의회 A의원 예산 지적" vs "경남도의회 B의원 조례 발의"가 기관명·의원만 겹쳐 묶이지 않게 한다.
@@ -624,19 +690,59 @@ def _primary_sort_key(article: Article) -> tuple[int, int, bool, int]:
     )
 
 
+def _normalize_korean_units(text: str) -> str:
+    """한글 단위 숫자 표기(예: '7천8백억')를 아라비아 숫자('7800억')로 정리한다."""
+    def _replace(match: re.Match[str]) -> str:
+        thousands, hundreds, tens, ones, unit = match.groups()
+        if not (thousands or hundreds or tens):
+            return match.group(0)
+        value = (
+            (int(thousands) * 1000 if thousands else 0)
+            + (int(hundreds) * 100 if hundreds else 0)
+            + (int(tens) * 10 if tens else 0)
+            + (int(ones) if ones else 0)
+        )
+        return f"{value}{unit}"
+
+    return _KOREAN_UNIT_NUM_RE.sub(_replace, text)
+
+
 def normalize_title_for_comparison(title: str) -> str:
     """같은 사건 비교 전용으로 제목을 정규화한다 (원본 article.title은 변경하지 않음).
 
     - 끝의 ` - 매체명`, ` | 매체명`, ` ㅣ 매체명` 꼬리표 제거
     - 앞의 `[속보]`, `[단독]`, `[사설]`, `[노동부 개입했지만]` 등 대괄호 말머리 제거
-    - 따옴표·가운뎃점·말줄임표 등 기호를 공백으로 정리
+    - 숫자 쉼표(`7,866억` → `7866억`), 한글 단위 숫자(`7천8백억` → `7800억`),
+      금액 공백(`7866억 원` → `7866억원`) 정리
+    - 따옴표·가운뎃점·별표(`*`)·말줄임표 등 기호를 공백으로 정리
     """
     text = (title or "").strip()
     text = _TRAILING_MEDIA_RE.sub("", text).strip()
     text = _LEADING_BRACKET_TAG_RE.sub("", text).strip()
     text = _SHARED_SUFFIX_ABBREV_RE.sub(r"\1\3 \2\3", text)
+    text = _DIGIT_COMMA_RE.sub("", text)
+    text = _normalize_korean_units(text)
+    text = _AMOUNT_WON_SPACE_RE.sub(r"\1원", text)
     text = _TITLE_PUNCT_RE.sub(" ", text)
     return re.sub(r"\s+", " ", text).strip()
+
+
+def canonicalize_title_for_matching(normalized_title: str) -> str:
+    """비교용 정규화 제목의 대표 표기 변형·동의어를 통일한다 (원본 제목은 유지)."""
+    text = normalized_title
+    for pattern, replacement in _CANONICAL_PHRASE_RULES:
+        text = pattern.sub(replacement, text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _is_editorial_title(raw_title: str) -> bool:
+    """제목이 사설·칼럼·기고 등 의견 기사 말머리로 시작하는지 확인한다."""
+    return bool(_EDITORIAL_PREFIX_RE.match((raw_title or "").strip()))
+
+
+def _is_gyeongnam_provincial_title(normalized_title: str) -> bool:
+    """제목에 광역 경남(경남·경상남도·부울경) 맥락이 명시돼 있는지 확인한다."""
+    return any(kw in normalized_title for kw in ("경남", "경상남도", "부울경"))
 
 
 def _strip_korean_particle(word: str) -> str:
@@ -662,24 +768,129 @@ def _extract_specific_tokens(normalized_title: str) -> set[str]:
     return tokens
 
 
+def extract_event_tokens(canonical_title: str) -> set[str]:
+    """동의어 통일 제목에서 상임위·예산·연도·타시도·상투어를 제외한 사건 고유 핵심어를 뽑는다."""
+    tokens = _extract_specific_tokens(canonical_title)
+    return {
+        token
+        for token in tokens
+        if token not in _EXTRA_GENERIC_EVENT_WORDS
+        and not _YEAR_TOKEN_RE.match(token)
+        and not _PURE_NUMBER_RE.match(token)
+    }
+
+
+def match_event_tokens(tokens_a: set[str], tokens_b: set[str]) -> tuple[set[str], set[str]]:
+    """두 사건 핵심어 집합의 정확 일치와 복합어 포함 일치를 함께 계산한다.
+
+    예: '철도' ↔ '철도사업', '의료' ↔ '의료기관'처럼 한쪽 핵심어가 다른 쪽 복합어의
+    접두어(2자 이상)이거나 내부 핵심 어근(3자 이상)인 경우 보조 일치로 묶는다.
+
+    Returns:
+        (정확 일치 핵심어 집합, 정확+복합 일치 핵심어 집합)
+    """
+    exact = tokens_a & tokens_b
+    matched = set(exact)
+    rem_a = tokens_a - exact
+    rem_b = tokens_b - exact
+    used_b: set[str] = set()
+
+    for token_a in sorted(rem_a, key=len, reverse=True):
+        if len(token_a) < 2:
+            continue
+        for token_b in sorted(rem_b, key=len, reverse=True):
+            if token_b in used_b or len(token_b) < 2:
+                continue
+            shorter, longer = (
+                (token_a, token_b) if len(token_a) <= len(token_b) else (token_b, token_a)
+            )
+            if len(shorter) >= 2 and len(longer) >= len(shorter) + 1:
+                if longer.startswith(shorter) or (len(shorter) >= 3 and shorter in longer):
+                    matched.add(shorter)
+                    used_b.add(token_b)
+                    break
+
+    return exact, matched
+
+
+def _is_specific_event_compound(token: str) -> bool:
+    """6자 이상의 고유 사건·정책 복합명사인지 판정한다(단순 기관·단체명 제외)."""
+    if len(token) < EVENT_TOKEN_COMPOUND_MIN_LENGTH:
+        return False
+    return not token.endswith(_ORG_TOKEN_SUFFIXES)
+
+
+def _matches_by_event_tokens(
+    raw_a: str,
+    raw_b: str,
+    norm_a: str,
+    norm_b: str,
+    regions_a: set[str],
+    regions_b: set[str],
+    exact_shared: set[str],
+    matched_shared: set[str],
+    best_sim: float,
+) -> bool:
+    """글자 순서 유사도가 낮아도(0.15+) 고유 사건 핵심어가 충분히 겹치는 같은 사안인지 판정한다.
+
+    오병합 방지 조건:
+    - 사설·칼럼·기고와 스트레이트 보도 간 저유사도 오병합 방지
+    - 시군 단독 기사와 전국 일반 기사 간 범위 불일치(예: 김해 달빛어린이병원 vs 전국 달빛어린이병원) 방지
+    - 단순 기관명 1개 일치(예: 경남은행 캠페인 vs 경남은행 합병)는 절대 통과시키지 않는다
+    """
+    if best_sim < EVENT_TOKEN_MIN_SIMILARITY:
+        return False
+    if _is_editorial_title(raw_a) != _is_editorial_title(raw_b):
+        return False
+
+    same_local_region = bool(regions_a & regions_b)
+    same_scope = same_local_region or (not regions_a and not regions_b)
+    both_provincial = _is_gyeongnam_provincial_title(norm_a) and _is_gyeongnam_provincial_title(norm_b)
+    if not (same_scope or both_provincial):
+        return False
+
+    # 1. 사건 고유 핵심어 2개 이상 정확 일치 (예: 의무경비+미편성, 사천공항+국제공항, 나동연+사법리스크, 경남은행+통합, 경남FC+개혁)
+    if len(exact_shared) >= 2:
+        return True
+
+    # 2. 정확 일치 1개 + 복합어 포함 일치 1개 이상 & 합산 길이 5자 이상 (예: 병원선 + 의료/의료기관)
+    if (
+        len(exact_shared) >= 1
+        and len(matched_shared) >= 2
+        and sum(len(token) for token in matched_shared) >= EVENT_TOKEN_MATCHED_MIN_CHARS
+    ):
+        return True
+
+    # 3. 6자 이상 고유 정책·사건 복합명사 정확 일치 (예: 지방노동감독, 돌려막기예산, 아동급식카드)
+    if any(_is_specific_event_compound(token) for token in exact_shared):
+        return True
+
+    # 4. 광역 경남 고유 단일 자산·현안 명사 일치 (예: 경남도 병원선)
+    if both_provincial and bool(exact_shared & _UNIQUE_PROVINCIAL_ISSUE_TOKENS):
+        return True
+
+    return False
+
+
 def _extract_local_conflict_regions(normalized_title: str) -> set[str]:
-    """제목에 명시된 시·군·타시도 지역 집합을 뽑는다."""
+    """제목에 명시된 시·군·타시도 지역 집합을 뽑는다('서울 등 5개 지역' 같은 다지역 나열은 제외)."""
+    cleaned = _MULTI_REGION_LIST_RE.sub(" ", normalized_title)
     return {
         canonical
         for canonical, aliases in _LOCAL_CONFLICT_REGIONS.items()
-        if any(alias in normalized_title for alias in aliases)
+        if any(alias in cleaned for alias in aliases)
     }
 
 
 def _is_same_issue(a: Article, b: Article) -> bool:
     """두 기사가 같은 사건을 다루는지 판단 (비교용 정규화 제목 기반)
 
-    - 원본 article.title은 건드리지 않고 비교용 정규화 제목만 사용한다.
+    - 원본 article.title은 건드리지 않고 비교용 정규화·동의어 통일 제목만 사용한다.
     - 서로 다른 시·군·타시도가 양쪽 제목에 각각 명시된 경우(예: 양산 vs 김해) 별개 사건으로 본다.
     - 단순 기관명·의원명만 겹치는 오병합(예: 경남도의회 A의원 예산 지적 vs B의원 조례 발의)을
       막기 위해 사건 고유 핵심어 일치를 함께 확인한다.
     - 어순이 바뀐 제목(예: 부산은행·경남은행 통합 vs 경남은행·부산은행 통합)과
-      구체적 복합명사(5자 이상, 예: 아동급식카드)를 공유하는 같은 사건도 안전하게 묶는다.
+      구체적 사건 핵심어·복합명사를 공유하는 같은 사건도 안전하게 묶는다.
     """
     norm_a = normalize_title_for_comparison(a.title)
     norm_b = normalize_title_for_comparison(b.title)
@@ -692,18 +903,25 @@ def _is_same_issue(a: Article, b: Article) -> bool:
     if regions_a and regions_b and not (regions_a & regions_b):
         return False
 
-    sim = SequenceMatcher(None, norm_a, norm_b).ratio()
-    sorted_a = " ".join(sorted(norm_a.split()))
-    sorted_b = " ".join(sorted(norm_b.split()))
+    canon_a = canonicalize_title_for_matching(norm_a)
+    canon_b = canonicalize_title_for_matching(norm_b)
+
+    sim = SequenceMatcher(None, canon_a, canon_b).ratio()
+    sorted_a = " ".join(sorted(canon_a.split()))
+    sorted_b = " ".join(sorted(canon_b.split()))
     sort_sim = SequenceMatcher(None, sorted_a, sorted_b).ratio()
+    best_sim = max(sim, sort_sim)
 
-    tokens_a = _extract_specific_tokens(norm_a)
-    tokens_b = _extract_specific_tokens(norm_b)
-    shared = tokens_a & tokens_b
+    event_tokens_a = extract_event_tokens(canon_a)
+    event_tokens_b = extract_event_tokens(canon_b)
+    tokens_a = _extract_specific_tokens(canon_a)
+    tokens_b = _extract_specific_tokens(canon_b)
+    shared = event_tokens_a & event_tokens_b
 
-    # 1. 기본 제목 유사도 통과 (단, 일반 기관명만 겹치는 오병합을 막기 위해 고유 핵심어 확인)
+    # 1. 기본 제목 유사도 통과 (단, 일반 기관명·상임위·연도만 겹치는 오병합을 막기 위해 고유 핵심어 확인)
     if sim >= TITLE_SIMILARITY_THRESHOLD and (
-        len(shared) >= 1 or sim >= TITLE_HIGH_SIMILARITY_THRESHOLD
+        len(shared) >= 1
+        or (sim >= TITLE_HIGH_SIMILARITY_THRESHOLD and not (tokens_a and tokens_b))
     ):
         if (
             len(shared) == 1
@@ -724,8 +942,7 @@ def _is_same_issue(a: Article, b: Article) -> bool:
         return True
 
     # 3. 사건 고유 핵심어 2개 이상 일치 + 최소 겹침 비율 또는 유사도 충족
-    min_tokens = min(len(tokens_a), len(tokens_b))
-    best_sim = max(sim, sort_sim)
+    min_tokens = min(len(event_tokens_a), len(event_tokens_b))
     if (
         len(shared) >= 2
         and min_tokens > 0
@@ -742,6 +959,22 @@ def _is_same_issue(a: Article, b: Article) -> bool:
         and sim >= TITLE_LONG_COMPOUND_MIN_SIMILARITY
     ):
         return True
+
+    # 5. 저유사도(0.15+)에서도 지역 충돌·범위 불일치 없이 엄격 사건 핵심어가 충분히 일치할 때
+    if event_tokens_a and event_tokens_b:
+        exact_shared, matched_shared = match_event_tokens(event_tokens_a, event_tokens_b)
+        if _matches_by_event_tokens(
+            a.title,
+            b.title,
+            norm_a,
+            norm_b,
+            regions_a,
+            regions_b,
+            exact_shared,
+            matched_shared,
+            best_sim,
+        ):
+            return True
 
     return False
 
