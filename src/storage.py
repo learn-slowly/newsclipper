@@ -481,6 +481,21 @@ class Storage:
             )
             return {row[0] for row in cursor.fetchall()}
 
+    def get_recent_sent_alert_titles(
+        self, hours: int = DEFAULT_RECENT_SENT_HOURS
+    ) -> list[str]:
+        """최근 N시간 이내 실제 속보로 발송된(sent_alert=1) 기사 제목 목록 반환."""
+        cutoff = (datetime.now() - timedelta(hours=hours)).isoformat()
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """SELECT title FROM alert_seen
+                   WHERE created_at >= ?
+                     AND sent_alert = 1""",
+                (cutoff,),
+            )
+            return [row[0] for row in cursor.fetchall()]
+
     def mark_alert_processed(
         self, url_hash: str, url: str, title: str, importance: int, sent_alert: bool
     ):
