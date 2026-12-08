@@ -166,3 +166,22 @@ def test_분류_프롬프트에_일반_채용공고_1_2점_기준이_있다():
     prompt = PROMPT_PATH.read_text(encoding="utf-8")
     assert "일반 직원·공무직·기간제·강사 채용 공고" in prompt
     assert "중요도 1~2점으로 분류하고" in prompt
+
+
+def test_분류_프롬프트에_부산울산단독_의전포토_사설상한_짧은본문_규칙이_있다():
+    """12/8 개선 규칙 4종(부산·울산 단독 scope=national, 의전·포토 3점 이하, 사설·기고 최대 4점, 100자 미만 5점 금지)을 확인한다."""
+    prompt = PROMPT_PATH.read_text(encoding="utf-8")
+    assert "부산·울산 단독" in prompt
+    assert 'scope="national"' in prompt
+    assert "명예조합원 가입" in prompt
+    assert "[포토뉴스]" in prompt
+    assert "중요도 3점 이하" in prompt
+    assert "최대 4점" in prompt
+    assert "5점 금지" in prompt
+    assert "100자 미만" in prompt
+    formatted = prompt.format(
+        title="부산시의회 청년예산 삭감",
+        summary="짧은 요약",
+        source="가야일보",
+    )
+    assert "부산시의회 청년예산 삭감" in formatted

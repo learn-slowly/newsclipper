@@ -142,6 +142,18 @@ def is_boost_excluded(title: str, exclude_config: dict) -> bool:
     return not has_issue
 
 
+def is_opinion_title(title: str, opinion_config: dict) -> bool:
+    """제목이 사설·칼럼·기고 등 의견 기사 말머리를 포함하는지 확인한다."""
+    if not opinion_config:
+        return False
+    normalized = (title or "").lower()
+    return any(
+        kw.lower() in normalized
+        for kw in opinion_config.get("keywords", [])
+        if kw
+    )
+
+
 def prefilter_articles(
     articles: list[Article],
     trusted_sources: set[str],
@@ -259,9 +271,14 @@ def apply_keyword_boost(articles: list[Article], keywords_path: Path = KEYWORDS_
     category_keywords = config.get("categories", {})
     council_config = config.get("council_agenda", {})
     exclude_config = config.get("boost_exclude", {})
+    opinion_config = config.get("opinion_boost_cap", {})
     boost = config.get("boost_score", 1)
     council_boost = council_config.get("boost", boost)
     max_total = council_config.get("max_total_boost", boost)
+    opinion_max = min(
+        MAX_IMPORTANCE,
+        int(opinion_config.get("max_importance", MAX_IMPORTANCE)),
+    ) if opinion_config else MAX_IMPORTANCE
 
     boosted_count = 0
     excluded_count = 0
@@ -282,21 +299,25 @@ def apply_keyword_boost(articles: list[Article], keywords_path: Path = KEYWORDS_
 
         if is_boost_excluded(article.title, exclude_config):
             excluded_count += 1
-            logger.debug(f"가산 제외 (기부·봉사·행사·건강칼럼 등): [{article.title[:30]}]")
+            logger.debug(f"가산 제외 (기부·봉사·행사·의전·포토뉴스·건강칼럼 등): [{article.title[:30]}]")
             continue
 
         total = calc_keyword_boost(bool(matches), council_match is not None, boost, council_boost, max_total)
         old_importance = article.importance
-        article.importance = min(article.importance + total, MAX_IMPORTANCE)
+        cap = opinion_max if is_opinion_title(article.title, opinion_config) else MAX_IMPORTANCE
+        article.importance = min(article.importance + total, cap)
 
         # scope도 지역 매칭이면 gyeongnam 또는 both로 조정
         if matches and article.scope == "national":
             article.scope = "both"
 
-        boosted_count += 1
+        if article.importance > old_importance:
+            boosted_count += 1
         reasons = [f"{m['region']}+{m['keyword']}" for m in matches[:3]]
         if council_match:
             reasons.append(f"의회일정:{council_match}")
+        if cap < MAX_IMPORTANCE and old_importance + total > cap:
+            reasons.append(f"사설·칼럼 상한:{cap}점")
         logger.debug(
             f"가산 적용: [{article.title[:30]}] "
             f"{old_importance}→{article.importance}점 ({', '.join(reasons)})"

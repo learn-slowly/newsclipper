@@ -488,3 +488,50 @@ def test_요약직전_본문보완_실패_시간초과시_기존_소개글_유�
     assert article.summary == original_snippet
     assert article.body_fetched is False
     assert stats.attempted == 1 and stats.failed == 1
+
+
+def test_요약직전_직접읽기가_100자미만_87자면_실패처리후_Jina_보조로_폴백한다(monkeypatch):
+    """가야일보 87자 사례처럼 직접읽기 결과가 100자 미만이면 본문 부족으로 보고 Jina 보조 읽기를 시도한다."""
+    monkeypatch.setattr("src.scrape.time.sleep", lambda s: None)
+    real_url = "https://www.gayailbo.com/news/articleView.html?idxno=99999"
+    article = Article(
+        title="부산시의회 청년예산 삭감 논란 - 가야일보",
+        url=real_url,
+        source="구글알리미-경남정치",
+        summary="",
+        low_content=True,
+    )
+    short_87 = "가" * 87
+    assert len(short_87) == 87
+    short_html = f"<html><body><div class='article_body'><p>{short_87}</p></div></body></html>"
+    jina_full = "부산시의회 예산결산특별위원회에서 청년 지원 예산 삭감을 둘러싼 공방이 이어졌다. " * 4
+    jina_md = f"Title: 테스트\nURL Source: {real_url}\nMarkdown Content:\n{jina_full}\n"
+
+    calls: list[str] = []
+
+    def handler(req: httpx.Request):
+        url_str = str(req.url)
+        calls.append(url_str)
+        if url_str.startswith("https://r.jina.ai/"):
+            return httpx.Response(200, text=jina_md)
+        return httpx.Response(
+            200,
+            content=short_html.encode("utf-8"),
+            headers={"content-type": "text/html; charset=utf-8"},
+        )
+
+    stats = enrich_primary_articles_for_summary([article], client=_client(handler))
+
+    assert len(calls) == 2
+    assert calls[0] == real_url
+    assert calls[1] == f"https://r.jina.ai/{real_url}"
+    assert stats.attempted == 1
+    assert stats.direct_failed == 1
+    assert stats.direct_succeeded == 0
+    assert stats.jina_succeeded == 1
+    assert stats.succeeded == 1
+    assert stats.failed == 0
+    assert article.body_fetched is True
+    assert article.low_content is False
+    assert len(article.summary) >= 100
+    assert "부산시의회 예산결산특별위원회" in article.summary
