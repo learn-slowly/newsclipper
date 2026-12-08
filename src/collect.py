@@ -575,7 +575,7 @@ def get_collect_exclude_reason(
 
     구글 리다이렉트 주소면 실제 기사 주소를 꺼낸 뒤
     제외 도메인 → 제외 URL 경로 패턴 → 짧은 제목 →
-    (비신뢰 피드 한정) 채용·모집 공고/게시판 공지·과거 연도 공지/오래된 게시물 →
+    (비신뢰 피드 한정) 깨진 제목·채용·모집 공고/게시판 공지·과거 연도 공지/오래된 게시물 →
     (경남 비신뢰 피드 한정) 양산 대량생산 동음이의어·타 시도 기사 순으로 확인한다.
     정상 기사면 None을 돌려준다.
     """
@@ -608,8 +608,13 @@ def get_collect_exclude_reason(
     clean_summary = (summary or "").strip()
     ref_now = now or datetime.now()
 
-    # 비신뢰 수집처(구글 알리미 등) 공통 필터: 채용·모집 공고, 과거 연도 공지, 오래된 발행일
+    # 비신뢰 수집처(구글 알리미 등) 공통 필터: 깨진 제목, 채용·모집 공고, 과거 연도 공지, 오래된 발행일
     if is_untrusted:
+        broken_title_kws = rules.get("broken_title_keywords") or []
+        matched_broken = _find_keyword_in_text(clean_title, broken_title_kws)
+        if matched_broken:
+            return f"깨진 제목({matched_broken})"
+
         notice_kws = rules.get("notice_title_keywords") or []
         notice_exceptions = rules.get("notice_title_exceptions") or []
         matched_notice = _find_keyword_in_text(clean_title, notice_kws)

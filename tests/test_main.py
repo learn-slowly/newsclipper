@@ -5,7 +5,11 @@
 관리자 경고 메시지가 만들어지는지가 핵심이다 (2026-07-02 크레딧 소진 사고 재발 방지).
 """
 
-from src.main import build_classify_failure_alert
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from src.main import build_classify_failure_alert, main, run_weekly_pipeline
 
 
 def test_분류_전멸시_경고_메시지_생성():
@@ -26,8 +30,6 @@ def test_분류_일부_성공시_경고_없음():
 def test_기사_0건이면_경고_없음():
     """수집된 기사 자체가 없으면 API 장애가 아니므로 경고하지 않는다"""
     assert build_classify_failure_alert(total=0, ok=0) is None
-from unittest.mock import patch
-from src.main import main
 
 
 @patch("src.main.run_pipeline")
@@ -52,3 +54,127 @@ def test_main_cli_weekly_mode(mock_run_weekly):
     with patch("sys.argv", ["main.py", "--mode", "weekly"]):
         main()
     mock_run_weekly.assert_called_once()
+
+
+def _set_weekly_env(monkeypatch, admin_id: str = "admin-123") -> None:
+    """주간 요약 파이프라인 테스트용 가짜 환경변수 설정"""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-anthropic-key")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake-bot-token")
+    monkeypatch.setenv("TELEGRAM_CHANNEL_ID", "fake-channel-id")
+    monkeypatch.setenv("TELEGRAM_ADMIN_USER_ID", admin_id)
+
+
+@pytest.mark.asyncio
+async def test_주간요약_생성실패시_관리자_오류알림_발송(monkeypatch):
+    """대상 기사가 있는데(total_cnt > 0) 요약 텍스트가 비면 관리자 오류 알림을 보낸다"""
+    _set_weekly_env(monkeypatch)
+    mock_storage = MagicMock()
+    mock_send_telegram = AsyncMock(return_value=True)
+    mock_send_alert = AsyncMock(return_value=True)
+
+    with (
+        patch("src.main.setup_logger"),
+        patch("src.main.load_dotenv"),
+        patch("src.main.Storage", return_value=mock_storage),
+        patch(
+            "src.main.generate_weekly_summary",
+            return_value=("", "2026-12-01", "2026-12-07", 42, 0, 0),
+        ),
+        patch("src.main.send_telegram", mock_send_telegram),
+        patch("src.main.send_error_alert", mock_send_alert),
+    ):
+        await run_weekly_pipeline()
+
+    mock_send_telegram.assert_not_awaited()
+    mock_send_alert.assert_awaited_once()
+    alert_msg, bot_token, admin_id = mock_send_alert.await_args.args
+    assert "주간 요약 생성 실패" in alert_msg
+    assert "42" in alert_msg
+    assert bot_token == "fake-bot-token"
+    assert admin_id == "admin-123"
+    mock_storage.prune.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_주간요약_대상기사_0건이면_오류알림_미발송(monkeypatch):
+    """대상 기사가 정말 0건인 경우는 장애가 아니므로 오류 알림을 보내지 않는다"""
+    _set_weekly_env(monkeypatch)
+    mock_storage = MagicMock()
+    mock_send_telegram = AsyncMock(return_value=True)
+    mock_send_alert = AsyncMock(return_value=True)
+
+    with (
+        patch("src.main.setup_logger"),
+        patch("src.main.load_dotenv"),
+        patch("src.main.Storage", return_value=mock_storage),
+        patch(
+            "src.main.generate_weekly_summary",
+            return_value=("", "", "", 0, 0, 0),
+        ),
+        patch("src.main.send_telegram", mock_send_telegram),
+        patch("src.main.send_error_alert", mock_send_alert),
+    ):
+        await run_weekly_pipeline()
+
+    mock_send_telegram.assert_not_awaited()
+    mock_send_alert.assert_not_awaited()
+    mock_storage.prune.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_주간요약_텔레그램_발송실패시_관리자_오류알림_발송(monkeypatch):
+    """주간 요약 텔레그램 발송이 실패(False)하면 관리자에게 오류 알림을 보낸다"""
+    _set_weekly_env(monkeypatch)
+    mock_storage = MagicMock()
+    mock_send_telegram = AsyncMock(return_value=False)
+    mock_send_alert = AsyncMock(return_value=True)
+
+    with (
+        patch("src.main.setup_logger"),
+        patch("src.main.load_dotenv"),
+        patch("src.main.Storage", return_value=mock_storage),
+        patch(
+            "src.main.generate_weekly_summary",
+            return_value=("주간 요약 본문", "2026-12-01", "2026-12-07", 15, 500, 300),
+        ),
+        patch("src.main.send_telegram", mock_send_telegram),
+        patch("src.main.send_error_alert", mock_send_alert),
+    ):
+        await run_weekly_pipeline()
+
+    mock_send_telegram.assert_awaited_once()
+    mock_send_alert.assert_awaited_once()
+    alert_msg, bot_token, admin_id = mock_send_alert.await_args.args
+    assert "주간 요약 텔레그램 발송 실패" in alert_msg
+    assert bot_token == "fake-bot-token"
+    assert admin_id == "admin-123"
+    mock_storage.save_briefing.assert_not_called()
+    mock_storage.prune.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_주간요약_예외발생시_관리자_오류알림_발송(monkeypatch):
+    """주간 요약 실행 중 예외가 발생하면 관리자에게 오류 알림을 보낸다"""
+    _set_weekly_env(monkeypatch)
+    mock_storage = MagicMock()
+    mock_send_alert = AsyncMock(return_value=True)
+
+    with (
+        patch("src.main.setup_logger"),
+        patch("src.main.load_dotenv"),
+        patch("src.main.Storage", return_value=mock_storage),
+        patch(
+            "src.main.generate_weekly_summary",
+            side_effect=RuntimeError("예상치 못한 장애"),
+        ),
+        patch("src.main.send_error_alert", mock_send_alert),
+    ):
+        await run_weekly_pipeline()
+
+    mock_send_alert.assert_awaited_once()
+    alert_msg, bot_token, admin_id = mock_send_alert.await_args.args
+    assert "주간 요약 파이프라인 오류" in alert_msg
+    assert "예상치 못한 장애" in alert_msg
+    assert bot_token == "fake-bot-token"
+    assert admin_id == "admin-123"
+    mock_storage.prune.assert_called_once()

@@ -6,6 +6,7 @@
 실제 Claude API는 호출하지 않고 모킹한다.
 """
 
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -16,6 +17,7 @@ from src.summarize import (
     LOW_CONTENT_SUMMARY,
     MAX_SUMMARY_TOKENS,
     VIDEO_CONTENT_SUMMARY,
+    _get_kst_today,
     _parse_summary_json,
     summarize_article,
     summarize_articles,
@@ -236,11 +238,46 @@ def test_요약_프롬프트에_본문없는_사업장_경남연결_추측금지
 
     prompt = PROMPT_PATH.read_text(encoding="utf-8")
     assert "본문에 없는 기업 사업장 위치나 경남 지역과의 연결을 추측·지어내지 말 것" in prompt
+    assert "기준일(오늘): {today}" in prompt
     formatted = prompt.format(
+        today="2026년 12월 7일",
         title="삼성전자 D램 기술 유출",
         source="뉴스필드",
         category="other",
         scope="national",
         content="본문",
     )
+    assert "기준일(오늘): 2026년 12월 7일" in formatted
     assert "삼성전자 D램 기술 유출" in formatted
+
+
+def test_요약_프롬프트에_KST_오늘날짜_전달():
+    """summarize_article은 기본 프롬프트에 KST 기준 오늘 날짜를 포함해 Claude에 전달한다"""
+    # UTC 기준 12월 6일 20:00은 한국 시간(KST) 기준 12월 7일 05:00
+    utc_time = datetime(2026, 12, 6, 20, 0, 0, tzinfo=UTC)
+    assert _get_kst_today(utc_time) == "2026년 12월 7일"
+
+    client = _make_mock_client('{"summary": "내년도 예산안 심사 요약", "comment": "도당 관점"}')
+    art = _make_article(importance=5)
+
+    with patch("src.summarize._get_kst_today", return_value="2026년 12월 7일"):
+        result = summarize_article(art, client)
+
+    sent_prompt = client.messages.create.call_args.kwargs["messages"][0]["content"]
+    assert "기준일(오늘): 2026년 12월 7일" in sent_prompt
+    assert "본문에 없는 연도를 임의로 추측해 적지 말 것" in sent_prompt
+    assert result["summary"] == "내년도 예산안 심사 요약"
+
+
+def test_today_플레이스홀더_없는_커스텀_템플릿도_오류없이_동작():
+    """{today} 플레이스홀더가 없는 커스텀 prompt_template을 넘겨도 KeyError 없이 동작한다"""
+    client = _make_mock_client('{"summary": "커스텀 템플릿 요약", "comment": "코멘트"}')
+    art = _make_article(importance=4)
+    custom_template = "제목={title}\n출처={source}\n분류={category}/{scope}\n본문={content}"
+
+    result = summarize_article(art, client, prompt_template=custom_template)
+
+    sent_prompt = client.messages.create.call_args.kwargs["messages"][0]["content"]
+    assert art.title in sent_prompt
+    assert "{today}" not in sent_prompt
+    assert result["summary"] == "커스텀 템플릿 요약"

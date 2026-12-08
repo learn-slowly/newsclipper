@@ -706,7 +706,16 @@ async def run_weekly_pipeline():
         )
 
         if not summary_text:
-            logger.warning("생성된 주간 요약 내용이 없습니다")
+            if total_cnt > 0:
+                err_msg = (
+                    f"주간 요약 생성 실패 (대상 기사 {total_cnt}건, "
+                    f"기간 {start_str} ~ {end_str}). 실행 로그를 확인해 주세요."
+                )
+                logger.error(err_msg)
+                if admin_id and bot_token:
+                    await send_error_alert(err_msg, bot_token, admin_id)
+            else:
+                logger.warning("생성된 주간 요약 내용이 없습니다 (대상 기사 0건)")
             return
 
         msg_text = format_weekly_summary_message(
@@ -727,7 +736,10 @@ async def run_weekly_pipeline():
             )
             logger.info("주간 요약 보고서 발송 완료")
         else:
-            logger.error("주간 요약 텔레그램 발송 실패")
+            err_msg = "주간 요약 텔레그램 발송 실패"
+            logger.error(err_msg)
+            if admin_id and bot_token:
+                await send_error_alert(err_msg, bot_token, admin_id)
 
     except Exception as e:
         logger.exception(f"주간 요약 파이프라인 오류: {e}")

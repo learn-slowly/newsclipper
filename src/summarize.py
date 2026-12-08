@@ -5,14 +5,23 @@
 """
 
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import anthropic
 from loguru import logger
 
 from src import MIN_CONTENT_LENGTH
 from src.collect import Article, is_video_url
+
+
+# 한국 표준시(KST, UTC+9) — UTC 환경(GitHub Actions 등)에서도 한국 기준 오늘 날짜를 사용
+try:
+    KST = ZoneInfo("Asia/Seoul")
+except ZoneInfoNotFoundError:
+    KST = timezone(timedelta(hours=9))
 
 
 # ── 본문 미확인 시 사용자 친화 메시지 ─────────────────
@@ -43,6 +52,17 @@ def _load_prompt() -> str:
     """요약 프롬프트 텍스트 로드"""
     with open(PROMPT_PATH, "r", encoding="utf-8") as f:
         return f.read()
+
+
+def _get_kst_today(now: Optional[datetime] = None) -> str:
+    """한국 시간(KST) 기준 오늘 날짜 문자열을 반환한다 (예: '2026년 12월 7일')."""
+    if now is None:
+        current = datetime.now(KST)
+    elif now.tzinfo is None:
+        current = now.replace(tzinfo=KST)
+    else:
+        current = now.astimezone(KST)
+    return f"{current.year}년 {current.month}월 {current.day}일"
 
 
 def _parse_summary_json(raw_text: str) -> dict:
@@ -76,6 +96,7 @@ def summarize_article(
     article: Article,
     client: anthropic.Anthropic,
     prompt_template: Optional[str] = None,
+    today: Optional[str] = None,
 ) -> dict:
     """단일 기사 요약
 
@@ -83,6 +104,7 @@ def summarize_article(
         article: 요약할 기사
         client: Anthropic 클라이언트
         prompt_template: 프롬프트 템플릿 (테스트용)
+        today: 기준일 문자열 (미지정 시 KST 기준 오늘 날짜 자동 생성)
 
     Returns:
         {"summary": str, "comment": str,
@@ -109,7 +131,11 @@ def summarize_article(
             "tokens_out": 0,
         }
 
+    # str.format은 템플릿에 없는 키워드 인자({today} 미포함 커스텀 템플릿 등)를
+    # KeyError 없이 무시하므로 기존 호출자·테스트와 그대로 호환된다.
+    today_str = today or _get_kst_today()
     prompt = template.format(
+        today=today_str,
         title=article.title,
         source=article.source,
         category=article.category,
