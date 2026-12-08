@@ -131,6 +131,7 @@ JINA_TIMEOUT = 15
 JINA_RATE_LIMIT_SLEEP = 0.5      # Jina 보조 호출 뒤 sleep (초)
 DIRECT_FETCH_SLEEP = 0.2         # 직접 읽기 호출 사이 sleep (초)
 BODY_TRUNCATE_LENGTH = 500       # Article.summary에 저장할 최대 길이
+MIN_DIRECT_CONTENT_LENGTH = 100  # 직접읽기·보완 결과를 실질적 본문으로 인정할 최소 길이 (100자 미만이면 Jina 보조 시도)
 SHORT_SUMMARY_ENRICH_THRESHOLD = 200  # 요약 직전 대표 기사 본문 보완 기준 길이 (이 미만이면 원문 앞부분 읽기)
 JINA_ERROR_SNIPPET_LENGTH = 120  # 실패 시 로그에 남길 Jina 오류 응답의 최대 길이
 
@@ -993,6 +994,7 @@ def enrich_articles_with_body(
     legacy_ssl_sources: Optional[set[str]] = None,
     legacy_client: Optional[httpx.Client] = None,
     min_summary_length: int = MIN_CONTENT_LENGTH,
+    min_fetched_length: int = MIN_DIRECT_CONTENT_LENGTH,
 ) -> JinaFetchStats:
     """Article 리스트의 summary를 본문 앞부분으로 채운다 (직접 읽기 우선 + Jina 보조).
 
@@ -1064,9 +1066,10 @@ def enrich_articles_with_body(
             logger.debug(f"[본문] 영상·SNS URL 스킵: {title_short}")
             continue
 
-        # 기존 소개글이 이미 MIN_CONTENT_LENGTH 이상이면(예: 구글알리미 90자 미리보기),
-        # 새로 읽어온 본문이 기존보다 짧아지지 않도록 최소 길이 기준을 잡는다.
-        required_len = max(MIN_CONTENT_LENGTH, existing_len)
+        # 직접읽기·Jina 보완 결과는 최소 min_fetched_length(기본 100자) 이상이어야 성공으로 인정한다.
+        # (예: 가야일보 87자처럼 실질적 본문 부족이면 실패로 보고 Jina 보조 읽기를 시도한다.)
+        # 기존 소개글이 이미 더 길다면 새로 읽어온 본문이 기존보다 짧아지지 않도록 기준을 잡는다.
+        required_len = max(min_fetched_length, existing_len)
 
         stats.attempted += 1
         filled = False
@@ -1320,7 +1323,7 @@ def enrich_primary_articles_for_summary(
     for a in targets:
         if a.summary != before[id(a)]:
             a.body_fetched = True
-            if len((a.summary or "").strip()) >= MIN_CONTENT_LENGTH:
+            if len((a.summary or "").strip()) >= MIN_DIRECT_CONTENT_LENGTH:
                 a.low_content = False
 
     return stats

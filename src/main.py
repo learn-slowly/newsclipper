@@ -15,7 +15,7 @@ clipboard055 메인 파이프라인
 import asyncio
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import argparse
 
@@ -33,7 +33,7 @@ from src.scrape import (
     load_jina_alert_config,
     scrape_all,
 )
-from src.dedupe import deduplicate_similar, filter_seen
+from src.dedupe import deduplicate_similar, filter_seen, is_duplicate_of_sent_title
 from src.section_builder import (
     DEFAULT_MAX_ITEMS,
     DEFAULT_MAX_PER_SECTION,
@@ -42,9 +42,10 @@ from src.section_builder import (
     DEFAULT_SIGUN_MAX_PER_REGION,
     DEFAULT_SIGUN_MIN_PER_REGION,
     PHASE1_ACTIVE,
+    _is_same_issue,
     build_sections,
 )
-from src.storage import Storage
+from src.storage import DEFAULT_RECENT_SENT_HOURS, Storage
 from src.summarize import summarize_articles
 from src.telegram_push import (
     format_briefing,
@@ -104,6 +105,9 @@ SONNET_OUTPUT_COST_PER_TOKEN = 15.00 / 1_000_000
 # 일일 비용 경고 임계값
 DAILY_COST_WARNING = 1.5
 
+# 한국 표준시 (KST = UTC+9)
+KST = timezone(timedelta(hours=9))
+
 # 속보 실제 사건 예외 판정 전 제목에서 먼저 걷어낼 예정·전망 복합 표현
 # 예: "탄핵안 발의 예정"이 "탄핵안 발의" 예외에 잘못 걸리지 않게 방지한다.
 URGENT_PLANNED_PHRASES = (
@@ -112,6 +116,81 @@ URGENT_PLANNED_PHRASES = (
     "돌입 예정",
     "청구 예정",
 )
+
+
+def get_now_kst() -> datetime:
+    """현재 한국 시각(KST)을 반환한다."""
+    return datetime.now(KST)
+
+
+def is_alert_quiet_hour(now_kst: datetime, quiet_hours: dict | None) -> bool:
+    """현재 한국 시각(KST)이 속보 방해금지 시간대에 속하는지 판정한다.
+
+    Args:
+        now_kst: 기준 시각 (타임존이 있으면 KST로 변환, 없으면 KST로 간주)
+        quiet_hours: {"start": 22, "end": 7} 형태 설정. 없거나 start==end면 비활성화(False).
+
+    Returns:
+        방해금지 시간대이면 True (수집·분류·발송 생략)
+    """
+    if not quiet_hours or "start" not in quiet_hours or "end" not in quiet_hours:
+        return False
+    start = int(quiet_hours["start"])
+    end = int(quiet_hours["end"])
+    if start == end:
+        return False
+
+    kst_dt = now_kst.astimezone(KST) if now_kst.tzinfo is not None else now_kst
+    hour = kst_dt.hour
+    if start > end:
+        # 자정을 넘기는 야간 구간 (예: 22:00 ~ 06:59)
+        return hour >= start or hour < end
+    return start <= hour < end
+
+
+def _is_same_alert_topic(article: Article, sent_title: str) -> bool:
+    """속보 후보 기사가 이미 발송된 속보(또는 같은 회차 대표 속보)와 같은 사건·주제인지 판정한다."""
+    if is_duplicate_of_sent_title(article.title, sent_title):
+        return True
+    sent_stub = Article(title=sent_title, url="", source="")
+    return _is_same_issue(article, sent_stub)
+
+
+def filter_duplicate_urgent_articles(
+    urgent_articles: list[Article],
+    recent_alert_titles: list[str],
+) -> tuple[list[Article], list[Article]]:
+    """속보 후보 중 최근 48시간 이미 발송된 주제 및 같은 회차 내 중복 사건을 걸러낸다.
+
+    - 같은 회차 안에 같은 사건 후보가 여러 건 잡히면 중요도가 높고 요약이 충실한 대표 1건만 남긴다.
+    - 최근 발송된 속보 제목과 겹치거나 같은 회차 대표 기사와 같은 사건인 후보는 제외 목록으로 분리한다.
+
+    Returns:
+        (발송할 속보 목록, 중복으로 제외된 속보 목록)
+    """
+    if not urgent_articles:
+        return [], []
+
+    # 중요도 높고 요약이 충실한 기사부터 대표로 우선 채택 (동점은 원래 순서 유지)
+    ordered = sorted(
+        urgent_articles,
+        key=lambda a: (a.importance, len((a.summary or "").strip())),
+        reverse=True,
+    )
+
+    to_send: list[Article] = []
+    skipped_duplicates: list[Article] = []
+    seen_titles: list[str] = list(recent_alert_titles)
+
+    for article in ordered:
+        if any(_is_same_alert_topic(article, prev_title) for prev_title in seen_titles):
+            skipped_duplicates.append(article)
+            logger.info(f"중복 속보 제외: {article.title[:50]}")
+            continue
+        to_send.append(article)
+        seen_titles.append(article.title)
+
+    return to_send, skipped_duplicates
 
 
 def calculate_cost(
@@ -536,13 +615,24 @@ async def run_pipeline():
 
 
 async def run_alert_pipeline():
-    """속보 점검 파이프라인 (중요도 5점 즉시 발송)"""
+    """속보 점검 파이프라인 (중요도 4점 이상 긴급 사건 즉시 발송)"""
     setup_logger()
 
+    now_kst = get_now_kst()
     logger.info("=" * 50)
     logger.info("🚨 clipboard055 속보 점검 시작")
-    logger.info(f"⏰ {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    logger.info(f"⏰ {now_kst.strftime('%Y-%m-%d %H:%M:%S KST')}")
     logger.info("=" * 50)
+
+    # 심야 방해금지 시간대에는 수집·분류·발송을 모두 건너뛰어 알림 피로와 AI 비용을 줄인다.
+    settings = load_keywords()
+    quiet_hours = settings.get("alert_quiet_hours")
+    if is_alert_quiet_hour(now_kst, quiet_hours):
+        logger.info(
+            f"🌙 속보 심야 방해금지 시간대({quiet_hours['start']:02d}:00~{quiet_hours['end']:02d}:00 KST, "
+            f"현재 {now_kst.strftime('%H:%M')} KST) — 수집·분류·발송을 건너뜁니다"
+        )
+        return
 
     load_dotenv()
 
@@ -602,12 +692,12 @@ async def run_alert_pipeline():
         articles = apply_trusted_boost(articles, trusted_sources)
 
         # 속보 판정 (중요도 4점 이상 + 속보 긴급 키워드 포함, 사설·행사·단순 발언/전망·예방 복합 표현 제외)
-        settings = load_keywords()
         urgent_keywords = settings.get("urgent_keywords", [])
         urgent_exclude_phrases = settings.get("urgent_exclude_phrases", [])
         urgent_exclude_title_keywords = settings.get("urgent_exclude_title_keywords", [])
         urgent_soft_exclude_title_keywords = settings.get("urgent_soft_exclude_title_keywords", [])
         urgent_confirmed_event_keywords = settings.get("urgent_confirmed_event_keywords", [])
+        alert_dedupe_hours = int(settings.get("alert_dedupe_hours", DEFAULT_RECENT_SENT_HOURS))
         # 비속보 기사는 alert_seen에 미리 기록 (미발송 상태, 재분류 방지)
         non_urgent = [
             a for a in articles
@@ -627,7 +717,7 @@ async def run_alert_pipeline():
             )
 
         # 속보 대상 추출
-        urgent_articles = [
+        urgent_candidates = [
             a for a in articles
             if is_urgent_article(
                 a,
@@ -638,8 +728,26 @@ async def run_alert_pipeline():
                 confirmed_event_keywords=urgent_confirmed_event_keywords,
             )
         ]
-        if not urgent_articles:
+        if not urgent_candidates:
             logger.info("속보 대상 기사가 없습니다")
+            return
+
+        # 최근 48시간 이미 발송된 속보 주제 및 같은 회차 내 중복 사건 차단 (대표 1건만 발송)
+        recent_alert_titles = storage.get_recent_sent_alert_titles(hours=alert_dedupe_hours)
+        urgent_articles, duplicate_urgent = filter_duplicate_urgent_articles(
+            urgent_candidates, recent_alert_titles
+        )
+        for dup in duplicate_urgent:
+            storage.mark_alert_processed(
+                dup.url_hash, dup.url, dup.title, dup.importance, sent_alert=False
+            )
+        if duplicate_urgent:
+            logger.info(
+                f"🔁 중복 속보 {len(duplicate_urgent)}건 발송 제외 "
+                f"(최근 {alert_dedupe_hours}시간 발송·동일 회차 중복, alert_seen 미발송 기록)"
+            )
+        if not urgent_articles:
+            logger.info("중복 속보 제외 후 발송할 속보 기사가 없습니다")
             return
 
         # 이슈 맥락 부여

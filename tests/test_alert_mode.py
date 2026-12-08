@@ -2,7 +2,9 @@
 속보 모드 및 관련 포맷/Storage 함수 단위 테스트
 """
 
+import sqlite3
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from src.collect import Article
 from src.storage import Storage
@@ -73,14 +75,25 @@ def test_split_message_oversized_no_double_newline():
 from src.keyword_boost import load_keywords
 
 def test_urgent_keywords_configuration():
-    """config/keywords.yaml에 urgent_keywords와 속보 제외 규칙이 올바르게 정의되어 있는지 검증"""
+    """config/keywords.yaml에 urgent_keywords와 속보 제외·심야 방해금지 규칙이 올바르게 정의되어 있는지 검증"""
     settings = load_keywords()
     urgent = settings.get("urgent_keywords", [])
     exclude_phrases = settings.get("urgent_exclude_phrases", [])
     exclude_titles = settings.get("urgent_exclude_title_keywords", [])
+    quiet_hours = settings.get("alert_quiet_hours", {})
     assert isinstance(urgent, list)
     assert "중대재해" in urgent
-    assert "탄핵" in urgent
+    assert "탄핵" not in urgent
+    for kw in (
+        "탄핵안 발의",
+        "탄핵소추안 발의",
+        "탄핵안 가결",
+        "탄핵소추안 가결",
+        "탄핵 인용",
+        "탄핵 기각",
+    ):
+        assert kw in urgent
+    assert quiet_hours == {"start": 22, "end": 7}
     assert "중대재해예방" in exclude_phrases
     assert "중대재해 예방" in exclude_phrases
     for kw in ("기념식", "시상식", "표창", "예방교육", "안전교육", "캠페인", "수료식", "워크숍", "포럼", "세미나"):
@@ -89,11 +102,25 @@ def test_urgent_keywords_configuration():
         assert kw in exclude_titles
     soft_exclude = settings.get("urgent_soft_exclude_title_keywords", [])
     confirmed_events = settings.get("urgent_confirmed_event_keywords", [])
-    for kw in ("촉구", "규탄", "신중론", "전망", "입장 낼까", "발의 예정"):
+    for kw in (
+        "촉구",
+        "규탄",
+        "신중론",
+        "전망",
+        "입장 낼까",
+        "발의 예정",
+        "반기",
+        "반발",
+        "공동입장",
+        "확산",
+        "우려",
+        "반대 입장",
+        "집단행동",
+    ):
         assert kw in soft_exclude
     for kw in ("총파업 돌입", "산재 사망", "구속영장 청구", "구속영장 발부", "탄핵안 발의", "탄핵안 가결"):
         assert kw in confirmed_events
-from src.main import is_urgent_article
+from src.main import KST, filter_duplicate_urgent_articles, is_alert_quiet_hour, is_urgent_article
 
 
 def test_is_urgent_article_conditions():
@@ -205,6 +232,7 @@ def _patch_pipeline(monkeypatch, tmp_path, articles, send_fn):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test")
     monkeypatch.setenv("TELEGRAM_CHANNEL_ID", "test")
 
+    monkeypatch.setattr(main_module, "get_now_kst", lambda: datetime(2026, 12, 8, 14, 0, tzinfo=KST))
     monkeypatch.setattr(main_module, "load_feeds", lambda: [])
     monkeypatch.setattr(scrape_module, "load_scrape_config", lambda: [])
     monkeypatch.setattr(main_module, "collect_all", lambda hours=6: list(articles))
@@ -397,3 +425,170 @@ async def test_run_alert_pipeline_blocks_editorial_and_statement_false_alarms(mo
     assert statement.url_hash not in storage.get_seen_hashes()
     assert editorial.url_hash in storage.get_alert_seen_hashes()
     assert statement.url_hash in storage.get_alert_seen_hashes()
+
+
+def test_is_alert_quiet_hour_boundaries():
+    """심야 방해금지 시간대(22:00~06:59 KST)는 True, 주간(07:00~21:59 KST)은 False를 반환한다."""
+    quiet_cfg = {"start": 22, "end": 7}
+
+    for hour, minute in ((22, 0), (23, 59), (0, 4), (3, 4), (6, 59)):
+        dt = datetime(2026, 12, 8, hour, minute, tzinfo=KST)
+        assert is_alert_quiet_hour(dt, quiet_cfg) is True, f"심야 차단되어야 함: {hour:02d}:{minute:02d}"
+
+    for hour, minute in ((7, 0), (14, 0), (21, 59)):
+        dt = datetime(2026, 12, 8, hour, minute, tzinfo=KST)
+        assert is_alert_quiet_hour(dt, quiet_cfg) is False, f"주간 통과되어야 함: {hour:02d}:{minute:02d}"
+
+    # UTC 시각을 넘겨도 KST로 변환해 정확히 판정한다 (13:30 UTC == 22:30 KST → 심야)
+    assert is_alert_quiet_hour(datetime(2026, 12, 8, 13, 30, tzinfo=timezone.utc), quiet_cfg) is True
+    # 05:00 UTC == 14:00 KST → 주간
+    assert is_alert_quiet_hour(datetime(2026, 12, 8, 5, 0, tzinfo=timezone.utc), quiet_cfg) is False
+    # 설정이 없거나 start==end면 비활성화
+    assert is_alert_quiet_hour(datetime(2026, 12, 8, 3, 0, tzinfo=KST), None) is False
+    assert is_alert_quiet_hour(datetime(2026, 12, 8, 3, 0, tzinfo=KST), {"start": 0, "end": 0}) is False
+
+
+@pytest.mark.asyncio
+async def test_run_alert_pipeline_skips_during_quiet_hours_without_collecting_or_classifying(
+    monkeypatch, tmp_path
+):
+    """심야 방해금지 시간대(03:04 KST)에는 수집·분류·발송 없이 즉시 종료해 AI 비용을 아낀다."""
+    called = []
+    art = _urgent_article("https://example.com/night-urgent")
+    _patch_pipeline(monkeypatch, tmp_path, [art], _send_true)
+    monkeypatch.setattr(main_module, "load_keywords", load_keywords)
+    monkeypatch.setattr(main_module, "get_now_kst", lambda: datetime(2026, 12, 8, 3, 4, tzinfo=KST))
+    monkeypatch.setattr(main_module, "collect_all", lambda **kwargs: (called.append("collect"), [art])[1])
+    monkeypatch.setattr(main_module, "scrape_all", lambda **kwargs: (called.append("scrape"), [])[1])
+    monkeypatch.setattr(
+        main_module, "classify_articles", lambda a, k: (called.append("classify"), (a, 0, 0))[1]
+    )
+
+    async def spy_send(*args, **kwargs):
+        called.append("send")
+        return True
+
+    monkeypatch.setattr(main_module, "send_telegram", spy_send)
+    await run_alert_pipeline()
+
+    assert called == []
+
+
+def test_is_urgent_article_blocks_impeachment_reactions_and_allows_real_events_1208():
+    """법원·정치권 탄핵 반발·공동입장 기사는 제외하고, 탄핵안 발의/가결·중대재해 사망·총파업 돌입은 통과한다."""
+    settings = load_keywords()
+    kwargs = dict(
+        urgent_keywords=settings["urgent_keywords"],
+        exclude_phrases=settings["urgent_exclude_phrases"],
+        exclude_title_keywords=settings["urgent_exclude_title_keywords"],
+        soft_exclude_title_keywords=settings["urgent_soft_exclude_title_keywords"],
+        confirmed_event_keywords=settings["urgent_confirmed_event_keywords"],
+    )
+
+    reactions = [
+        Article(title="‘조희대 탄핵’ 반기, 전국 확산", url="r_blk1", source="경향신문", importance=4),
+        Article(
+            title="曺 탄핵에 판사들 공동입장…'우려'서 '단호히 반대'로 수위 높여",
+            url="r_blk2",
+            source="한겨레",
+            importance=4,
+        ),
+        Article(
+            title="‘조희대 탄핵’ 반기, 전국 확산",
+            url="r_blk3",
+            source="경향신문",
+            summary="야당의 탄핵안 발의 움직임에 법원 내부 반발이 커지고 있다.",
+            importance=5,
+        ),
+    ]
+    for art in reactions:
+        assert is_urgent_article(art, **kwargs) is False, f"제외되어야 함: {art.title}"
+
+    real_events = [
+        Article(title="국회, 조희대 대법원장 탄핵안 발의", url="r_ok1", source="한겨레", importance=5),
+        Article(title="국회 본회의, 대법원장 탄핵안 가결", url="r_ok2", source="경향신문", importance=5),
+        Article(title="창원 공장서 중대재해 사망 사고 발생", url="r_ok3", source="경남도민일보", importance=5),
+        Article(title="철도노조 오늘 총파업 돌입", url="r_ok4", source="매일노동뉴스", importance=5),
+    ]
+    for art in real_events:
+        assert is_urgent_article(art, **kwargs) is True, f"통과되어야 함: {art.title}"
+
+
+@pytest.mark.asyncio
+async def test_run_alert_pipeline_blocks_48h_duplicate_topic_and_keeps_one_per_event(
+    monkeypatch, tmp_path
+):
+    """최근 48시간 이미 발송한 속보와 같은 사건은 재발송하지 않고, 같은 회차 중복 후보도 대표 1건만 발송한다."""
+    dup_of_recent = Article(
+        title="조희대 대법원장 탄핵소추안 발의…사법부 긴장",
+        url="https://example.com/dup-recent",
+        source="경향신문",
+        importance=4,
+        classified_ok=True,
+    )
+    strike_best = Article(
+        title="철도노조 오늘 총파업 돌입…전국 열차 감축 운행",
+        url="https://example.com/strike-best",
+        source="매일노동뉴스",
+        summary="철도노조가 임금·안전 대책을 요구하며 오늘 오전 9시부터 총파업에 돌입했다. " * 3,
+        importance=5,
+        classified_ok=True,
+    )
+    strike_dup = Article(
+        title="전국철도노조 총파업 돌입…정부 대책 촉구",
+        url="https://example.com/strike-dup",
+        source="한겨레",
+        summary="짧은 요약",
+        importance=4,
+        classified_ok=True,
+    )
+
+    sent_batches: list[list[str]] = []
+
+    async def spy_send(*args, **kwargs):
+        return True
+
+    storage = _patch_pipeline(
+        monkeypatch, tmp_path, [dup_of_recent, strike_dup, strike_best], spy_send
+    )
+    # 12시간 전 이미 발송된 속보 기록
+    storage.mark_alert_processed(
+        "prev_sent_hash",
+        "https://example.com/prev-impeachment",
+        "국회, 조희대 대법원장 탄핵안 발의…여야 충돌",
+        importance=5,
+        sent_alert=True,
+    )
+    monkeypatch.setattr(main_module, "load_keywords", load_keywords)
+    monkeypatch.setattr(
+        main_module,
+        "format_alert_message",
+        lambda arts: (sent_batches.append([a.title for a in arts]), "alert")[1],
+    )
+
+    await run_alert_pipeline()
+
+    # 탄핵 중복은 차단되고, 총파업 2건 중 대표 1건(strike_best)만 발송된다
+    assert sent_batches == [[strike_best.title]]
+    assert strike_best.url_hash in storage.get_seen_hashes()
+    assert dup_of_recent.url_hash not in storage.get_seen_hashes()
+    assert strike_dup.url_hash not in storage.get_seen_hashes()
+
+    # 중복 제외된 2건 모두 alert_seen에 sent_alert=0으로 기록돼 재분류·재발송을 막는다
+    with sqlite3.connect(storage.db_path) as conn:
+        rows = dict(conn.execute("SELECT url_hash, sent_alert FROM alert_seen").fetchall())
+    assert rows[strike_best.url_hash] == 1
+    assert rows[dup_of_recent.url_hash] == 0
+    assert rows[strike_dup.url_hash] == 0
+
+
+def test_filter_duplicate_urgent_articles_keeps_distinct_incidents():
+    """서로 다른 지역·사건의 속보는 중복으로 오판하지 않고 모두 유지한다."""
+    a1 = Article(title="창원 공장서 중대재해 사망 사고", url="u1", source="도민일보", importance=5)
+    a2 = Article(title="거제 조선소 중대재해 사망 사고", url="u2", source="거제신문", importance=5)
+    to_send, skipped = filter_duplicate_urgent_articles(
+        [a1, a2],
+        recent_alert_titles=["철도노조 오늘 총파업 돌입"],
+    )
+    assert [a.url for a in to_send] == ["u1", "u2"]
+    assert skipped == []

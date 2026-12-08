@@ -719,3 +719,99 @@ def test_방송원고_추출된_KBS경남_영상은_본문충분_기사로_인�
     assert len(sections) == 1
     assert len(sections[0].groups) == 1
     assert sections[0].groups[0].primary.source == "KBS경남"
+
+
+def test_비교용_정규화는_한글단위숫자_금액쉼표_별표기호를_정리한다():
+    """7천8백억·7,866억·7866억 원 및 가운뎃점 대용 * 기호가 일관되게 정규화된다."""
+    assert (
+        normalize_title_for_comparison('경남도의회 "법정*의무경비 7천8백억원 미편성"')
+        == "경남도의회 법정 의무경비 7800억원 미편성"
+    )
+    assert (
+        normalize_title_for_comparison("필수경비 7,866억 원 미편성…경남도의회 질타")
+        == "필수경비 7866억원 미편성 경남도의회 질타"
+    )
+
+
+def test_12월8일_회차내_같은사건_7개_사례가_각각_한묶음으로_통합된다():
+    """12/7~12/8 중복 발송된 7개 사건은 한 회차 안에서 각각 1묶음으로 통합된다."""
+    cases = [
+        (
+            "regional_politics",
+            [
+                "필수경비 7866억 원 미편성…경남도의회 ‘돌려막기 예산’ 질타",
+                '경남도의회 "법정*의무경비 7천8백억원 미편성"',
+                "“경남도, 돌려막기식 예산 편성… 재정 부담·사업 차질 우려”",
+                "경남도의회, 내년 예산안 의무경비 부족 문제 집중 추궁 - 재경일보",
+            ],
+        ),
+        (
+            "regional_politics",
+            [
+                "사천공항, 국제공항으로 승격 할려나?",
+                "사천공항 ‘제7차 공항 개발 종합계획’ 반영… 국제공항 기능 갖춘다",
+                "사천공항 세관·출입국 시설 설치…‘지방공항 살리기’ 시동",
+            ],
+        ),
+        (
+            "welfare_care",
+            [
+                '경남도, 병원선 법적 지위 확보 개정안 추진…"의료 취약지 지원 강화"',
+                "50년 섬 진료했지만 의료기관 아니다…경남도 공동 대응",
+                "경남도 ‘병원선’ 운영, 전남광주·충남과 협의체 구성",
+            ],
+        ),
+        (
+            "labor",
+            [
+                "12월 8일부터 지방노동감독 본격 시행 “경남도가 노동권·현장 안전 직접 챙기겠습니다”",
+                "내일부터 지방노동감독관 활동…서울 등 5개 지역서 332곳 감독 - 한겨레",
+                "지방노동감독제, 경남서 첫발… 관리 사각지대 해소 기대",
+            ],
+        ),
+        (
+            "regional_politics",
+            [
+                "나동연 양산시장 사법리스크 해소, 민선 9기 시정 '박차'",
+                "'선거법 무혐의’ 나동연 양산시장 “경제회복·시민통합 매진”",
+            ],
+        ),
+        (
+            "labor",
+            [
+                "경남도·창원시·진보당, 경남은행·부산은행 합병 반대…지역금융 독립성 보장 촉구",
+                "경남도, BNK 은행 통합 검토에 '사회적 약속' 꺼냈다…금고 맡긴 지자체 2곳 한목소리",
+            ],
+        ),
+        (
+            "regional_politics",
+            [
+                "구단 쇄신·성적 부진 때마다 감독만 교체하는 경남FC",
+                "“경남FC 개혁 방안 마련해 이달 공개하라”",
+            ],
+        ),
+    ]
+
+    for category, titles in cases:
+        articles = [_article(t, category, 5, "gyeongnam") for t in titles]
+        sections = build_sections(articles, active_sections=PHASE1_ACTIVE, min_importance=4, max_items=None)
+        total_groups = sum(len(s.groups) for s in sections)
+        assert total_groups == 1, f"1묶음으로 통합되어야 함: {titles}"
+
+
+def test_오병합_방지_경남은행_개인정보보호_캠페인과_BNK_통합_검토는_분리된다():
+    """같은 기관(경남은행)이라도 개인정보보호 캠페인과 BNK 은행 통합 검토는 절대 묶이지 않는다."""
+    articles = [
+        _article("경남은행, 전 임직원 대상 개인정보보호 실천 캠페인", "labor", 4, "gyeongnam"),
+        _article(
+            "경남도, BNK 은행 통합 검토에 '사회적 약속' 꺼냈다…금고 맡긴 지자체 2곳 한목소리",
+            "labor",
+            5,
+            "gyeongnam",
+        ),
+        _article("경남도의회 교육위, 내년 교육청 예산안 심사", "regional_politics", 4, "gyeongnam"),
+        _article("경남도의회 건설소방위, 내년 교통건설국 예산안 심사", "regional_politics", 4, "gyeongnam"),
+    ]
+    sections = build_sections(articles, active_sections=PHASE1_ACTIVE, min_importance=4, max_items=None)
+    total_groups = sum(len(s.groups) for s in sections)
+    assert total_groups == len(articles)

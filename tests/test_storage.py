@@ -210,3 +210,36 @@ def test_get_recent_sent_titles_only_returns_sent_within_hours():
 
         titles = storage.get_recent_sent_titles(hours=48)
         assert titles == ["최근 발송 기사"]
+
+
+def test_get_recent_sent_alert_titles_only_returns_sent_within_hours():
+    """최근 N시간 이내 sent_alert=1로 실제 발송된 속보 제목만 반환한다"""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = Path(tmpdir) / "test_recent_alerts.db"
+        storage = Storage(db_path)
+
+        now = datetime.now()
+        within_48h = (now - timedelta(hours=6)).isoformat()
+        older_72h = (now - timedelta(hours=72)).isoformat()
+
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            """INSERT INTO alert_seen (url_hash, url, title, importance, sent_alert, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            ("a1", "https://example.com/a1", "최근 발송 속보", 5, 1, within_48h),
+        )
+        conn.execute(
+            """INSERT INTO alert_seen (url_hash, url, title, importance, sent_alert, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            ("a2", "https://example.com/a2", "최근 미발송 기사", 4, 0, within_48h),
+        )
+        conn.execute(
+            """INSERT INTO alert_seen (url_hash, url, title, importance, sent_alert, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            ("a3", "https://example.com/a3", "72시간 전 발송 속보", 5, 1, older_72h),
+        )
+        conn.commit()
+        conn.close()
+
+        titles = storage.get_recent_sent_alert_titles(hours=48)
+        assert titles == ["최근 발송 속보"]

@@ -249,3 +249,39 @@ def test_분류_프롬프트에_건강칼럼_3점이하_및_주요노조_전면�
     assert "단식농성 돌입" in prompt
     assert "근로복지공단" in prompt
     prompt.format(title="t", summary="s", source="src")
+
+
+def test_의전성_명예조합원_위촉식과_포토뉴스는_가산_제외된다():
+    """명예조합원 가입·위촉식·감사패·[포토뉴스]는 '노조'·지역명이 있어도 가산되지 않는다."""
+    articles = [
+        _article("강기윤 창원시장, 공무원노조 명예조합원 가입", 4, "gyeongnam", summary="창원 노조 가입"),
+        _article("[포토뉴스] 창원시 청년 정책 간담회 현장", 4, "gyeongnam", summary="창원 청년"),
+        _article("양산시 노인 돌봄 위원 위촉식 개최", 3, "gyeongnam", summary="양산 돌봄"),
+        _article("김해시 노동 유공자 감사패 전달", 3, "gyeongnam", summary="김해 노동"),
+    ]
+    before = [a.importance for a in articles]
+    apply_keyword_boost(articles)
+    assert [a.importance for a in articles] == before
+
+
+def test_사설_칼럼_기고는_가산이_붙어도_최대_4점을_넘지_않는다():
+    """사설·칼럼·기고·[촉석루]·[세상을 보며]는 3→4점 가산은 허용하되 5점으로는 올리지 않는다."""
+    from_four = [
+        _article("[사설] 경남도의회 내년 예산안 심사 철저해야", 4, "gyeongnam"),
+        _article("[기고] 창원 제조업 노동자 안전 대책 시급하다", 4, "gyeongnam"),
+        _article("[칼럼] 경남 기후위기 대응과 재생에너지 전환", 4, "gyeongnam"),
+        _article("[촉석루] 진주 지역 정치의 새 과제", 4, "gyeongnam"),
+        _article("[세상을 보며] 경남 청년 주거 복지 해법", 4, "gyeongnam"),
+    ]
+    apply_keyword_boost(from_four)
+    assert [a.importance for a in from_four] == [4, 4, 4, 4, 4]
+
+    # 3점짜리 사설에 교차매칭(+1) + 의회일정(+1)이 겹쳐도 5점이 아닌 4점 상한에 머문다
+    editorial_three = _article("[사설] 경남도의회 2027년 예산안 심사 돌입", 3, "gyeongnam")
+    apply_keyword_boost([editorial_three])
+    assert editorial_three.importance == 4
+
+    # 일반 스트레이트 보도는 기존대로 5점 가산이 정상 작동한다
+    straight_news = _article("경남도의회, 내년 예산안 심사 돌입", 4, "gyeongnam")
+    apply_keyword_boost([straight_news])
+    assert straight_news.importance == 5
