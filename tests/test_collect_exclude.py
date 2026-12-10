@@ -697,3 +697,50 @@ def test_collect_from_untrusted_feed_excludes_print_reply_broken_title_and_dosya
         "경남 조선업 하청 노동자 처우 개선 논의",
         "경남도의회 내년도 복지 예산 심사 착수",
     ]
+
+
+def test_pdf_newspaper_urls_excluded_case_insensitively():
+    """지면 PDF 주소(신아일보 check.php, 동방일보 .pdf 등)를 구글알리미 중계 URL 포함 대소문자 무관하게 차단한다."""
+    rules = load_collect_exclude_rules()
+    patterns = rules.get("url_path_patterns", [])
+    assert "/pdf/" in patterns
+    assert ".pdf" in patterns
+    assert "pdf/php/check.php" in patterns
+
+    blocked_urls = [
+        # 12/8 실제 오발송 신아일보 지면 PDF 구글알리미 중계 주소
+        _google_redirect("https://www.shinailbo.co.kr/pdf/php/check.php?file=20261208_12.pdf&idxno=12345"),
+        # 대문자 경로 변형
+        _google_redirect("https://www.shinailbo.co.kr/PDF/PHP/CHECK.PHP?file=20261208.PDF"),
+        # 동방일보 지면 PDF (/pdf/ 경로 및 쿼리 붙은 대문자 .PDF)
+        _google_redirect("https://www.dongbangilbo.co.kr/pdf/20261208/page04.pdf"),
+        _google_redirect("https://www.dongbangilbo.co.kr/upload/20261208_paper.PDF?download=1"),
+    ]
+    for url in blocked_urls:
+        reason = get_collect_exclude_reason(url, "경남 산청군 농어촌 기본소득 추진 - 신아일보", rules)
+        assert reason is not None, f"지면 PDF 주소가 차단되어야 함: {url}"
+
+    # 정상 신아일보 기사 및 경로에 'pdf' 단어가 들어간 일반 기사는 오탐 없이 통과한다
+    normal_urls = [
+        _google_redirect("https://www.shinailbo.co.kr/news/articleView.html?idxno=1987654"),
+        _google_redirect("https://www.dongbangilbo.co.kr/news/articleView.html?idxno=55555"),
+        _google_redirect("https://www.example.com/news/pdf-report-summary"),
+    ]
+    for url in normal_urls:
+        assert get_collect_exclude_reason(url, "경남 노동계 기자회견", rules) is None
+
+    # collect_from_feed 종단 검증
+    normal_link = _google_redirect("https://www.shinailbo.co.kr/news/articleView.html?idxno=1987654")
+    content = _rss_with_links([
+        ("경남 산단 노동자 안전대책 촉구", normal_link),
+        ("신아일보 지면 PDF 오발송 사례", blocked_urls[0]),
+        ("동방일보 지면 PDF 사례", blocked_urls[3]),
+    ])
+    feed = {
+        "name": "구글알리미-경남노동",
+        "url": "https://www.google.com/alerts/feeds/test",
+        "scope": "gyeongnam",
+        "trusted": False,
+    }
+    articles = _collect(feed, content)
+    assert [a.title for a in articles] == ["경남 산단 노동자 안전대책 촉구"]

@@ -586,7 +586,7 @@ collect_exclude:
     - career.co.kr
     # 해외 자동 복사 사이트 (2026-12-07 추가 — 옛날 기사가 복사돼 고득점으로 오발송되는 것 차단)
     - dosyahaber.com
-  # 기사가 아닌 목록·태그·인쇄·댓글 페이지 및 기관 채용 게시판 URL 경로 패턴 (대소문자 구분 없이 경로에 포함되면 제외)
+  # 기사가 아닌 목록·태그·인쇄·댓글·지면 PDF 페이지 및 기관 채용 게시판 URL 경로 패턴 (대소문자 구분 없이 경로에 포함되면 제외)
   url_path_patterns:
     - /tag/
     - /tags/
@@ -597,6 +597,10 @@ collect_exclude:
     - /works/user/recruitment/
     - /article/print/
     - replyView
+    # 지면 PDF 오발송 차단 (2026-12-09 추가 — 신아일보·동방일보 지면 PDF가 타 기사 미리보기로 요약되는 문제 방지)
+    - /pdf/
+    - ".pdf"
+    - pdf/php/check.php
   # 비신뢰 수집처에서 이 글자 수 미만인 비정상 짧은 제목(매체명 단독 목록 페이지 등) 제외
   min_title_length: 5
   # 비신뢰 수집처(trusted: false)에서 매체 소개 문구 등으로 깨진 제목 차단 (2026-12-07 추가)
