@@ -9,7 +9,12 @@ from unittest.mock import MagicMock
 
 import httpx
 
-from src.classify import PROMPT_PATH, classify_article
+from src.classify import (
+    LOW_CONTENT_GUARD,
+    PROMPT_PATH,
+    build_classify_messages,
+    classify_article,
+)
 from src.collect import Article
 
 
@@ -147,9 +152,12 @@ def test_분류_프롬프트에_정의당_핵심발언_논평_4점_기준이_있
     assert "정당 노선·진로·연대 논의" in prompt
     assert "주요 정책·예산 논평" in prompt
     assert "4점으로 분류한다" in prompt
-    # 프롬프트 템플릿 포맷팅(중괄호 이스케이프)이 깨지지 않아야 한다
-    formatted = prompt.format(title="정의당 당대표 인터뷰", summary="요약", source="테스트")
-    assert "정의당 당대표 인터뷰" in formatted
+    messages = build_classify_messages(
+        Article(title="정의당 당대표 인터뷰", url="http://x/1", source="테스트", summary="요약"),
+        prompt,
+    )
+    assert [m["role"] for m in messages] == ["system", "user"]
+    assert "정의당 당대표 인터뷰" in messages[1]["content"]
 
 
 def test_분류_프롬프트에_양산_대량생산_구분_규칙이_있다():
@@ -157,8 +165,11 @@ def test_분류_프롬프트에_양산_대량생산_구분_규칙이_있다():
     prompt = PROMPT_PATH.read_text(encoding="utf-8")
     assert "대량 생산(量産" in prompt
     assert "scope=gyeongnam으로 분류하지 말고 national로 처리한다" in prompt
-    formatted = prompt.format(title="HBM4 양산 돌입", summary="반도체 양산", source="테스트")
-    assert "HBM4 양산 돌입" in formatted
+    messages = build_classify_messages(
+        Article(title="HBM4 양산 돌입", url="http://x/2", source="테스트", summary="반도체 양산"),
+        prompt,
+    )
+    assert "HBM4 양산 돌입" in messages[1]["content"]
 
 
 def test_분류_프롬프트에_일반_채용공고_1_2점_기준이_있다():
@@ -179,9 +190,71 @@ def test_분류_프롬프트에_부산울산단독_의전포토_사설상한_짧
     assert "최대 4점" in prompt
     assert "5점 금지" in prompt
     assert "100자 미만" in prompt
-    formatted = prompt.format(
-        title="부산시의회 청년예산 삭감",
-        summary="짧은 요약",
-        source="가야일보",
+    messages = build_classify_messages(
+        Article(title="부산시의회 청년예산 삭감", url="http://x/3", source="가야일보", summary="짧은 요약"),
+        prompt,
     )
-    assert "부산시의회 청년예산 삭감" in formatted
+    assert "부산시의회 청년예산 삭감" in messages[1]["content"]
+
+
+def test_기본_분류_요청은_system과_user를_분리해_캐싱_접두사를_고정한다():
+    """기본 classify.txt는 고정 지침을 system, 기사별 제목·요약·출처를 user 메시지로 분리한다."""
+    prompt = PROMPT_PATH.read_text(encoding="utf-8")
+    assert "{title}" not in prompt
+    assert "{summary}" not in prompt
+    assert "{source}" not in prompt
+    assert "{{" not in prompt
+    assert '{"category": "...", "importance": N, "scope": "...", "response_needed": "..."}' in prompt
+
+    client = _make_client(
+        text='{"category":"labor","importance":4,"scope":"gyeongnam","response_needed":"high"}'
+    )
+    art1 = Article(
+        title="창원 공장 노동자 파업 돌입",
+        url="http://example.com/a1",
+        source="경남도민일보",
+        summary=_LONG_SUMMARY,
+    )
+    art2 = Article(
+        title="짧은 제목",
+        url="http://example.com/a2",
+        source="한겨레",
+        summary="",
+    )
+
+    classify_article(art1, client)
+    body1 = client.post.call_args.kwargs["json"]
+    classify_article(art2, client)
+    body2 = client.post.call_args.kwargs["json"]
+
+    # 두 요청 모두 system + user 2개 메시지로 전송되며, system 접두사가 완전히 동일하다
+    assert [m["role"] for m in body1["messages"]] == ["system", "user"]
+    assert [m["role"] for m in body2["messages"]] == ["system", "user"]
+    assert body1["messages"][0]["content"] == body2["messages"][0]["content"]
+    assert "창원 공장 노동자 파업 돌입" not in body1["messages"][0]["content"]
+    assert "제목: 창원 공장 노동자 파업 돌입" in body1["messages"][1]["content"]
+    assert "출처: 경남도민일보" in body1["messages"][1]["content"]
+    assert LOW_CONTENT_GUARD not in body1["messages"][1]["content"]
+
+    # 본문 미확인 기사는 LOW_CONTENT_GUARD가 system이 아닌 user 메시지에만 붙는다
+    assert art2.low_content is True
+    assert LOW_CONTENT_GUARD not in body2["messages"][0]["content"]
+    assert body2["messages"][1]["content"].startswith(LOW_CONTENT_GUARD)
+    assert "제목: 짧은 제목" in body2["messages"][1]["content"]
+    assert "요약: (요약 없음)" in body2["messages"][1]["content"]
+
+
+def test_커스텀_템플릿_호환성_유지():
+    """테스트 등에서 {title} 자리표시자가 있는 커스텀 템플릿을 넘겨도 기존처럼 안전하게 동작한다."""
+    client = _make_client(
+        text='{"category":"justice_party","importance":4,"scope":"gyeongnam","response_needed":"none"}'
+    )
+    short_article = Article(title="정의당 논평", url="http://example.com/s", source="테스트", summary="")
+    result = classify_article(short_article, client, _TEMPLATE)
+
+    assert result["classified_ok"] is True
+    sent_messages = client.post.call_args.kwargs["json"]["messages"]
+    assert len(sent_messages) == 1
+    assert sent_messages[0]["role"] == "user"
+    assert sent_messages[0]["content"].startswith(LOW_CONTENT_GUARD)
+    assert "제목:정의당 논평" in sent_messages[0]["content"]

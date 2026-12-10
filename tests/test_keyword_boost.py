@@ -149,8 +149,8 @@ def test_분류_프롬프트에_기부_봉사_기준이_있다():
     assert "기부·봉사·나눔" in prompt
     assert "2점 이하" in prompt
     assert "정책·예산·노동 쟁점" in prompt
-    # 프롬프트는 str.format으로 채우므로 새 문구가 중괄호를 깨지 않아야 한다
-    prompt.format(title="t", summary="s", source="src")
+    # 고정 system 프롬프트에 기사별 자리표시자가 섞이지 않아야 한다
+    assert "{title}" not in prompt
 
 
 def test_유튜브_SNS_홍보_매매_맛집은_가산_제외하고_실질_지역뉴스는_유지():
@@ -185,7 +185,7 @@ def test_분류_프롬프트에_타정당_정의당언급_및_유튜브SNS_내�
     assert "다른 정당" in prompt
     assert "유튜브·SNS" in prompt
     assert "실질적 지역 현안" in prompt
-    prompt.format(title="t", summary="s", source="src")
+    assert "{title}" not in prompt
 
 
 def test_행사_시상_표창_예방교육_보도자료는_가산_제외하고_실제_사고_쟁점은_보호():
@@ -219,7 +219,7 @@ def test_분류_프롬프트에_중대재해_4점이상_및_행사성_3점이하
     assert "4점 이상" in prompt
     assert "행사성 보도자료" in prompt
     assert "3점 이하" in prompt
-    prompt.format(title="t", summary="s", source="src")
+    assert "{title}" not in prompt
 
 
 def test_일반_건강_생활상식_칼럼은_가산_제외된다():
@@ -248,7 +248,7 @@ def test_분류_프롬프트에_건강칼럼_3점이하_및_주요노조_전면�
     assert "총파업 예고" in prompt
     assert "단식농성 돌입" in prompt
     assert "근로복지공단" in prompt
-    prompt.format(title="t", summary="s", source="src")
+    assert "{title}" not in prompt
 
 
 def test_의전성_명예조합원_위촉식과_포토뉴스는_가산_제외된다():

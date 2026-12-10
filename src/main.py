@@ -205,7 +205,7 @@ def calculate_cost(
     )
 
 
-def is_urgent_article(
+def matches_urgent_keywords(
     article: Article,
     urgent_keywords: list[str],
     exclude_phrases: list[str] | None = None,
@@ -213,18 +213,15 @@ def is_urgent_article(
     soft_exclude_title_keywords: list[str] | None = None,
     confirmed_event_keywords: list[str] | None = None,
 ) -> bool:
-    """속보 대상 기사인지 판정한다.
+    """중요도 점수와 무관하게 기사가 속보 텍스트 조건을 만족하는지 검사한다.
 
-    - 중요도 4점 이상이어야 한다.
     - 제목에 행사·시상·교육·사설·칼럼·신문 요약 키워드(exclude_title_keywords)가 있으면 무조건 제외한다.
     - 제목에 단순 발언·촉구·전망 키워드(soft_exclude_title_keywords)가 있으면 제외한다.
       단, 제목에 실제 긴급 사건 발생 표현(confirmed_event_keywords: 총파업 돌입, 산재 사망,
       구속영장 청구/발부, 탄핵안 발의/가결 등 — '발의 예정' 등 예정 표현 제외)이 함께 있으면 예외로 허용한다.
     - 제목+요약에서 예방·교육 복합 표현(exclude_phrases)을 먼저 걷어낸 뒤
-      속보 긴급 키워드(urgent_keywords)가 남아 있어야 속보로 판정한다.
+      속보 긴급 키워드(urgent_keywords)가 남아 있어야 후보로 인정한다.
     """
-    if article.importance < 4:
-        return False
     if not urgent_keywords:
         return False
     title = article.title or ""
@@ -246,6 +243,33 @@ def is_urgent_article(
             if phrase:
                 text = text.replace(phrase, " ")
     return any(kw in text for kw in urgent_keywords)
+
+
+def is_urgent_article(
+    article: Article,
+    urgent_keywords: list[str],
+    exclude_phrases: list[str] | None = None,
+    exclude_title_keywords: list[str] | None = None,
+    soft_exclude_title_keywords: list[str] | None = None,
+    confirmed_event_keywords: list[str] | None = None,
+    *,
+    check_importance: bool = True,
+) -> bool:
+    """속보 대상 기사인지 판정한다.
+
+    - check_importance=True(기본값)이면 중요도 4점 이상이어야 한다.
+    - 텍스트 조건 판정은 matches_urgent_keywords()와 동일 규칙을 사용한다.
+    """
+    if check_importance and article.importance < 4:
+        return False
+    return matches_urgent_keywords(
+        article,
+        urgent_keywords,
+        exclude_phrases=exclude_phrases,
+        exclude_title_keywords=exclude_title_keywords,
+        soft_exclude_title_keywords=soft_exclude_title_keywords,
+        confirmed_event_keywords=confirmed_event_keywords,
+    )
 
 
 # ── 분류 전멸 감지 ────────────────────────────────
@@ -686,21 +710,53 @@ async def run_alert_pipeline():
             logger.info("키워드 필터 후 기사가 없습니다")
             return
 
-        # 분류 (Luna)
-        articles, classify_in, classify_out = classify_articles(articles, openai_key)
-        articles = apply_keyword_boost(articles)
-        articles = apply_trusted_boost(articles, trusted_sources)
-
-        # 속보 판정 (중요도 4점 이상 + 속보 긴급 키워드 포함, 사설·행사·단순 발언/전망·예방 복합 표현 제외)
+        # 속보 텍스트 선필터링 — AI 분류 전에 속보 키워드 조건을 만족하는 후보만 추려 비용을 아낀다.
+        # 비후보 기사는 AI 분류 없이 alert_seen에만 기록하고(seen에는 넣지 않아 정기 브리핑에 영향 없음) 건너뛴다.
         urgent_keywords = settings.get("urgent_keywords", [])
         urgent_exclude_phrases = settings.get("urgent_exclude_phrases", [])
         urgent_exclude_title_keywords = settings.get("urgent_exclude_title_keywords", [])
         urgent_soft_exclude_title_keywords = settings.get("urgent_soft_exclude_title_keywords", [])
         urgent_confirmed_event_keywords = settings.get("urgent_confirmed_event_keywords", [])
         alert_dedupe_hours = int(settings.get("alert_dedupe_hours", DEFAULT_RECENT_SENT_HOURS))
-        # 비속보 기사는 alert_seen에 미리 기록 (미발송 상태, 재분류 방지)
+
+        keyword_candidates: list[Article] = []
+        non_candidates: list[Article] = []
+        for article in articles:
+            if matches_urgent_keywords(
+                article,
+                urgent_keywords,
+                exclude_phrases=urgent_exclude_phrases,
+                exclude_title_keywords=urgent_exclude_title_keywords,
+                soft_exclude_title_keywords=urgent_soft_exclude_title_keywords,
+                confirmed_event_keywords=urgent_confirmed_event_keywords,
+            ):
+                keyword_candidates.append(article)
+            else:
+                non_candidates.append(article)
+
+        for article in non_candidates:
+            storage.mark_alert_processed(
+                article.url_hash, article.url, article.title, importance=0, sent_alert=False
+            )
+
+        logger.info(
+            f"속보 키워드 선필터링: {len(articles)}건 중 후보 {len(keyword_candidates)}건 "
+            f"(비후보 {len(non_candidates)}건 AI 분류 생략)"
+        )
+        if not keyword_candidates:
+            logger.info("속보 후보 기사가 없어 AI 분류 없이 종료합니다")
+            return
+
+        # 후보 기사만 AI 분류 (Luna) → 키워드·신뢰 매체 가산 → 중요도 4점 이상 최종 판정
+        keyword_candidates, classify_in, classify_out = classify_articles(
+            keyword_candidates, openai_key
+        )
+        keyword_candidates = apply_keyword_boost(keyword_candidates)
+        keyword_candidates = apply_trusted_boost(keyword_candidates, trusted_sources)
+
+        # 중요도 4점 미만 등으로 탈락한 후보도 alert_seen에 기록 (미발송 상태, 재분류 방지)
         non_urgent = [
-            a for a in articles
+            a for a in keyword_candidates
             if a.classified_ok
             and not is_urgent_article(
                 a,
@@ -716,9 +772,9 @@ async def run_alert_pipeline():
                 article.url_hash, article.url, article.title, article.importance, sent_alert=False
             )
 
-        # 속보 대상 추출
+        # 최종 속보 대상 추출 (중요도 4점 이상 포함)
         urgent_candidates = [
-            a for a in articles
+            a for a in keyword_candidates
             if is_urgent_article(
                 a,
                 urgent_keywords,

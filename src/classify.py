@@ -32,6 +32,9 @@ OPENAI_BASE_URL = "https://api.openai.com"
 # 응답은 JSON 한 줄이지만 모델 내부 추론 토큰 여유분을 포함해 넉넉히 잡는다
 MAX_COMPLETION_TOKENS = 2000
 
+# 기사별 user 메시지 형식 (고정 지침은 system 메시지로 분리해 OpenAI 자동 프롬프트 캐싱 활용)
+USER_PROMPT_TEMPLATE = "제목: {title}\n요약: {summary}\n출처: {source}"
+
 # 분류 프롬프트 파일 경로
 PROMPT_PATH = Path(__file__).parent / "prompts" / "classify.txt"
 
@@ -70,6 +73,46 @@ def _load_prompt() -> str:
         return f.read()
 
 
+def build_classify_messages(
+    article: Article,
+    prompt_template: str,
+    *,
+    is_low_content: bool = False,
+) -> list[dict[str, str]]:
+    """OpenAI 분류 요청용 messages 목록을 구성한다.
+
+    - 기본 분류 지침(`classify.txt`처럼 `{title}` 자리표시자가 없는 고정 지침)은
+      `system` 메시지로 두고, 기사마다 달라지는 제목·요약·출처(+ 본문 미확인 가드)를
+      `user` 메시지로 분리해 OpenAI 자동 프롬프트 캐싱(동일 접두사 할인)이 작동하게 한다.
+    - 테스트 등에서 `{title}` 자리표시자가 포함된 커스텀 템플릿을 넘긴 경우에는
+      기존과 호환되도록 단일 `user` 메시지로 포맷팅한다.
+    """
+    summary = article.summary or "(요약 없음)"
+
+    if "{title}" in prompt_template or "{summary}" in prompt_template or "{source}" in prompt_template:
+        prompt = prompt_template.format(
+            title=article.title,
+            summary=summary,
+            source=article.source,
+        )
+        if is_low_content:
+            prompt = LOW_CONTENT_GUARD + prompt
+        return [{"role": "user", "content": prompt}]
+
+    user_content = USER_PROMPT_TEMPLATE.format(
+        title=article.title,
+        summary=summary,
+        source=article.source,
+    )
+    if is_low_content:
+        user_content = LOW_CONTENT_GUARD + user_content
+
+    return [
+        {"role": "system", "content": prompt_template.strip()},
+        {"role": "user", "content": user_content},
+    ]
+
+
 def classify_article(
     article: Article,
     client: httpx.Client,
@@ -91,21 +134,18 @@ def classify_article(
     # 본문 미확인 체크 (제목 + RSS 요약 길이)
     content_length = len((article.title or "") + (article.summary or ""))
     is_low_content = content_length < MIN_CONTENT_LENGTH
-
-    prompt = template.format(
-        title=article.title,
-        summary=article.summary or "(요약 없음)",
-        source=article.source,
-    )
-
-    # 본문이 너무 짧으면 환각 방지용 가드 문구를 앞에 prepend
     if is_low_content:
-        prompt = LOW_CONTENT_GUARD + prompt
         article.low_content = True
+
+    messages = build_classify_messages(
+        article,
+        template,
+        is_low_content=is_low_content,
+    )
 
     body = {
         "model": LUNA_MODEL,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": messages,
         "max_completion_tokens": MAX_COMPLETION_TOKENS,
         # 분류엔 깊은 추론이 필요 없어 최소로 (속도·비용 절약)
         "reasoning_effort": "minimal",
