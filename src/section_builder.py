@@ -41,6 +41,19 @@ RICH_CONTENT_LENGTH = 200
 # 비교용 제목 정규화 패턴 (화면 표시용 article.title은 절대 수정하지 않음)
 _TRAILING_MEDIA_RE = re.compile(r"\s+[-|ㅣ]\s+[^-|ㅣ]+$")
 _LEADING_BRACKET_TAG_RE = re.compile(r"^(?:\[[^\]]+\]\s*)+")
+# 언론 제목 한자 약어 비교 전용 변환 규칙 (오치환 없는 대표 약어만 선별, _SHARED_SUFFIX_ABBREV_RE보다 먼저 적용)
+# 예: "부산·경남銀" → "부산·경남은행" → "부산은행 경남은행"
+_MEDIA_HANJA_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"銀"), "은행"),
+    (re.compile(r"檢"), "검찰"),
+    (re.compile(r"警"), "경찰"),
+    (re.compile(r"(?<=[가-힣])黨"), "당"),
+    (re.compile(r"(?<=[가-힣])市"), "시"),
+    (re.compile(r"(?<=[가-힣])道"), "도"),
+    (re.compile(r"(?<=[가-힣])郡"), "군"),
+    (re.compile(r"(?<=[가-힣])大"), "대"),
+)
+
 # 한국어 가운뎃점 축약어 보완 (예: "경남·부산은행" → "경남은행 부산은행", 이미 풀어진 "부산은행·경남은행"은 제외)
 _SHARED_SUFFIX_ABBREV_RE = re.compile(
     r"(?:^|(?<=[\s'\"‘’“”(\[]))([가-힣]{2})[·ㆍ]([가-힣]{2})(은행|노조|병원|공항|산단|항만|지부)"
@@ -281,11 +294,11 @@ DEFAULT_MIN_PER_SECTION = 3
 # 섹션당 최대 (한 섹션이 브리핑을 독식하지 않게, keywords.yaml의 max_per_section)
 DEFAULT_MAX_PER_SECTION = 10
 
-# 시군 섹션 안에서 지역(소제목)마다 최소 보장 / 최대 건수
-# (keywords.yaml의 sigun_min_per_region / sigun_max_per_region)
-# 지역 5곳 × 최대 4건 = 시군 섹션 최대 20건
-DEFAULT_SIGUN_MIN_PER_REGION = 2
-DEFAULT_SIGUN_MAX_PER_REGION = 4
+# 시군 섹션 안에서 지역(소제목)마다 최소 보장 / 최대 건수 + 시군 섹션 전체 총량 상한
+# (keywords.yaml의 sigun_min_per_region / sigun_max_per_region / sigun_max_total)
+DEFAULT_SIGUN_MIN_PER_REGION = 1
+DEFAULT_SIGUN_MAX_PER_REGION = 3
+DEFAULT_SIGUN_MAX_TOTAL = 8
 
 
 def is_yangsan_article(article: Article) -> bool:
@@ -328,14 +341,21 @@ def find_sigun_section_region(
 ) -> str | None:
     """이 기사가 시군 섹션으로 가야 하면 그 지역 이름을, 아니면 None을 돌려준다
 
-    규칙 (2026-11-29 B안):
-    1. 시군 지역이 안 나오는 기사 → None (주제 섹션으로)
-    2. exclusive_regions에 든 지역 기사 → 주제와 상관없이 시군 섹션으로
+    규칙 (2026-11-29 B안, 2026-12-09 other 제목 기준 보강):
+    1. 'other' 카테고리는 전국 기사 요약에 경남 시군 지명이 스쳐 지나가는 오배정을 막기 위해
+       제목(article.title)에 시군 키워드가 직접 있을 때만 시군 지역을 판정한다.
+       ('regional_politics' 등은 기존대로 제목→요약 순서로 판정)
+    2. 시군 지역이 안 나오는 기사 → None (주제 섹션으로)
+    3. exclusive_regions에 든 지역 기사 → 주제와 상관없이 시군 섹션으로
        (예전 양산 방식으로 되돌리고 싶으면 keywords.yaml에 양산을 적는다)
-    3. 노동·기후 등 주제가 분명한 기사(TOPIC_CATEGORIES) → None (주제 섹션에 남김)
-    4. 나머지(지역 정치·시정, 기타) → 시군 섹션
+    4. 노동·기후 등 주제가 분명한 기사(TOPIC_CATEGORIES) → None (주제 섹션에 남김)
+    5. 나머지(지역 정치·시정, 기타) → 시군 섹션
     """
-    region = find_region(article, regions)
+    resolved_regions = regions or DEFAULT_SIGUN_REGIONS
+    if article.category == "other":
+        region = _earliest_region(article.title or "", resolved_regions)
+    else:
+        region = find_region(article, resolved_regions)
     if region is None:
         return None
     if exclusive_regions and region in exclusive_regions:
@@ -376,6 +396,7 @@ def build_sections(
     sigun_regions: dict[str, list[str]] | None = None,
     sigun_min_per_region: int = DEFAULT_SIGUN_MIN_PER_REGION,
     sigun_max_per_region: int = DEFAULT_SIGUN_MAX_PER_REGION,
+    sigun_max_total: int | None = DEFAULT_SIGUN_MAX_TOTAL,
     sigun_exclusive_regions: list[str] | None = None,
 ) -> list[Section]:
     """기사를 섹션별로 조직하고, 같은 사건은 하나로 묶고, 분량을 제한한다
@@ -452,6 +473,11 @@ def build_sections(
     # 5. 분량 제한 (제한이 없어도 섹션 내 정렬 기준은 동일하게 적용)
     if max_items is not None:
         region_keys = [k for k in per_section if isinstance(k, tuple)]
+        section_total_caps = (
+            {SIGUN_SECTION_NUMBER: sigun_max_total}
+            if sigun_max_total is not None
+            else None
+        )
         kept = _cap_groups(
             per_section,
             max_items,
@@ -459,6 +485,7 @@ def build_sections(
             max_per_section,
             min_overrides={k: sigun_min_per_region for k in region_keys},
             max_overrides={k: sigun_max_per_region for k in region_keys},
+            section_total_caps=section_total_caps,
         )
     else:
         kept = {
@@ -500,23 +527,30 @@ def _cap_groups(
     max_per_section: int = DEFAULT_MAX_PER_SECTION,
     min_overrides: dict | None = None,
     max_overrides: dict | None = None,
+    section_total_caps: dict[int, int] | None = None,
 ) -> dict:
-    """섹션별 최소 보장 + 섹션당 상한 + 나머지는 전체 중요도순
+    """섹션별 최소 보장 + 섹션당 상한 + 상위 섹션 총량 상한 + 나머지는 전체 중요도순
 
     1단계: 각 섹션에서 중요도 높은 순으로 min_per_section개를 가져간다.
-           단, 전체 합이 max_items를 넘으면 거기서 멈춘다.
+           단, 전체 합이 max_items를 넘거나 section_total_caps에 걸리면 멈춘다.
     2단계: 남은 자리를 전체 잔여에서 중요도순으로 채우되,
-           한 섹션이 max_per_section을 넘지 않게 한다.
+           한 섹션이 max_per_section을 넘지 않고, 시군 소식 등 하위 칸 묶음의 총합이
+           section_total_caps를 절대 넘지 않게 한다.
 
     어떤 설정 조합이든 총량은 max_items를 절대 넘지 않는다.
-    전체가 max_items 이하여도 섹션당 상한(max_per_section)은 항상 적용된다.
+    전체가 max_items 이하여도 섹션당 상한(max_per_section)과 section_total_caps는 항상 적용된다.
     min_per_section > max_per_section이면 max_per_section으로 내린다.
 
     min_overrides / max_overrides: 특정 키만 최소·최대를 따로 정할 때 쓴다.
     (시군 섹션의 지역별 칸 — 키 (10, "김해") 등 — 에 지역별 최소·최대를 준다)
+    section_total_caps: 상위 섹션 번호별 총량 상한 (예: {10: 8} → 시군 소식 전체 최대 8건)
     """
     min_overrides = min_overrides or {}
     max_overrides = max_overrides or {}
+    total_caps = section_total_caps or {}
+
+    def _parent_section(n) -> int:
+        return n[0] if isinstance(n, tuple) else int(n)
 
     def _max_of(n) -> int:
         return max_overrides.get(n, max_per_section)
@@ -538,9 +572,25 @@ def _cap_groups(
 
     # 1. 최소 보장 — 돌아가며 1건씩 (순서 편향 방지)
     # 모든 섹션이 1건씩 받은 뒤 2건, 3건... effective_min까지 반복.
-    # 예산이 떨어지면 거기서 멈춘다.
+    # 예산이 떨어지거나 상위 섹션 총량 상한에 도달하면 거기서 멈춘다.
     kept: dict = {n: [] for n in queues}
+    parent_counts: dict[int, int] = {}
     budget = max_items
+
+    def _can_take(n) -> bool:
+        if len(kept.get(n, [])) >= _max_of(n):
+            return False
+        parent = _parent_section(n)
+        if parent in total_caps and parent_counts.get(parent, 0) >= total_caps[parent]:
+            return False
+        return True
+
+    def _record_take(n, group: ArticleGroup) -> None:
+        nonlocal budget
+        kept.setdefault(n, []).append(group)
+        parent = _parent_section(n)
+        parent_counts[parent] = parent_counts.get(parent, 0) + 1
+        budget -= 1
 
     max_rounds = max((_min_of(n) for n in queues), default=0)
     for round_i in range(max_rounds):
@@ -555,8 +605,9 @@ def _cap_groups(
                 continue  # 이미 이 라운드까지 받음
             if not queues[n]:
                 continue  # 이 섹션에 더 줄 게 없음
-            kept[n].append(queues[n].pop(0))
-            budget -= 1
+            if not _can_take(n):
+                continue  # 상위 섹션 총량 상한 도달
+            _record_take(n, queues[n].pop(0))
 
     # 남은 기사를 2단계 풀로 — 중요도별 묶음
     leftover: list[tuple[int, ArticleGroup]] = [
@@ -584,11 +635,10 @@ def _cap_groups(
                     break
                 if not by_sec[n]:
                     continue
-                if len(kept.get(n, [])) >= _max_of(n):
-                    by_sec[n] = []  # 이 섹션은 더 이상 받지 않음
+                if not _can_take(n):
+                    by_sec[n] = []  # 이 섹션(또는 상위 시군 섹션)은 상한 도달
                     continue
-                kept.setdefault(n, []).append(by_sec[n].pop(0))
-                budget -= 1
+                _record_take(n, by_sec[n].pop(0))
                 took = True
             if not took:
                 break
@@ -719,6 +769,8 @@ def normalize_title_for_comparison(title: str) -> str:
     text = (title or "").strip()
     text = _TRAILING_MEDIA_RE.sub("", text).strip()
     text = _LEADING_BRACKET_TAG_RE.sub("", text).strip()
+    for pattern, replacement in _MEDIA_HANJA_RULES:
+        text = pattern.sub(replacement, text)
     text = _SHARED_SUFFIX_ABBREV_RE.sub(r"\1\3 \2\3", text)
     text = _DIGIT_COMMA_RE.sub("", text)
     text = _normalize_korean_units(text)

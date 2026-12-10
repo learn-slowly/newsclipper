@@ -12,6 +12,7 @@ from src.keyword_boost import (
     calc_keyword_boost,
     find_council_agenda_match,
     is_boost_excluded,
+    is_opinion_title,
     load_keywords,
 )
 
@@ -285,3 +286,50 @@ def test_사설_칼럼_기고는_가산이_붙어도_최대_4점을_넘지_않�
     straight_news = _article("경남도의회, 내년 예산안 심사 돌입", 4, "gyeongnam")
     apply_keyword_boost([straight_news])
     assert straight_news.importance == 5
+
+
+def test_변형_칼럼_시론_사설_포토_발언대는_가산여부_무관하게_4점_상한이_강제된다():
+    """변형 의견·포토 말머리는 AI가 이미 5점을 준 경우와 비가산 기사까지 모두 4점으로 제한한다."""
+    config = load_keywords()
+    opinion_cfg = config["opinion_boost_cap"]
+    exclude_cfg = config["boost_exclude"]
+
+    # 1. 변형 말머리 인식 확인
+    variant_titles = [
+        "[의원칼럼] 지방자치와 예산 감시",
+        "[경제인칼럼] 지역 제조업 위기 해법",
+        "[경남시론] 부울경 메가시티 재논의",
+        "[열린시론] 지방소멸 대책",
+        "[경남사설] 도의회 예산 심사 철저해야",
+        "[독자기고] 시내버스 준공영제 개선",
+        "[오마이포토] 철도노조 기자회견 현장",
+        "[포토누스] 김해시 간담회 현장",
+        "[기자 발언대] 지방의회 감시 기능",
+        "[5분발언] 창원시 교통 대책 촉구",
+    ]
+    for t in variant_titles:
+        assert is_opinion_title(t, opinion_cfg), f"의견·포토 말머리로 인식되어야 함: {t}"
+
+    # 2. 키워드 가산이 아예 안 걸리는 전국 5점 기사도 4점 상한이 강제된다
+    ai_five_no_boost = [_article(t, 5, "national") for t in variant_titles]
+    apply_keyword_boost(ai_five_no_boost)
+    assert [a.importance for a in ai_five_no_boost] == [4] * len(variant_titles)
+
+    # 3. 포토누스·오마이포토는 boost_exclude 및 strict_event_keywords로 가산 제외된다
+    assert "포토누스" in exclude_cfg["keywords"]
+    assert "오마이포토" in exclude_cfg["keywords"]
+    assert "포토누스" in exclude_cfg["strict_event_keywords"]
+    assert "오마이포토" in exclude_cfg["strict_event_keywords"]
+
+    photo_three = [
+        _article("[포토누스] 창원 노동자 집회 현장", 3, "gyeongnam"),
+        _article("[오마이포토] 경남 노조 기자회견", 3, "gyeongnam"),
+    ]
+    apply_keyword_boost(photo_three)
+    assert [a.importance for a in photo_three] == [3, 3]
+
+    # 4. 대괄호 말머리가 없는 일반 스트레이트 보도는 상한 오탐 없이 5점을 유지한다
+    straight = _article("창원시의원, 5분 자유발언서 복지 예산 삭감 지적", 5, "gyeongnam")
+    assert not is_opinion_title(straight.title, opinion_cfg)
+    apply_keyword_boost([straight])
+    assert straight.importance == 5
