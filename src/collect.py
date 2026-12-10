@@ -10,6 +10,7 @@ import html
 import json
 import re
 import ssl
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import lru_cache
@@ -129,6 +130,16 @@ KEYWORDS_PATH = Path(__file__).parent.parent / "config" / "keywords.yaml"
 
 # RSS 요약문 저장 최대 길이 (저작권 준수: 원문 전체 복사 금지, 앞부분 요약만 유지)
 RSS_SUMMARY_MAX_LENGTH = 500
+
+# RSS 피드 요청 재시도 설정 (일시적 429·5xx·네트워크/타임아웃 오류 시 1회 재시도)
+FEED_FETCH_MAX_RETRIES = 1
+FEED_FETCH_RETRY_DELAY = 1.5
+RETRYABLE_HTTP_STATUS_CODES: frozenset[int] = frozenset({429})
+_RETRYABLE_REQUEST_ERRORS = (
+    httpx.TimeoutException,
+    httpx.NetworkError,
+    httpx.RemoteProtocolError,
+)
 
 # 영상 보도 도메인 (유튜브 등 — 설명란 정리·본문 없음 안내 문구·우선순위 판정에 공용 사용)
 VIDEO_URL_DOMAINS: tuple[str, ...] = (
@@ -585,7 +596,7 @@ def get_collect_exclude_reason(
     real_url = extract_real_url(url)
     parsed = urlparse(real_url)
     host = (parsed.hostname or "").lower()
-    path = unquote(parsed.path or "").lower()
+    path = unquote(parsed.path or "").strip().lower()
 
     for domain in rules.get("domains", []):
         d = str(domain).lower().strip()
@@ -596,7 +607,13 @@ def get_collect_exclude_reason(
 
     for pattern in rules.get("url_path_patterns", []):
         p = str(pattern).lower().strip()
-        if p and p in path:
+        if not p:
+            continue
+        # 확장자 패턴(예: '.pdf')은 쿼리를 뺀 경로 끝 또는 경로 세그먼트 끝에서 일치 확인
+        if p.startswith("."):
+            if path.endswith(p) or f"{p}/" in path:
+                return f"제외 URL 경로({pattern})"
+        elif p in path:
             return f"제외 URL 경로({pattern})"
 
     min_title_length = rules.get("min_title_length", 0)
@@ -791,11 +808,50 @@ def _clean_youtube_summary(text: str) -> str:
     return re.sub(r"\s+", " ", " ".join(kept_lines)).strip()
 
 
+def _is_retryable_http_status(status_code: int) -> bool:
+    """일시적 과부하·서버 오류(429·5xx)로 재시도할 HTTP 상태 코드인지 판정한다."""
+    return status_code in RETRYABLE_HTTP_STATUS_CODES or 500 <= status_code < 600
+
+
+def _fetch_feed_response(
+    feed_config: dict,
+    url: str,
+    client: Optional[httpx.Client],
+):
+    """피드 설정(legacy_ssl·중간 인증서 보완·공용 클라이언트)에 맞춰 HTTP GET 응답을 가져온다."""
+    extra_cert_file = _extra_cert_file_for(url)
+    if feed_config.get("legacy_ssl"):
+        # 낡은 SSL을 쓰는 구형 서버(예: 민중의소리)는 보안 레벨을 낮춘
+        # 전용 컨텍스트로 직접 요청한다. 공용 client는 기본 SSL이라 거부당한다.
+        return httpx.get(
+            url,
+            timeout=15,
+            follow_redirects=True,
+            headers={"User-Agent": "clipboard055/1.0"},
+            verify=_legacy_ssl_context(),
+        )
+    if extra_cert_file:
+        # 중간 인증서를 빠뜨리는 서버(예: 경남도민일보)는 그 인증서를 더한
+        # 전용 컨텍스트로 직접 요청한다. 공용 client로는 검증에 실패한다.
+        return httpx.get(
+            url,
+            timeout=15,
+            follow_redirects=True,
+            headers={"User-Agent": "clipboard055/1.0"},
+            verify=_ssl_context_with_intermediate(extra_cert_file),
+        )
+    if client:
+        return client.get(url, timeout=15)
+    return httpx.get(url, timeout=15, follow_redirects=True)
+
+
 def collect_from_feed(
     feed_config: dict,
     hours: int = 24,
     client: Optional[httpx.Client] = None,
     exclude_rules: Optional[dict] = None,
+    retry_delay: float = FEED_FETCH_RETRY_DELAY,
+    max_retries: int = FEED_FETCH_MAX_RETRIES,
 ) -> list[Article]:
     """단일 RSS 피드에서 기사 수집
 
@@ -804,6 +860,8 @@ def collect_from_feed(
         hours: 최근 N시간 이내 기사만 수집
         client: httpx 클라이언트 (재사용)
         exclude_rules: 비신뢰 수집처 제외 규칙 (미지정 시 keywords.yaml에서 로드)
+        retry_delay: 일시 오류(429·5xx·네트워크/타임아웃) 시 재시도 전 대기 시간(초)
+        max_retries: 일시 오류 시 최대 재시도 횟수 (기본 1회)
 
     Returns:
         수집된 Article 리스트
@@ -819,37 +877,53 @@ def collect_from_feed(
     rules = exclude_rules
 
     try:
-        extra_cert_file = _extra_cert_file_for(url)
-        if feed_config.get("legacy_ssl"):
-            # 낡은 SSL을 쓰는 구형 서버(예: 민중의소리)는 보안 레벨을 낮춘
-            # 전용 컨텍스트로 직접 요청한다. 공용 client는 기본 SSL이라 거부당한다.
-            response = httpx.get(
-                url,
-                timeout=15,
-                follow_redirects=True,
-                headers={"User-Agent": "clipboard055/1.0"},
-                verify=_legacy_ssl_context(),
-            )
-            content = response.content
-        elif extra_cert_file:
-            # 중간 인증서를 빠뜨리는 서버(예: 경남도민일보)는 그 인증서를 더한
-            # 전용 컨텍스트로 직접 요청한다. 공용 client로는 검증에 실패한다.
-            response = httpx.get(
-                url,
-                timeout=15,
-                follow_redirects=True,
-                headers={"User-Agent": "clipboard055/1.0"},
-                verify=_ssl_context_with_intermediate(extra_cert_file),
-            )
-            content = response.content
-        elif client:
-            response = client.get(url, timeout=15)
-            content = response.content
-        else:
-            response = httpx.get(url, timeout=15, follow_redirects=True)
-            content = response.content
+        response = None
+        status_code: Optional[int] = None
+        for attempt in range(max_retries + 1):
+            try:
+                response = _fetch_feed_response(feed_config, url, client)
+            except _RETRYABLE_REQUEST_ERRORS as e:
+                if attempt < max_retries:
+                    logger.warning(
+                        f"[{name}] 네트워크/타임아웃 오류({e}) — "
+                        f"{retry_delay:.1f}초 후 재시도 ({attempt + 1}/{max_retries})"
+                    )
+                    if retry_delay > 0:
+                        time.sleep(retry_delay)
+                    continue
+                logger.warning(f"[{name}] 수집 실패 (네트워크/타임아웃 오류: {e})")
+                return []
 
+            raw_status = getattr(response, "status_code", None)
+            status_code = raw_status if isinstance(raw_status, int) else None
+            if status_code is not None and status_code >= 400:
+                if _is_retryable_http_status(status_code) and attempt < max_retries:
+                    logger.warning(
+                        f"[{name}] HTTP {status_code} 오류 — "
+                        f"{retry_delay:.1f}초 후 재시도 ({attempt + 1}/{max_retries})"
+                    )
+                    if retry_delay > 0:
+                        time.sleep(retry_delay)
+                    continue
+                logger.warning(f"[{name}] 수집 실패 (HTTP {status_code})")
+                return []
+            break
+
+        content = response.content
         feed = feedparser.parse(content)
+        if not feed.entries and getattr(feed, "bozo", False):
+            bozo_exc = getattr(feed, "bozo_exception", None)
+            status_label = f"HTTP {status_code}" if status_code is not None else "HTTP 상태 미상"
+            logger.warning(
+                f"[{name}] 피드 파싱 오류로 0건 수집 ({status_label}, 원인: {bozo_exc})"
+            )
+            return []
+        if not feed.entries and content and not feed.get("version"):
+            status_label = f"HTTP {status_code}" if status_code is not None else "HTTP 상태 미상"
+            logger.warning(
+                f"[{name}] 피드 형식이 아닌 응답으로 0건 수집 ({status_label})"
+            )
+            return []
 
         # 피드별 선택 설정 (feeds.yaml) — 없으면 예전과 똑같이 동작
         # title_remove_pattern: 제목에서 지울 꼬리 (예: " / KBS 2026.11.27.")

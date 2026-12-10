@@ -14,6 +14,7 @@
 """
 
 from pathlib import Path
+import re
 
 import yaml
 from loguru import logger
@@ -26,6 +27,11 @@ KEYWORDS_PATH = Path(__file__).parent.parent / "config" / "keywords.yaml"
 
 # 가산 후 최대 중요도
 MAX_IMPORTANCE = 5
+
+# 변형 사설·칼럼·기고·포토 말머리 기본 정규식 (keywords.yaml의 opinion_boost_cap.patterns 미지정 시 fallback)
+DEFAULT_OPINION_TITLE_PATTERNS: tuple[str, ...] = (
+    r"\[[^\]\n]{0,20}(?:칼럼|시론|사설|기고|포토|포토뉴스|포토누스|발언대|5분\s*(?:자유)?\s*발언|오피니언|독자투고)[^\]\n]{0,10}\]",
+)
 
 
 def load_keywords(path: Path = KEYWORDS_PATH) -> dict:
@@ -143,14 +149,23 @@ def is_boost_excluded(title: str, exclude_config: dict) -> bool:
 
 
 def is_opinion_title(title: str, opinion_config: dict) -> bool:
-    """제목이 사설·칼럼·기고 등 의견 기사 말머리를 포함하는지 확인한다."""
+    """제목이 사설·칼럼·기고·포토 등 의견/포토 기사 말머리를 포함하는지 확인한다."""
     if not opinion_config:
         return False
-    normalized = (title or "").lower()
-    return any(
+    raw_title = title or ""
+    normalized = raw_title.lower()
+    if any(
         kw.lower() in normalized
         for kw in opinion_config.get("keywords", [])
         if kw
+    ):
+        return True
+    patterns = opinion_config.get("patterns")
+    if patterns is None:
+        patterns = DEFAULT_OPINION_TITLE_PATTERNS
+    return any(
+        bool(pattern and re.search(pattern, raw_title, re.IGNORECASE))
+        for pattern in patterns
     )
 
 
@@ -282,8 +297,11 @@ def apply_keyword_boost(articles: list[Article], keywords_path: Path = KEYWORDS_
 
     boosted_count = 0
     excluded_count = 0
+    opinion_capped_count = 0
 
     for article in articles:
+        is_opinion = is_opinion_title(article.title, opinion_config)
+
         # 제목 + 요약을 합쳐서 검색
         text = f"{article.title} {article.summary}"
         matches = find_cross_matches(text, regions, category_keywords)
@@ -294,37 +312,52 @@ def apply_keyword_boost(articles: list[Article], keywords_path: Path = KEYWORDS_
         if article.scope in ("gyeongnam", "both"):
             council_match = find_council_agenda_match(article.title, council_config)
 
-        if not matches and council_match is None:
-            continue
+        if matches or council_match is not None:
+            if is_boost_excluded(article.title, exclude_config):
+                excluded_count += 1
+                logger.debug(
+                    f"가산 제외 (기부·봉사·행사·의전·포토뉴스·건강칼럼 등): [{article.title[:30]}]"
+                )
+            else:
+                total = calc_keyword_boost(
+                    bool(matches), council_match is not None, boost, council_boost, max_total
+                )
+                old_importance = article.importance
+                cap = opinion_max if is_opinion else MAX_IMPORTANCE
+                article.importance = min(article.importance + total, cap)
 
-        if is_boost_excluded(article.title, exclude_config):
-            excluded_count += 1
-            logger.debug(f"가산 제외 (기부·봉사·행사·의전·포토뉴스·건강칼럼 등): [{article.title[:30]}]")
-            continue
+                # scope도 지역 매칭이면 gyeongnam 또는 both로 조정
+                if matches and article.scope == "national":
+                    article.scope = "both"
 
-        total = calc_keyword_boost(bool(matches), council_match is not None, boost, council_boost, max_total)
-        old_importance = article.importance
-        cap = opinion_max if is_opinion_title(article.title, opinion_config) else MAX_IMPORTANCE
-        article.importance = min(article.importance + total, cap)
+                if article.importance > old_importance:
+                    boosted_count += 1
+                elif is_opinion and article.importance < old_importance:
+                    opinion_capped_count += 1
 
-        # scope도 지역 매칭이면 gyeongnam 또는 both로 조정
-        if matches and article.scope == "national":
-            article.scope = "both"
+                reasons = [f"{m['region']}+{m['keyword']}" for m in matches[:3]]
+                if council_match:
+                    reasons.append(f"의회일정:{council_match}")
+                if is_opinion and old_importance + total > cap:
+                    reasons.append(f"사설·칼럼·포토 상한:{cap}점")
+                logger.debug(
+                    f"가산 적용: [{article.title[:30]}] "
+                    f"{old_importance}→{article.importance}점 ({', '.join(reasons)})"
+                )
 
-        if article.importance > old_importance:
-            boosted_count += 1
-        reasons = [f"{m['region']}+{m['keyword']}" for m in matches[:3]]
-        if council_match:
-            reasons.append(f"의회일정:{council_match}")
-        if cap < MAX_IMPORTANCE and old_importance + total > cap:
-            reasons.append(f"사설·칼럼 상한:{cap}점")
-        logger.debug(
-            f"가산 적용: [{article.title[:30]}] "
-            f"{old_importance}→{article.importance}점 ({', '.join(reasons)})"
-        )
+        # 키워드 가산·제외 여부와 무관하게 의견/포토 기사는 상한(기본 4점)을 강제한다 (AI가 이미 5점 부여한 경우 포함)
+        if is_opinion and article.importance > opinion_max:
+            old_importance = article.importance
+            article.importance = min(article.importance, opinion_max)
+            opinion_capped_count += 1
+            logger.debug(
+                f"사설·칼럼·포토 상한 강제: [{article.title[:30]}] "
+                f"{old_importance}→{article.importance}점 (상한 {opinion_max}점)"
+            )
 
     logger.info(
         f"키워드 가산: {boosted_count}/{len(articles)}건에 적용 "
-        f"(기부·봉사·행사 소식 {excluded_count}건은 가산 제외)"
+        f"(기부·봉사·행사 소식 {excluded_count}건은 가산 제외, "
+        f"의견·포토 상한 조정 {opinion_capped_count}건)"
     )
     return articles

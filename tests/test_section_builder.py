@@ -7,10 +7,14 @@
 
 from src.collect import Article
 from src.section_builder import (
+    DEFAULT_SIGUN_MAX_PER_REGION,
+    DEFAULT_SIGUN_MAX_TOTAL,
+    DEFAULT_SIGUN_MIN_PER_REGION,
     PHASE1_ACTIVE,
     SIGUN_SECTION_NUMBER,
     build_sections,
     find_region,
+    find_sigun_section_region,
     is_yangsan_article,
     normalize_title_for_comparison,
 )
@@ -815,3 +819,97 @@ def test_오병합_방지_경남은행_개인정보보호_캠페인과_BNK_통�
     sections = build_sections(articles, active_sections=PHASE1_ACTIVE, min_importance=4, max_items=None)
     total_groups = sum(len(s.groups) for s in sections)
     assert total_groups == len(articles)
+
+
+def test_시군_총량_상한이_5개_시군_합산을_8건으로_제한하고_노동_4점_기사를_보호한다():
+    """시군 5곳에 5점 기사가 몰려도 전체 8건(지역당 1~3건)을 넘지 않고 핵심 노동 4점 기사를 지킨다."""
+    from src.keyword_boost import load_keywords
+
+    settings = load_keywords()
+    assert settings["sigun_min_per_region"] == 1
+    assert settings["sigun_max_per_region"] == 3
+    assert settings["sigun_max_total"] == 8
+    assert DEFAULT_SIGUN_MIN_PER_REGION == 1
+    assert DEFAULT_SIGUN_MAX_PER_REGION == 3
+    assert DEFAULT_SIGUN_MAX_TOTAL == 8
+
+    # 5개 시군에 각 4건씩 5점 시군 기사(= 총 20건)
+    sigun_topics = ["도로 확장", "주차장 신설", "도서관 개관", "청사 이전"]
+    sigun_articles = [
+        _article(f"{region} {topic}", "regional_politics", 5, "gyeongnam")
+        for region in ("양산", "김해", "진주", "창원", "거제")
+        for topic in sigun_topics
+    ]
+    # 매일노동뉴스 4점 핵심 노동 기사 7건
+    labor_titles = [
+        "철도노조 총파업 직전 교섭 중단…임금·안전 이견",
+        "민주노총 위원장 후보, 한화오션 원청교섭 쟁취 공약",
+        "업무상 질병 추정제 법안 국회 소위 통과",
+        "고 임가현 방사선사 유족·병원 최종 합의",
+        "택배 과로사 방지 사회적 합의 이행 점검",
+        "조선업 하청 물량팀 임금체불 대책 촉구",
+        "공공기관 비정규직 정규직 전환 평가 토론회",
+    ]
+    labor_articles = [_article(t, "labor", 4, "national") for t in labor_titles]
+
+    sections = build_sections(
+        sigun_articles + labor_articles,
+        active_sections=PHASE1_ACTIVE,
+        min_importance=4,
+        max_items=15,
+        min_per_section=3,
+        max_per_section=10,
+        sigun_min_per_region=settings["sigun_min_per_region"],
+        sigun_max_per_region=settings["sigun_max_per_region"],
+        sigun_max_total=settings["sigun_max_total"],
+    )
+
+    sigun = _sigun(sections)
+    assert sigun is not None
+    assert len(sigun.groups) == 8
+    for _region, groups in sigun.subsections:
+        assert 1 <= len(groups) <= 3
+
+    labor = next(s for s in sections if s.number == 1)
+    assert len(labor.groups) == 7
+
+    # 1단계 최소 보장 중에도 sigun_max_total을 절대 넘지 않는다
+    tight = build_sections(
+        sigun_articles,
+        active_sections=PHASE1_ACTIVE,
+        max_items=40,
+        sigun_min_per_region=1,
+        sigun_max_per_region=3,
+        sigun_max_total=3,
+    )
+    assert len(_sigun(tight).groups) == 3
+
+
+def test_other_카테고리는_제목에_시군_키워드가_있을_때만_시군_소식에_배정한다():
+    """other 카테고리는 요약에 시군 지명이 스쳐 지나가도 시군 소식에 넣지 않고, 제목에 직접 있을 때만 배정한다."""
+    national_other = _article("조희대 대법원장 탄핵소추안 국회 논의", "other", 4, "national")
+    national_other.summary = "전국 법원 가운데 창원지법과 진주지원 판사들도 의견을 냈다."
+    assert find_sigun_section_region(national_other) is None
+
+    title_other = _article("김해시 시내버스 노선 전면 개편", "other", 4, "gyeongnam")
+    title_other.summary = "내달부터 시행된다."
+    assert find_sigun_section_region(title_other) == "김해"
+
+    # regional_politics는 기존대로 제목→요약 순서로 시군 판정 유지
+    reg_pol = _article("시의회 임시회 개회…예산안 심사 착수", "regional_politics", 4, "gyeongnam")
+    reg_pol.summary = "양산시의회가 10일부터 임시회를 열고 추경안을 심사한다."
+    assert find_sigun_section_region(reg_pol) == "양산"
+
+    sections = build_sections([national_other, title_other, reg_pol])
+    assert _sigun_titles(sections) == {
+        "양산": ["시의회 임시회 개회…예산안 심사 착수"],
+        "김해": ["김해시 시내버스 노선 전면 개편"],
+    }
+
+
+def test_언론_한자_약어_정규화가_가운뎃점_축약과_맞물려_확장된다():
+    """'부산·경남銀' 같은 언론 한자 약어가 비교 전용 정규화에서 '부산은행 경남은행'으로 확장된다."""
+    norm = normalize_title_for_comparison("부산·경남銀 통합 논의 속도…부울경 메가뱅크 구상")
+    assert "부산은행 경남은행" in norm
+    assert "銀" not in norm
+    assert normalize_title_for_comparison("창원市, 경남道와 협의…檢 수사 촉구") == "창원시 경남도와 협의 검찰 수사 촉구"

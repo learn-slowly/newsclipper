@@ -309,3 +309,18 @@ def test_cross_run_duplicate_1208_negative_guards():
         assert not is_duplicate_of_sent_title(new_title, sent_title), (
             f"별개 사건 오탐: {new_title!r} vs {sent_title!r}"
         )
+
+
+def test_cross_run_duplicate_catches_bnk_hanja_bank_abbreviation():
+    """12/9 실제 사례: 한자 약어 '부산·경남銀'이 '부산·경남은행' 통합 기사와 중복으로 판정된다."""
+    hanja_title = "부산·경남銀 통합 논의 속도…부울경 메가뱅크 구상"
+    sent_title = "BNK 부산·경남은행 통합 검토에 경남도·창원시 '제동'"
+
+    assert is_duplicate_of_sent_title(hanja_title, sent_title)
+    assert is_duplicate_of_sent_title(sent_title, hanja_title)
+
+    # 같은 한자 약어가 들어간 별개 행사 기사는 중복으로 오탐하지 않는다
+    assert not is_duplicate_of_sent_title(
+        "경남銀, 전 임직원 대상 개인정보보호 실천 캠페인",
+        sent_title,
+    )

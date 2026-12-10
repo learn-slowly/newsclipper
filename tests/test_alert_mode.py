@@ -120,7 +120,13 @@ def test_urgent_keywords_configuration():
         assert kw in soft_exclude
     for kw in ("총파업 돌입", "산재 사망", "구속영장 청구", "구속영장 발부", "탄핵안 발의", "탄핵안 가결"):
         assert kw in confirmed_events
-from src.main import KST, filter_duplicate_urgent_articles, is_alert_quiet_hour, is_urgent_article
+from src.main import (
+    KST,
+    filter_duplicate_urgent_articles,
+    is_alert_quiet_hour,
+    is_urgent_article,
+    matches_urgent_keywords,
+)
 
 
 def test_is_urgent_article_conditions():
@@ -592,3 +598,139 @@ def test_filter_duplicate_urgent_articles_keeps_distinct_incidents():
     )
     assert [a.url for a in to_send] == ["u1", "u2"]
     assert skipped == []
+
+
+def test_matches_urgent_keywords_checks_text_without_importance():
+    """matches_urgent_keywords는 AI 분류 전(importance=0)에도 속보 텍스트 조건만 정확히 판정한다."""
+    settings = load_keywords()
+    kwargs = dict(
+        urgent_keywords=settings["urgent_keywords"],
+        exclude_phrases=settings["urgent_exclude_phrases"],
+        exclude_title_keywords=settings["urgent_exclude_title_keywords"],
+        soft_exclude_title_keywords=settings["urgent_soft_exclude_title_keywords"],
+        confirmed_event_keywords=settings["urgent_confirmed_event_keywords"],
+    )
+
+    candidate = Article(title="창원 공장서 중대재해 발생…노동자 사망", url="u_c", source="도민일보", importance=0)
+    normal = Article(title="경남도 내년 예산안 설명회 개최", url="u_n", source="도민일보", importance=0)
+    editorial = Article(title="[사설] 총파업 전에 대화로 풀어야", url="u_e", source="경향신문", importance=0)
+    prevention = Article(
+        title="경남도 산업안전 간담회",
+        url="u_p",
+        source="도민일보",
+        summary="중대재해예방 유공자를 격려했다.",
+        importance=0,
+    )
+
+    assert matches_urgent_keywords(candidate, **kwargs) is True
+    assert is_urgent_article(candidate, **kwargs, check_importance=False) is True
+    assert is_urgent_article(candidate, **kwargs) is False  # importance=0 < 4
+
+    assert matches_urgent_keywords(normal, **kwargs) is False
+    assert matches_urgent_keywords(editorial, **kwargs) is False
+    assert matches_urgent_keywords(prevention, **kwargs) is False
+
+
+@pytest.mark.asyncio
+async def test_run_alert_pipeline_skips_ai_when_no_urgent_keyword_candidates(monkeypatch, tmp_path):
+    """속보 키워드 후보가 0건이면 AI 분류를 호출하지 않고 비후보만 alert_seen(importance=0)에 기록한다."""
+    normal1 = Article(title="창원시 버스 노선 개편", url="https://example.com/n1", source="경남도민일보")
+    normal2 = Article(
+        title="[사설] 철도노사 총파업 전에 합의해야",
+        url="https://example.com/n2",
+        source="경향신문",
+    )
+    classify_called = []
+
+    storage = _patch_pipeline(monkeypatch, tmp_path, [normal1, normal2], _send_true)
+    monkeypatch.setattr(main_module, "load_keywords", load_keywords)
+    monkeypatch.setattr(
+        main_module,
+        "classify_articles",
+        lambda arts, key: (classify_called.append(arts), (arts, 0, 0))[1],
+    )
+
+    await run_alert_pipeline()
+
+    # AI 분류가 단 한 번도 호출되지 않아야 한다
+    assert classify_called == []
+    # 정기 브리핑 수집에 영향이 없도록 seen 테이블에는 넣지 않는다
+    assert storage.get_seen_hashes() == set()
+    # 비후보는 alert_seen에 importance=0, sent_alert=0으로 기록된다
+    with sqlite3.connect(storage.db_path) as conn:
+        rows = {
+            url_hash: (importance, sent_alert)
+            for url_hash, importance, sent_alert in conn.execute(
+                "SELECT url_hash, importance, sent_alert FROM alert_seen"
+            ).fetchall()
+        }
+    assert rows == {
+        normal1.url_hash: (0, 0),
+        normal2.url_hash: (0, 0),
+    }
+
+
+@pytest.mark.asyncio
+async def test_run_alert_pipeline_classifies_only_keyword_candidates_and_records_dropped(
+    monkeypatch, tmp_path
+):
+    """속보 키워드 후보만 AI 분류에 넘기고, 4점 미만 탈락 후보도 alert_seen에 기록한다."""
+    non_candidate = Article(
+        title="김해시 내년도 문화행사 일정 공개",
+        url="https://example.com/non-cand",
+        source="김해뉴스",
+    )
+    low_score_cand = Article(
+        title="중대재해 토론회 개최 안내",
+        url="https://example.com/low-cand",
+        source="경남도민일보",
+        importance=3,
+        classified_ok=True,
+    )
+    real_urgent = Article(
+        title="창원 공장서 중대재해 사망 사고 발생",
+        url="https://example.com/real-cand",
+        source="경남도민일보",
+        importance=5,
+        classified_ok=True,
+    )
+    classified_titles: list[str] = []
+    sent_batches: list[list[str]] = []
+
+    storage = _patch_pipeline(
+        monkeypatch, tmp_path, [non_candidate, low_score_cand, real_urgent], _send_true
+    )
+    monkeypatch.setattr(main_module, "load_keywords", load_keywords)
+
+    def spy_classify(arts, key):
+        classified_titles.extend(a.title for a in arts)
+        return arts, 100, 20
+
+    monkeypatch.setattr(main_module, "classify_articles", spy_classify)
+    monkeypatch.setattr(
+        main_module,
+        "format_alert_message",
+        lambda arts: (sent_batches.append([a.title for a in arts]), "alert")[1],
+    )
+
+    await run_alert_pipeline()
+
+    # 비후보는 AI 분류에서 빠지고, 후보 2건만 분류에 넘어간다
+    assert classified_titles == [low_score_cand.title, real_urgent.title]
+    # 최종 발송은 4점 이상인 real_urgent 1건만
+    assert sent_batches == [[real_urgent.title]]
+    # seen에는 발송 성공한 real_urgent만 기록 (비후보·탈락 후보는 정기 브리핑 대상 유지)
+    assert storage.get_seen_hashes() == {real_urgent.url_hash}
+
+    with sqlite3.connect(storage.db_path) as conn:
+        rows = {
+            url_hash: (importance, sent_alert)
+            for url_hash, importance, sent_alert in conn.execute(
+                "SELECT url_hash, importance, sent_alert FROM alert_seen"
+            ).fetchall()
+        }
+    assert rows == {
+        non_candidate.url_hash: (0, 0),
+        low_score_cand.url_hash: (3, 0),
+        real_urgent.url_hash: (5, 1),
+    }

@@ -12,6 +12,8 @@ feeds.yaml에 넣을 수 있게 한 세 가지 설정을 확인한다. 실제 �
 from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
+import httpx
+from loguru import logger
 import yaml
 
 from src.collect import FEEDS_PATH, collect_from_feed
@@ -207,3 +209,145 @@ def test_kbs_youtube_atom_extracts_broadcast_script_and_strips_boilerplate():
     # ☞ 홈페이지 안내문 + 해시태그만 있는 항목: 빈 문자열로 정리
     promo_art = articles[1]
     assert promo_art.summary == ""
+
+
+def test_collect_from_feed_retries_once_on_429_and_5xx_then_succeeds():
+    """HTTP 429·5xx 일시 오류 시 WARNING 로그를 남기고 1회 재시도해 성공하면 정상 수집한다."""
+    ok_resp = MagicMock(status_code=200, content=_rss([("경남도 보도자료", "정상 내용")]))
+    feed = {"name": "구글뉴스-경남도", "url": "https://news.google.com/rss/search?q=test"}
+
+    for transient_status in (429, 503):
+        err_resp = MagicMock(status_code=transient_status, content=b"Service Unavailable")
+        client = MagicMock()
+        client.get.side_effect = [err_resp, ok_resp]
+
+        warnings: list[str] = []
+        sink_id = logger.add(warnings.append, level="WARNING")
+        try:
+            articles = collect_from_feed(feed, client=client, retry_delay=0)
+        finally:
+            logger.remove(sink_id)
+
+        assert client.get.call_count == 2
+        assert [a.title for a in articles] == ["경남도 보도자료"]
+        assert any("구글뉴스-경남도" in msg and str(transient_status) in msg for msg in warnings)
+
+
+def test_collect_from_feed_warns_on_4xx_without_retry_and_on_persistent_5xx():
+    """HTTP 404 등 비재시도 4xx는 재시도 없이, 5xx 연속 실패는 1회 재시도 후 WARNING을 남기고 빈 목록을 반환한다."""
+    feed = {"name": "구글뉴스-경남도", "url": "https://news.google.com/rss/search?q=test"}
+
+    # 404: 재시도 없이 즉시 WARNING
+    client_404 = MagicMock()
+    client_404.get.return_value = MagicMock(status_code=404, content=b"Not Found")
+    warnings_404: list[str] = []
+    sink_id = logger.add(warnings_404.append, level="WARNING")
+    try:
+        res_404 = collect_from_feed(feed, client=client_404, retry_delay=0)
+    finally:
+        logger.remove(sink_id)
+
+    assert res_404 == []
+    assert client_404.get.call_count == 1
+    assert any("구글뉴스-경남도" in msg and "404" in msg for msg in warnings_404)
+
+    # 500 연속: 1회 재시도(총 2회 호출) 후 WARNING
+    client_500 = MagicMock()
+    client_500.get.return_value = MagicMock(status_code=500, content=b"Internal Server Error")
+    warnings_500: list[str] = []
+    sink_id = logger.add(warnings_500.append, level="WARNING")
+    try:
+        res_500 = collect_from_feed(feed, client=client_500, retry_delay=0)
+    finally:
+        logger.remove(sink_id)
+
+    assert res_500 == []
+    assert client_500.get.call_count == 2
+    assert any("구글뉴스-경남도" in msg and "500" in msg for msg in warnings_500)
+
+
+def test_collect_from_feed_retries_once_on_network_or_timeout_error():
+    """타임아웃·네트워크 오류 시 1회 재시도하고, 연속 실패 시 매체명·원인을 WARNING으로 남긴다."""
+    feed = {"name": "구글뉴스-경남도", "url": "https://news.google.com/rss/search?q=test"}
+    ok_resp = MagicMock(status_code=200, content=_rss([("재시도 성공 기사", "요약")]))
+
+    # 1차 타임아웃 → 2차 성공
+    client_recover = MagicMock()
+    client_recover.get.side_effect = [httpx.ReadTimeout("read timed out"), ok_resp]
+    warnings_recover: list[str] = []
+    sink_id = logger.add(warnings_recover.append, level="WARNING")
+    try:
+        articles = collect_from_feed(feed, client=client_recover, retry_delay=0)
+    finally:
+        logger.remove(sink_id)
+
+    assert client_recover.get.call_count == 2
+    assert [a.title for a in articles] == ["재시도 성공 기사"]
+    assert any("구글뉴스-경남도" in msg and "read timed out" in msg for msg in warnings_recover)
+
+    # 2회 연속 연결 오류 → WARNING + 빈 목록
+    client_fail = MagicMock()
+    client_fail.get.side_effect = [
+        httpx.ConnectError("connection reset"),
+        httpx.ConnectError("connection reset"),
+    ]
+    warnings_fail: list[str] = []
+    sink_id = logger.add(warnings_fail.append, level="WARNING")
+    try:
+        articles_fail = collect_from_feed(feed, client=client_fail, retry_delay=0)
+    finally:
+        logger.remove(sink_id)
+
+    assert client_fail.get.call_count == 2
+    assert articles_fail == []
+    assert any("구글뉴스-경남도" in msg and "connection reset" in msg for msg in warnings_fail)
+
+
+def test_collect_from_feed_warns_on_bozo_with_zero_entries():
+    """HTTP 200이어도 깨진 XML/HTML(feed.bozo=True)이나 비피드 HTML로 entries가 0건이면 WARNING 로그를 남긴다."""
+    feed = {"name": "구글뉴스-경남도", "url": "https://news.google.com/rss/search?q=test"}
+
+    # 1. 깨진 HTML/XML (feed.bozo=True, entries=0) → 파싱 오류 WARNING
+    client_bozo = MagicMock()
+    client_bozo.get.return_value = MagicMock(
+        status_code=200,
+        content=b"<!DOCTYPE html><html><body><br>Sorry, unusual traffic detected</body></html>",
+    )
+    warnings_bozo: list[str] = []
+    sink_id = logger.add(warnings_bozo.append, level="WARNING")
+    try:
+        articles = collect_from_feed(feed, client=client_bozo, retry_delay=0)
+    finally:
+        logger.remove(sink_id)
+
+    assert articles == []
+    assert any("구글뉴스-경남도" in msg and "파싱 오류" in msg for msg in warnings_bozo)
+
+    # 2. 문법 오류는 없지만 RSS/Atom이 아닌 HTML 응답 (version='', entries=0) → WARNING
+    client_html = MagicMock()
+    client_html.get.return_value = MagicMock(
+        status_code=200,
+        content=b"<html><body>Access Denied</body></html>",
+    )
+    warnings_html: list[str] = []
+    sink_id = logger.add(warnings_html.append, level="WARNING")
+    try:
+        articles_html = collect_from_feed(feed, client=client_html, retry_delay=0)
+    finally:
+        logger.remove(sink_id)
+
+    assert articles_html == []
+    assert any("구글뉴스-경남도" in msg and "피드 형식이 아닌 응답" in msg for msg in warnings_html)
+
+    # 3. 정상 빈 RSS 피드는 WARNING을 남기지 않는다
+    client_empty_rss = MagicMock()
+    client_empty_rss.get.return_value = MagicMock(status_code=200, content=_rss([]))
+    warnings_empty: list[str] = []
+    sink_id = logger.add(warnings_empty.append, level="WARNING")
+    try:
+        articles_empty = collect_from_feed(feed, client=client_empty_rss, retry_delay=0)
+    finally:
+        logger.remove(sink_id)
+
+    assert articles_empty == []
+    assert warnings_empty == []
