@@ -11,6 +11,9 @@ from loguru import logger
 
 from src.collect import Article
 from src.section_builder import (
+    _DATE_OR_NUM_TOKEN_RE,
+    _STAGE_PRE_EVENT_KEYWORDS,
+    _STAGE_RESOLUTION_KEYWORDS,
     _extract_local_conflict_regions,
     _has_stage_conflict,
     _matches_by_event_tokens,
@@ -40,6 +43,66 @@ CROSS_RUN_TOKEN_MIN_OVERLAP = 0.50
 CROSS_RUN_MIN_SHARED_HIGH = 1
 CROSS_RUN_MIN_SHARED_MEDIUM = 2
 CROSS_RUN_MIN_SHARED_STRICT = 3
+
+# 이미 종료·확정된 사안의 구식 예고·대비 기사 재발송 차단 키워드 (2026-12-11 추가)
+# - 노동·파업 종료·타결 표현(이미 발송된 기사 기준)
+_STALE_LABOR_RESOLVED_KEYWORDS: tuple[str, ...] = (
+    "잠정합의",
+    "잠정 합의",
+    "최종합의",
+    "최종 합의",
+    "타결",
+    "파업 유보",
+    "파업유보",
+    "파업 철회",
+    "파업철회",
+    "파업 종료",
+    "파업종료",
+)
+# - 일반 종료·해제 표현 (타 주제 오차단을 막기 위해 주제·사건 핵심어가 함께 겹칠 때만 적용)
+_STALE_GENERAL_RESOLVED_KEYWORDS: tuple[str, ...] = (
+    "종료",
+    "해제",
+)
+# - 새로 들어온 구식 예고·대비 기사 판별 표현
+_STALE_PRE_EVENT_KEYWORDS: tuple[str, ...] = (
+    "파업예고",
+    "파업 예고",
+    "총파업 예고",
+    "총파업 대비",
+    "파업 대비",
+    "비상수송",
+    "비상상황실",
+    "돌입 예고",
+    "돌입예고",
+    "파업 초읽기",
+    "파업 기로",
+    "협상결렬",
+    "협상 결렬",
+)
+# 구식 예고 기사 주제 비교 시 주체명(철도노조↔철도노사 등)을 추출하기 위한 접미사·접두사
+_ACTOR_SUFFIXES: tuple[str, ...] = (
+    "노동조합",
+    "총연맹",
+    "노조",
+    "노사",
+    "지부",
+    "본조",
+    "조합",
+    "연대",
+    "노련",
+)
+_ACTOR_PREFIXES: tuple[str, ...] = ("전국", "경남")
+# 단계·행위 일반어(주체 일치 근거로 삼지 않음 — 예: '총파업'만으로 철도와 화물연대를 묶는 오탐 방지)
+_STALE_STAGE_STOPWORDS: frozenset[str] = frozenset({
+    "파업", "총파업", "전면파업", "부분파업", "경고파업",
+    "예고", "대비", "돌입", "유보", "철회", "종료", "해제",
+    "타결", "합의", "잠정", "최종", "협상", "결렬", "가동",
+    "운영", "투입", "준비", "체제", "체계", "비상", "비상수송",
+    "비상수송대책", "비상수송대책상황실", "비상상황실", "비상대책",
+    "예비차량", "예비버스", "앞두고", "초읽기", "기로",
+    "수정의결", "원안가결", "극적", "전격", "정상", "정상화", "운행",
+})
 
 
 def filter_seen(articles: list[Article], storage: Storage) -> list[Article]:
@@ -85,6 +148,100 @@ def _has_region_conflict(norm_a: str, norm_b: str) -> bool:
     return bool(regions_a and regions_b and not (regions_a & regions_b))
 
 
+def _is_forward_stage_progression(new_title: str, sent_title: str) -> bool:
+    """이미 발송된 기사가 예고·대비 단계이고 새 기사가 잠정합의·타결·파업유보 등 전개 반전인지 확인한다."""
+    new_text = new_title or ""
+    sent_text = sent_title or ""
+    new_is_res = any(kw in new_text for kw in _STAGE_RESOLUTION_KEYWORDS)
+    sent_is_res = any(kw in sent_text for kw in _STAGE_RESOLUTION_KEYWORDS)
+    sent_is_pre = any(kw in sent_text for kw in _STAGE_PRE_EVENT_KEYWORDS)
+    return new_is_res and sent_is_pre and not sent_is_res
+
+
+def _extract_stale_subject_tokens(canonical_text: str) -> set[str]:
+    """구식 예고 기사 판정용 사건 주체 핵심어를 추출한다(예: 철도노조·철도노사 → '철도')."""
+    base_tokens = extract_event_tokens(canonical_text)
+    subjects: set[str] = set()
+    for token in base_tokens:
+        if token in _STALE_STAGE_STOPWORDS or _DATE_OR_NUM_TOKEN_RE.match(token):
+            continue
+        subjects.add(token)
+        # 노조·노사·노동조합 등 접미사를 벗겨 같은 주체('철도노조' ↔ '철도노사')를 연결한다
+        for suffix in _ACTOR_SUFFIXES:
+            if token.endswith(suffix) and len(token) > len(suffix) + 1:
+                stem = token[: -len(suffix)]
+                if stem not in _STALE_STAGE_STOPWORDS:
+                    subjects.add(stem)
+                for prefix in _ACTOR_PREFIXES:
+                    if stem.startswith(prefix) and len(stem) > len(prefix) + 1:
+                        inner = stem[len(prefix):]
+                        if inner not in _STALE_STAGE_STOPWORDS:
+                            subjects.add(inner)
+                break
+    return subjects
+
+
+def _is_stale_pre_event_of_resolved(
+    title: str,
+    sent_title: str,
+    norm_a: str,
+    norm_b: str,
+    canon_a: str,
+    canon_b: str,
+    summary: str = "",
+    sent_ai_summary: str = "",
+) -> bool:
+    """이미 종료·확정된 사안(잠정 합의·타결·파업 유보·종료·해제)의 구식 예고·대비 기사인지 판정한다.
+
+    - 반대 방향(예고 → 타결)은 통과시키고, 이미 타결·유보·종료된 뒤 뒤늦게 들어온
+      같은 주제의 예고·비상수송·대비 기사만 중복으로 차단한다.
+    - 서로 다른 노조·주체(예: 철도노사 타결 vs 화물연대 총파업 예고)는 주체 핵심어가
+      겹치지 않으므로 오차단하지 않는다.
+    """
+    raw_new_title = title or ""
+    raw_sent_title = sent_title or ""
+    new_combined = f"{raw_new_title} {summary or ''}"
+    sent_combined = f"{raw_sent_title} {sent_ai_summary or ''}"
+
+    # 새 기사 제목 자체가 결과·해결 단계이면 구식 예고 기사가 아니다
+    if any(kw in raw_new_title for kw in (*_STALE_LABOR_RESOLVED_KEYWORDS, *_STAGE_RESOLUTION_KEYWORDS)):
+        return False
+
+    sent_labor_resolved = any(kw in raw_sent_title for kw in _STALE_LABOR_RESOLVED_KEYWORDS)
+    sent_general_resolved = any(kw in raw_sent_title for kw in _STALE_GENERAL_RESOLVED_KEYWORDS)
+    if not (sent_labor_resolved or sent_general_resolved):
+        return False
+
+    if not any(kw in new_combined for kw in _STALE_PRE_EVENT_KEYWORDS):
+        return False
+
+    # 이미 발송된 종료 기사가 특정 시군 한정이면, 해당 시군과 무관한 광역·전국 예고 기사는 차단하지 않는다
+    regions_a = _extract_local_conflict_regions(norm_a)
+    regions_b = _extract_local_conflict_regions(norm_b)
+    if regions_b and not (regions_a & regions_b):
+        return False
+
+    subjects_a = _extract_stale_subject_tokens(canon_a)
+    subjects_b = _extract_stale_subject_tokens(canon_b)
+    if not subjects_a or not subjects_b:
+        return False
+
+    exact_subj, matched_subj = match_event_tokens(subjects_a, subjects_b)
+    if not matched_subj:
+        return False
+
+    # 1. 노동·파업 타결/유보/철회/종료 기사 vs 같은 주체의 파업 예고·비상수송·대비 기사
+    if sent_labor_resolved:
+        return True
+
+    # 2. 일반 종료·해제 기사는 양쪽 모두 '파업'이 명시되거나 고유 주체 핵심어 2개 이상이 겹칠 때만 차단
+    both_strike = ("파업" in new_combined) and ("파업" in sent_combined)
+    if both_strike or len(exact_subj) >= 2:
+        return True
+
+    return False
+
+
 def is_duplicate_of_sent_title(
     title: str,
     sent_title: str,
@@ -110,11 +267,28 @@ def is_duplicate_of_sent_title(
     if _has_region_conflict(norm_a, norm_b):
         return False
 
-    if _has_stage_conflict(title, sent_title):
+    # 전개 반전 보호(예고·대비 기발송 → 잠정합의·타결·파업유보 신규)는 중복으로 막지 않는다.
+    if _is_forward_stage_progression(title, sent_title):
         return False
 
     canon_a = canonicalize_title_for_matching(norm_a)
     canon_b = canonicalize_title_for_matching(norm_b)
+
+    # 반대로 종료·확정 단계가 이미 발송된 뒤 같은 주제의 구식 예고·대비 기사가 오면 중복 차단한다.
+    if _is_stale_pre_event_of_resolved(
+        title,
+        sent_title,
+        norm_a,
+        norm_b,
+        canon_a,
+        canon_b,
+        summary=summary,
+        sent_ai_summary=sent_ai_summary,
+    ):
+        return True
+
+    if _has_stage_conflict(title, sent_title):
+        return False
 
     sim = _title_similarity(canon_a, canon_b)
     sorted_a = " ".join(sorted(canon_a.split()))

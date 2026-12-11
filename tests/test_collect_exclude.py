@@ -744,3 +744,95 @@ def test_pdf_newspaper_urls_excluded_case_insensitively():
     }
     articles = _collect(feed, content)
     assert [a.title for a in articles] == ["경남 산단 노동자 안전대책 촉구"]
+
+
+def test_metro_and_capital_region_articles_excluded_from_gyeongnam_alerts_1211():
+    """12/11 보강: 구글알리미-경남도의회로 유입된 수도권·광역시 기사는 차단하고 경남 지명 동반 시 통과한다."""
+    rules = load_collect_exclude_rules()
+    other_kws = set(rules.get("other_region_exclude_keywords", []))
+    # 부산·울산 단독 키워드는 부울경 광역 기사 오차단 방지를 위해 넣지 않는다
+    assert "부산" not in other_kws
+    assert "울산" not in other_kws
+    for kw in ("인천경찰청", "성남시의회", "경기도", "서울시", "광주시", "부천시", "용인시"):
+        assert kw in other_kws
+
+    news_url = _google_redirect("https://www.yna.co.kr/view/AKR202612110001")
+
+    # 1. 수도권·광역시 단독 기사(인천경찰청, 성남시의회, 경기도 용인, 광주시, 서울시) → 차단
+    blocked_cases = [
+        (
+            "현직 경찰 간부 성매매 혐의 입건…인천경찰청, 직위해제 - 연합뉴스",
+            "인천경찰청은 부천시 일대에서 적발된 현직 경찰 간부를 직위해제했다.",
+        ),
+        (
+            "성남시의회, 내년도 예산안 심사 돌입 - 중부일보",
+            "성남시의회가 내년도 본예산안 심사에 들어갔다.",
+        ),
+        (
+            "경기도 용인 반도체 산단 전력망 구축 논의 - 경기일보",
+            "경기도와 용인시가 산단 기반시설 협의를 진행했다.",
+        ),
+        (
+            "광주시, 공공돌봄 통합지원 확대 발표 - 광주일보",
+            "광주시청이 내년 돌봄 예산을 늘리기로 했다.",
+        ),
+        (
+            "서울시, 청년 주거지원 사업 개편 - 서울신문",
+            "서울시청이 청년 월세 지원 기준을 손본다.",
+        ),
+    ]
+    for title, summary in blocked_cases:
+        reason = get_collect_exclude_reason(
+            news_url,
+            title,
+            rules,
+            scope="gyeongnam",
+            is_untrusted=True,
+            summary=summary,
+            source="구글알리미-경남도의회",
+        )
+        assert reason is not None and "타 시도 기사" in reason, f"차단되어야 함: {title}"
+
+    # 2. 경남 지명이 함께 등장하는 기사 → 예외로 통과
+    allowed_cases = [
+        (
+            "인천경찰청·경남경찰청, 광역 사이버범죄 합동수사 성과 발표",
+            "양 기관이 창원·인천 공조 수사로 피의자를 검거했다.",
+        ),
+        (
+            "경기도·경남도, 지방의회 정책지원관 제도 공동 건의",
+            "경남도의회와 경기도가 국회에 공동 건의문을 전달했다.",
+        ),
+        (
+            "광주시·진주시, 남부권 문화관광 교류 협약",
+            "경남 진주시와 광주시가 상생 협력을 추진한다.",
+        ),
+    ]
+    for title, summary in allowed_cases:
+        reason = get_collect_exclude_reason(
+            news_url,
+            title,
+            rules,
+            scope="gyeongnam",
+            is_untrusted=True,
+            summary=summary,
+            source="구글알리미-경남도의회",
+        )
+        assert reason is None, f"경남 지명 동반 기사가 오차단됨: {title} ({reason})"
+
+    # 3. collect_from_feed 종단 검증 (구글알리미-경남도의회)
+    content = _rss_with_links([
+        ("현직 경찰 간부 성매매 혐의 입건…인천경찰청, 직위해제", _google_redirect("https://example.com/incheon")),
+        ("성남시의회, 내년도 예산안 심사 돌입", _google_redirect("https://example.com/seongnam")),
+        ("경기도 용인 반도체 산단 전력망 협의", _google_redirect("https://example.com/yongin")),
+        ("광주시, 청년 일자리 대책 발표", _google_redirect("https://example.com/gwangju")),
+        ("경남도의회·경기도, 지방재정 분권 공동 촉구", _google_redirect("https://example.com/gn-gg")),
+    ])
+    feed_council = {
+        "name": "구글알리미-경남도의회",
+        "url": "https://www.google.com/alerts/feeds/test",
+        "scope": "gyeongnam",
+        "trusted": False,
+    }
+    collected = _collect(feed_council, content)
+    assert [a.title for a in collected] == ["경남도의회·경기도, 지방재정 분권 공동 촉구"]
