@@ -178,3 +178,108 @@ async def test_주간요약_예외발생시_관리자_오류알림_발송(monkey
     assert bot_token == "fake-bot-token"
     assert admin_id == "admin-123"
     mock_storage.prune.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_브리핑_파이프라인이_본문보완후_정의당_오분류를_재검증하고_48시간_AI요약_중복제거를_연동한다(monkeypatch):
+    """Step 3에서 (제목, AI 요약) 기반 중복 제거를 호출하고 Step 5-b 직후 정의당 오분류를 재검증·재배치한다."""
+    from src.collect import Article
+    from src.main import run_pipeline
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-anthropic")
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-openai")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake-bot")
+    monkeypatch.setenv("TELEGRAM_CHANNEL_ID", "fake-chan")
+    monkeypatch.setenv("TELEGRAM_ADMIN_USER_ID", "fake-admin")
+
+    sonsol = Article(
+        title="손솔, 법관 집단행동 내막 공개…탄핵 반대 동참 40%뿐 - OBC 더원방송",
+        url="https://example.com/sonsol",
+        source="구글알리미-정의당",
+        summary="",
+    )
+    unrelated = Article(
+        title="Reform Party holds press conference",
+        url="https://example.com/reform",
+        source="구글알리미-정의당",
+        summary="",
+    )
+
+    mock_storage = MagicMock()
+    mock_storage.get_seen_hashes.return_value = set()
+    mock_storage.get_recent_sent_articles.return_value = [
+        ("기발송 기사", "기발송 AI 요약")
+    ]
+    mock_storage.get_monthly_cost.return_value = 0.0
+
+    def fake_classify(arts, _key):
+        for a in arts:
+            a.category = "justice_party"
+            a.importance = 4
+            a.scope = "national"
+            a.classified_ok = True
+        return arts, 10, 5
+
+    def fake_enrich(arts, skip_jina=False):
+        for a in arts:
+            if "손솔" in a.title:
+                a.summary = "손솔 진보당 의원은 국회 법사위 긴급현안질의에서 표결 수치를 공개했다."
+                a.body_fetched = True
+            elif "Reform" in a.title:
+                a.summary = "개혁신당 지도부가 국회에서 기자회견을 열고 입장을 밝혔다."
+                a.body_fetched = True
+
+    summarized_urls: list[str] = []
+
+    def fake_summarize(arts, _key, _monthly):
+        summarized_urls.extend(a.url for a in arts)
+        for a in arts:
+            a.ai_summary = "요약 완료"
+        return arts, 20, 10
+
+    captured_sections: list = []
+
+    def fake_format(sections, _total, _stmt_map):
+        captured_sections.extend(sections)
+        return "브리핑 본문"
+
+    dedupe_spy = MagicMock(side_effect=lambda arts, **kwargs: arts)
+
+    from contextlib import ExitStack
+
+    patches = [
+        patch("src.main.setup_logger"),
+        patch("src.main.load_dotenv"),
+        patch("src.main.Storage", return_value=mock_storage),
+        patch("src.main.load_feeds", return_value=[]),
+        patch("src.scrape.load_scrape_config", return_value=[]),
+        patch("src.main.collect_all", return_value=[sonsol, unrelated]),
+        patch("src.main.scrape_all", return_value=[]),
+        patch("src.main.filter_seen", side_effect=lambda arts, _s: arts),
+        patch("src.main.deduplicate_similar", dedupe_spy),
+        patch("src.main.prefilter_articles", side_effect=lambda arts, _t: (arts, 0)),
+        patch("src.main.enrich_rss_articles_with_body", return_value=MagicMock(attempts=0, failures=0, reasons={})),
+        patch("src.main.notify_jina_failures", AsyncMock()),
+        patch("src.main.classify_articles", side_effect=fake_classify),
+        patch("src.main.apply_keyword_boost", side_effect=lambda arts: arts),
+        patch("src.main.apply_trusted_boost", side_effect=lambda arts, _t: arts),
+        patch("src.main.attach_issue_context", side_effect=lambda arts, _s: arts),
+        patch("src.main.enrich_primary_articles_for_summary", side_effect=fake_enrich),
+        patch("src.main.summarize_articles", side_effect=fake_summarize),
+        patch("src.main.format_briefing", side_effect=fake_format),
+        patch("src.main.send_telegram", AsyncMock(return_value=True)),
+        patch("src.main.send_error_alert", AsyncMock(return_value=True)),
+    ]
+    with ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        await run_pipeline()
+
+    # Step 3: get_recent_sent_articles 결과가 recent_articles 인자로 전달된다
+    mock_storage.get_recent_sent_articles.assert_called_once()
+    assert dedupe_spy.call_args.kwargs["recent_articles"] == [("기발송 기사", "기발송 AI 요약")]
+
+    # Step 5-b 직후 재검증: 개혁신당 기사는 요약·발송에서 제외, 손솔 기사는 연대정당(9번)으로 이동
+    assert summarized_urls == ["https://example.com/sonsol"]
+    assert [s.number for s in captured_sections] == [9]
+    assert captured_sections[0].groups[0].primary.category == "allied_parties"

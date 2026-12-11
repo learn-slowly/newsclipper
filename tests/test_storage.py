@@ -212,6 +212,59 @@ def test_get_recent_sent_titles_only_returns_sent_within_hours():
         assert titles == ["최근 발송 기사"]
 
 
+def test_get_recent_sent_articles_returns_title_and_ai_summary_within_hours():
+    """최근 N시간 이내 실제 발송된 기사의 (제목, AI 요약) 튜플 목록을 반환하고 기존 제목 조회와 호환된다."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = Path(tmpdir) / "test_recent_sent_articles.db"
+        storage = Storage(db_path)
+
+        now = datetime.now()
+        within_48h = (now - timedelta(hours=10)).isoformat()
+        older_72h = (now - timedelta(hours=72)).isoformat()
+        today = now.strftime("%Y-%m-%d")
+
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            """INSERT INTO articles
+               (url_hash, url, title, source, ai_summary, briefing_date, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                "s1",
+                "https://example.com/s1",
+                "경남도 ‘지역 맞춤형 필수의료’ 판 짠다… 344억 투입·건강의료국 신설",
+                "구글뉴스-경남도",
+                "경남도는 344억 원 규모의 지역주도 의료공백 해소 지원사업과 건강의료국 신설을 추진한다.",
+                today,
+                within_48h,
+            ),
+        )
+        conn.execute(
+            """INSERT INTO articles
+               (url_hash, url, title, source, ai_summary, briefing_date, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            ("s2", "https://example.com/s2", "미발송 기사", "경남도민일보", "   ", today, within_48h),
+        )
+        conn.execute(
+            """INSERT INTO articles
+               (url_hash, url, title, source, ai_summary, briefing_date, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            ("s3", "https://example.com/s3", "72시간 전 기사", "경남도민일보", "오래된 요약", today, older_72h),
+        )
+        conn.commit()
+        conn.close()
+
+        sent_articles = storage.get_recent_sent_articles(hours=48)
+        assert sent_articles == [
+            (
+                "경남도 ‘지역 맞춤형 필수의료’ 판 짠다… 344억 투입·건강의료국 신설",
+                "경남도는 344억 원 규모의 지역주도 의료공백 해소 지원사업과 건강의료국 신설을 추진한다.",
+            )
+        ]
+        assert storage.get_recent_sent_titles(hours=48) == [
+            "경남도 ‘지역 맞춤형 필수의료’ 판 짠다… 344억 투입·건강의료국 신설"
+        ]
+
+
 def test_get_recent_sent_alert_titles_only_returns_sent_within_hours():
     """최근 N시간 이내 sent_alert=1로 실제 발송된 속보 제목만 반환한다"""
     with tempfile.TemporaryDirectory() as tmpdir:

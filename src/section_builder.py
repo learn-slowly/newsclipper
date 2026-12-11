@@ -16,6 +16,7 @@ import re
 from loguru import logger
 
 from src import MIN_CONTENT_LENGTH
+from src.classify import resolve_justice_party_category
 from src.collect import Article, _is_google_redirect_url, is_google_news_article_url, is_video_url
 
 
@@ -35,8 +36,27 @@ EVENT_TOKEN_MIN_SIMILARITY = 0.15
 EVENT_TOKEN_COMPOUND_MIN_LENGTH = 6
 EVENT_TOKEN_MATCHED_MIN_CHARS = 5
 
+# 본문/요약 앞부분 기반 고유 사실 매칭 상수 (2026-12-10 보강)
+BODY_FACT_MAX_CHARS = 500              # 본문·AI 요약에서 사실 핵심어를 추출할 앞부분 최대 글자 수
+BODY_FACT_MIN_BODY_CHARS = 30          # 한쪽 본문이 실질적으로 존재한다고 보는 최소 글자 수
+BODY_FACT_MIN_SHARED_STRONG = 4        # 금액/숫자 없이 고유 사실 핵심어만으로 매칭할 최소 개수
+BODY_FACT_MIN_STRONG_WITH_NUM = 2      # 금액/숫자 1개 이상 일치 시 필요한 고유 핵심어 최소 개수
+BODY_FACT_EDITORIAL_MIN_STRONG = 4     # 사설·칼럼과 스트레이트 보도 병합 시 필요한 고유 핵심어 최소 개수
+BODY_FACT_TITLE_ONLY_MIN_STRONG = 3    # 한쪽이 제목뿐일 때 다른 쪽 본문/요약과 겹쳐야 하는 최소 고유 핵심어 개수
+BODY_FACT_TITLE_ONLY_MIN_OVERLAP = 0.50
+BODY_FACT_STRONG_MIN_TOTAL_CHARS = 12  # 숫자 없는 본문 사실 매칭 시 고유 핵심어 합산 최소 글자 수
+BODY_FACT_NUM_STRONG_MIN_CHARS = 6     # 숫자 일치 시 고유 핵심어 합산 최소 글자 수
+COMPOUND_JOIN_MIN_LENGTH = 4           # 띄어쓰기 차이 복합어 결합 일치 최소 길이
+
 # 대표 기사 선정 시 "본문이 넉넉한 일반 기사"로 보는 기준 길이 (80~110자 구글알리미 미리보기와 구분)
 RICH_CONTENT_LENGTH = 200
+
+# 대응 필요도 정렬 가중치 (같은 중요도 내 우선순위: high=2 > medium=1 > none=0)
+RESPONSE_NEEDED_PRIORITY: dict[str, int] = {
+    "high": 2,
+    "medium": 1,
+    "none": 0,
+}
 
 # 비교용 제목 정규화 패턴 (화면 표시용 article.title은 절대 수정하지 않음)
 _TRAILING_MEDIA_RE = re.compile(r"\s+[-|ㅣ]\s+[^-|ㅣ]+$")
@@ -85,7 +105,128 @@ _CANONICAL_PHRASE_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"섬\s+진료"), "병원선 진료"),
     (re.compile(r"세관\s+출입국"), "국제공항 세관 출입국"),
     (re.compile(r"탄핵소추안"), "탄핵안"),
+    # 2026-12-10 보강: 띄어쓰기·유사 표현 통일 (비상수송대책 상황실, 철도파업, 민선 9기, 지역 주도 등)
+    (re.compile(r"민선\s+(\d+)기"), r"민선\1기"),
+    (re.compile(r"지역\s+주도"), "지역주도"),
+    (re.compile(r"비상수송대책\s+상황실"), "비상수송대책상황실"),
+    (re.compile(r"비상수송(?:대책상황실|대책본부|대책|체제|체계)"), "비상수송대책"),
+    (re.compile(r"(?<![가-힣])철도파업"), "철도노조 파업"),
+    (re.compile(r"파업예고"), "파업 예고"),
+    (re.compile(r"예비(?:차량|버스)"), "예비차량"),
+    (re.compile(r"소형모듈원전"), "소형모듈원자로"),
 )
+
+# 방송 원고·통신사 바이라인·언론사 저작권 고지 등 본문 정형 잡음 제거 패턴
+_BODY_NOISE_RE = re.compile(
+    r"(?:\[(?:앵커|리포트|기자|[^\]]{1,15})\]|<(?:앵커|기자|리포트)>|속보\s*=|"
+    r"\([^)]{1,20}=\s*[^)]{1,15}\)\s*[가-힣]{2,4}\s*기자\s*=|"
+    r"<[^<>]*(?:저작권|무단전재|재배포)[^<>]*>|"
+    r"[가-힣]{2,4}\s*기자의\s*다른기사\s*검색)"
+)
+# 한국어 서술어·어미로 끝나는 일반 동사/형용사 제거 (본문 고유 명사 추출 정밀도 향상)
+_VERB_ENDING_RE = re.compile(
+    r"(?:했다|됐다|된다|한다|있다|없다|였다|았다|었다|습니다|입니다|겠다|했다며|한다고|된다고|"
+    r"이라며|이라고|밝혔|말했|전했|보였|나타났|이어졌|드러났|확인됐|예상된|전망된|추진한|추진된|"
+    r"진행한|진행된|마련한|마련된|열렸다|열린|가졌다|내놨다|제시했|요구했|촉구했|건의했|전달했|"
+    r"기록했|증가했|감소했|줄었다|늘었다|올랐다|내렸다|선정됐|추정된|알려졌|전해졌)$"
+)
+
+# 금액·인원·대수·건수·소수점 비율 등 사건 특정 숫자 사실 추출 패턴
+_NUM_EOK_RE = re.compile(r"(\d+)억")
+_NUM_JO_RE = re.compile(r"(\d+)조")
+_NUM_MANWON_RE = re.compile(r"(\d{2,})만원")
+_NUM_MAN_MYEONG_RE = re.compile(r"(\d+)만\s*(\d{1,4})?명")
+_NUM_MYEONG_RE = re.compile(r"(?<!\d)(\d{2,})명")
+_NUM_DAE_RE = re.compile(r"(?<!\d)(\d{2,})대(?![학통])")
+_NUM_COUNT_RE = re.compile(r"(?<!\d)(\d{2,})(?:개소|곳|개|건)")
+_NUM_PERCENT_RE = re.compile(r"(\d+\.\d+)%")
+_NUM_MANTON_RE = re.compile(r"(\d{2,})만\s*(?:t|톤)", re.IGNORECASE)
+
+# 사건 단계 반전(예고/대비 vs 잠정합의/파업유보/타결/수정의결) 충돌 차단 키워드
+_STAGE_RESOLUTION_KEYWORDS = (
+    "잠정합의", "잠정 합의", "최종합의", "최종 합의", "파업 유보", "파업유보",
+    "파업 철회", "파업철회", "파업 종료", "타결", "수정의결", "원안가결",
+)
+_STAGE_PRE_EVENT_KEYWORDS = (
+    "파업예고", "파업 예고", "총파업 예고", "총파업 대비", "비상수송", "비상상황실",
+    "심사 돌입", "심의 돌입", "협상결렬", "협상 결렬", "파업 초읽기", "파업 기로",
+)
+
+# 날짜·순번·비율·순수 금액/수치 토큰 판별 (본문 고유 텍스트 핵심어에서 제외해 숫자 중복 카운트 및 날짜 오탐 방지)
+_DATE_OR_NUM_TOKEN_RE = re.compile(
+    r"^(?:제?\d+(?:\.\d+)?[년월일시분초회차기개곳건명원억조만%대]+|\d+(?:\.\d+)?%?|\d+만\d*[명원]?)$"
+)
+# '~도'가 조사가 아니라 한자어 어근인 복합명사 보호 (예: 지역주도 → 지역주 방지)
+_PROTECTED_DO_SUFFIXES = (
+    "주도", "제도", "속도", "온도", "연도", "강도", "밀도", "한도", "철도", "수도", "지도", "보도", "태도", "정도",
+)
+# 제목 교량(title bridge) 검사 시 무시할 일반 기관·지역·상투어
+_TITLE_BRIDGE_IGNORED = frozenset({
+    "경남", "경남도", "경상남도", "경남도의회", "도의회", "시의회", "군의회",
+    "도의원", "시의원", "군의원", "의원", "경남교육청", "경남도교육청", "교육청",
+    "양산", "양산시", "김해", "김해시", "창원", "창원시", "창원특례시",
+    "진주", "진주시", "거제", "거제시", "통영", "밀양", "사천", "마산", "진해",
+    "부산", "울산", "전국", "지역", "도내", "시민", "도민", "정부", "국회",
+    "내년", "올해", "오늘", "내일", "지난", "최근", "내년부터", "역대", "최대",
+    "촉구", "발표", "추진", "개최", "운영", "지원", "강화", "대책", "방안",
+    "마련", "계획", "사업", "관련", "확대", "반발", "우려", "요구", "지적",
+    "발의", "통과", "논의", "검토", "진행", "실시", "논란", "확보", "개선",
+    "예산", "예산안", "조례", "조례안", "심사", "심의", "본회의", "정례회",
+    "예결위", "예결특위", "위원회", "기자회견", "성명", "사설", "칼럼",
+    "그대로", "여부", "밀양시장", "통영시장", "사천시장", "양산시장", "김해시장", "창원시장", "진주시장", "거제시장",
+})
+
+# 본문 고유 사실 핵심어에서 제외할 일반 기관·직함·법원 접미사
+_BODY_GENERIC_SUFFIXES = (
+    "위원회", "시의회", "도의회", "군의회", "지방법원", "지법", "단독", "판사",
+    "시장", "군수", "구청장", "경찰서", "경찰청", "교육청", "노동조합",
+)
+# '40대', '50대' 등 연령대 표현은 차량/장비 대수(예: 68대)에서 제외
+_AGE_DECADE_NUMS = frozenset({10, 20, 30, 40, 50, 60, 70, 80, 90})
+
+# 본문 고유 사실 매칭에서 광범위 주제어·상투어·법원/의회/보도자료 정형어를 제외하기 위한 보조 목록
+_BROAD_BODY_WORDS = frozenset({
+    "청년", "청년층", "일자리", "취업자", "노동", "노동자", "근로자", "파업", "산재", "노조",
+    "기후", "환경", "탄소", "여성", "어르신", "노인", "아동", "복지", "돌봄", "의료", "병원",
+    "건강", "산업", "경제", "제조업", "조선", "방산", "기업", "주민", "시민", "도민", "국민",
+    "지자체", "행정", "행정통합", "공공", "공공의료", "시설", "안전", "현장", "피해", "예방",
+    "구축", "확충", "정비", "재정비", "개편", "출범", "신설", "투입", "유치", "기반", "체계",
+    "모델", "방향", "과제", "성과", "현황", "비전", "전략", "성장", "발전", "위기", "변화",
+    "방침", "예정", "시작", "종료", "유지", "평가", "수준", "규모", "비중", "비율", "증가",
+    "감소", "반등", "최소", "최고", "최다", "지난해", "상반기", "하반기", "이번", "이날",
+    "당초", "본격", "본격화", "적극", "직접", "전체", "전반", "각각", "모두", "특히", "다만",
+    "아울러", "한편", "현재", "당시", "이후", "이전", "이상", "이하", "분야", "부문", "기준",
+    "결과", "상황", "문제", "필요", "중요", "가능", "어려움", "부족", "한계", "격차", "심화",
+    "악화", "인구", "유출", "시군", "권역", "광역", "지방", "수도권", "국가", "글로벌", "세계",
+    "최강", "미래", "혁신", "공약", "시정", "도정", "의정", "부서", "기관", "단체", "협의",
+    "협력", "공동", "통합", "연대", "교류", "간담회", "토론회", "설명회", "회의", "위원장",
+    "관계자", "참석자", "담당자", "졸업자", "대학", "교사", "학부모", "공모", "주관", "보고",
+    "보고서", "분석", "조사", "건의", "해소", "지방비", "국비", "참석", "계획", "정책",
+    "방안", "추진", "운영", "지원", "확대", "강화", "개선", "조성", "확보", "도입", "선정",
+    "검토", "논의", "점검", "대책", "대응", "발표", "개최", "우려", "반발", "강조", "지적",
+    "설명", "열어", "위한", "대한", "관한", "따른", "있는", "없는", "하는", "되는", "같은",
+    "다른", "새로운", "다양한", "높은", "많은", "것으로", "따르면", "대해", "밝혀", "말해",
+    "전년", "전년도", "민선", "지역별", "맞춤형", "실효성", "생활권", "위기감", "추세",
+    # 보도자료·행사·기관 정형어 (교육청·지자체 별개 보도자료 오병합 방지)
+    "공유", "공유하기", "특강", "역량", "우수", "사례", "행사", "담당", "성과나눔회", "성과공유회",
+    "나눔회", "공유회", "지원사업", "사업별", "참여", "경상남도교육청", "경남도교육청",
+    "경상남도의회", "경상남도", "경남도지사", "대한민국", "권순기", "박종훈", "교육감",
+    # 법원·검찰·경찰 사건 정형어 (별개 재판/수사 기사 오병합 방지)
+    "혐의", "피고인", "재판부", "재판", "선고", "항소", "항소심", "기각", "징역", "벌금",
+    "판사", "법원", "검찰", "수사", "기소", "입건", "송치", "구속", "집행유예", "집유",
+    # 의회 정례회·5분 자유발언 정형어 (같은 회기 다른 의원 발언 오병합 방지)
+    "자유발언", "본회의", "정례회", "임시회", "상임위", "예결특위", "예결위", "행정사무감사",
+    "질의", "건의안", "조례안", "결의안", "대표발의", "만장일치", "의결", "통과", "심의",
+    "심사", "예비심사", "수정", "복원", "삭감", "증액", "문턱",
+    # 조사 잔여·일반 부사/동사
+    "등을", "등은", "등의", "등에", "등이", "등과", "등도", "것으", "것이", "것을", "것은", "것에",
+    "명의", "명이", "명을", "속에", "오히려", "밝혔다", "말했다", "전했다", "했다", "됐다",
+    "선정됐다고", "밝혔다고", "말했다고", "전했다고", "반영한", "여전", "잇따라", "무더기",
+    "앞두고", "따라", "위해", "통해", "비롯해", "가운데", "대상이", "대상을", "있으며",
+    "위반", "사업장", "적발", "지급", "체불", "계약", "의혹", "제기", "갈등", "해법",
+    "민주노총", "한국노총", "공공연대노조", "기금운용계획안", "양형", "기소된",
+    "여부", "그대로", "신규", "시는", "도는", "군은", "받고", "활용한", "종합적", "정지",
+})
 
 # 6자 이상 복합어라도 단독 일치만으로 병합하지 않을 기관·단체 접미사 (예: 달빛어린이병원 등 오병합 방지)
 _ORG_TOKEN_SUFFIXES = (
@@ -234,6 +375,10 @@ SECTION_DEFS = [
     (9, "노동당·녹색당·진보당 동향", "🤝🌿", "allied_parties", None),
     (10, "경남 시군 소식", "🏘", "regional_politics", "gyeongnam"),
 ]
+
+# 정의당·연대정당 섹션 번호 (Step 5-b 본문 보완 후 정당 오분류 재배치용)
+JUSTICE_PARTY_SECTION_NUMBERS = frozenset({7, 8})
+ALLIED_PARTIES_SECTION_NUMBER = 9
 
 # 시군 섹션 번호 (예전 이름 YANGSAN_SECTION_NUMBER도 같은 번호로 남겨 둔다)
 SIGUN_SECTION_NUMBER = 10
@@ -451,20 +596,14 @@ def build_sections(
             if region is None and _matches_topic_section(a, category, scope_filter)
         ]
         if matched:
-            matched.sort(
-                key=lambda a: (a.importance, _content_quality_tier(a), len((a.summary or "").strip())),
-                reverse=True,
-            )
+            matched.sort(key=_article_sort_key, reverse=True)
             per_section[number] = _group_similar(matched)
 
     if sigun_on:
         for region in regions:
             matched = [a for a, r in placed if r == region]
             if matched:
-                matched.sort(
-                    key=lambda a: (a.importance, _content_quality_tier(a), len((a.summary or "").strip())),
-                    reverse=True,
-                )
+                matched.sort(key=_article_sort_key, reverse=True)
                 per_section[(SIGUN_SECTION_NUMBER, region)] = _group_similar(matched)
 
     # 4-b. 섹션 간 같은 사건 중복 방지 (분량 제한 전에 병합해야 중복이 자리를 차지하지 않음)
@@ -518,6 +657,79 @@ def build_sections(
         ))
 
     return sections
+
+
+def revalidate_justice_party_sections(sections: list[Section]) -> list[Section]:
+    """Step 5-b 원문 보완 직후 정의당(섹션 7·8) 묶음을 재검증해 오분류를 재배치·제외한다.
+
+    - 원문 확인 결과 '정의당'이 없고 '진보당'·'노동당'·'녹색당'이 확인되면
+      category를 'allied_parties'로 교정하고 연대정당 섹션(9번)으로 이동한다.
+    - '정의당'도 연대정당명도 없고 본문이 충분히 확보된 경우에는
+      category를 'other'로 교정하고 발송 대상에서 제외한다.
+    - 이동·제외 결과 비어 버린 섹션은 목록에서 정리한다.
+    """
+    if not sections:
+        return []
+
+    moved_to_allied: list[ArticleGroup] = []
+    dropped_count = 0
+    updated_sections: list[Section] = []
+
+    for section in sections:
+        if section.number not in JUSTICE_PARTY_SECTION_NUMBERS:
+            updated_sections.append(section)
+            continue
+
+        remaining_groups: list[ArticleGroup] = []
+        for group in section.groups:
+            resolved = resolve_justice_party_category(group.primary)
+            if resolved == "justice_party":
+                remaining_groups.append(group)
+            elif resolved == "allied_parties":
+                group.primary.category = "allied_parties"
+                moved_to_allied.append(group)
+            else:
+                group.primary.category = "other"
+                dropped_count += 1
+
+        if remaining_groups:
+            section.groups = remaining_groups
+            section.articles = [a for g in remaining_groups for a in g.all_articles]
+            updated_sections.append(section)
+
+    if moved_to_allied:
+        allied_section = next(
+            (s for s in updated_sections if s.number == ALLIED_PARTIES_SECTION_NUMBER),
+            None,
+        )
+        if allied_section is not None:
+            allied_section.groups = sorted(
+                allied_section.groups + moved_to_allied,
+                key=_group_sort_key,
+                reverse=True,
+            )
+            allied_section.articles = [a for g in allied_section.groups for a in g.all_articles]
+        else:
+            allied_def = next(d for d in SECTION_DEFS if d[0] == ALLIED_PARTIES_SECTION_NUMBER)
+            sorted_moved = sorted(moved_to_allied, key=_group_sort_key, reverse=True)
+            new_allied = Section(
+                number=allied_def[0],
+                name=allied_def[1],
+                emoji=allied_def[2],
+                articles=[a for g in sorted_moved for a in g.all_articles],
+                groups=sorted_moved,
+                subsections=[],
+            )
+            updated_sections.append(new_allied)
+            updated_sections.sort(key=lambda s: s.number)
+
+    if moved_to_allied or dropped_count:
+        logger.info(
+            f"  정의당 섹션 본문 재검증: 연대정당 이동 {len(moved_to_allied)}건, "
+            f"발송 제외 {dropped_count}건"
+        )
+
+    return updated_sections
 
 
 def _cap_groups(
@@ -663,15 +875,36 @@ def _is_no_body_video_article(article: Article) -> bool:
     return len((article.summary or "").strip()) < MIN_CONTENT_LENGTH
 
 
-def _group_sort_key(group: ArticleGroup) -> tuple[int, int, int]:
+def _response_needed_rank(article: Article) -> int:
+    """대응 필요도 정렬 순위를 반환한다 (high=2 > medium=1 > none=0)."""
+    return RESPONSE_NEEDED_PRIORITY.get(getattr(article, "response_needed", "none"), 0)
+
+
+def _article_sort_key(article: Article) -> tuple[int, int, int]:
+    """섹션 내 기사 초기 정렬 키 (높을수록 우선).
+
+    같은 중요도에서는 본문 글자 수 대신 대응 필요도(high > medium > none)를 우선하고,
+    본문은 글자 수 차이가 아니라 본문 확보 여부(영상·본문 없음 후순위)로만 구분한다.
+    """
+    has_body = 0 if _is_no_body_video_article(article) else (1 if _has_sufficient_content(article) else 0)
+    return (
+        article.importance,
+        _response_needed_rank(article),
+        has_body,
+    )
+
+
+def _group_sort_key(group: ArticleGroup) -> tuple[int, int, int, int]:
     """섹션 내·전체 분량 제한 정렬 키 (높을수록 우선).
 
     1. 묶음 내 최고 중요도
-    2. 같은 중요도 안에서는 본문 없는 영상 기사를 본문 있는 일반 기사보다 뒤로 보낸다
-    3. 관련 기사 수(여러 매체가 다룬 이슈 우선)
+    2. 같은 중요도 안에서는 대응 필요도(high=2 > medium=1 > none=0)를 우선한다
+    3. 같은 대응 필요도 안에서는 본문 없는 영상 기사를 본문 있는 일반 기사보다 뒤로 보낸다
+    4. 관련 기사 수(여러 매체가 다룬 이슈 우선)
     """
     return (
         max(a.importance for a in group.all_articles),
+        max(_response_needed_rank(a) for a in group.all_articles),
         0 if _is_no_body_video_article(group.primary) else 1,
         len(group.related),
     )
@@ -802,6 +1035,8 @@ def _strip_korean_particle(word: str) -> str:
     if len(word) <= 2:
         return word
     for particle in _KOREAN_PARTICLES:
+        if particle == "도" and word.endswith(_PROTECTED_DO_SUFFIXES):
+            continue
         if len(word) > len(particle) + 1 and word.endswith(particle):
             return word[: -len(particle)]
     return word
@@ -934,15 +1169,336 @@ def _extract_local_conflict_regions(normalized_title: str) -> set[str]:
     }
 
 
+def _build_joined_bigrams(canonical_text: str) -> set[str]:
+    """정규화 텍스트에서 인접 두 어절을 붙여 만든 복합어 후보 집합을 생성한다.
+
+    예: '비상수송대책 상황실' → '비상수송대책상황실', '공약 사업' → '공약사업'
+    """
+    words = canonical_text.split()
+    joined: set[str] = set()
+    for i in range(len(words) - 1):
+        w1 = words[i]
+        w2 = words[i + 1]
+        if not w1 or not w2:
+            continue
+        w2_stem = _strip_korean_particle(w2)
+        for second in (w2_stem, w2):
+            cand = w1 + second
+            if len(cand) >= COMPOUND_JOIN_MIN_LENGTH:
+                joined.add(cand)
+    return joined
+
+
+def find_spacing_matched_compounds(
+    canon_a: str,
+    canon_b: str,
+    tokens_a: set[str],
+    tokens_b: set[str],
+) -> set[str]:
+    """띄어쓰기 차이로 갈린 복합어 일치를 찾아 정확 일치 후보로 반환한다.
+
+    한쪽의 4자 이상 고유 핵심어(예: '비상수송대책상황실')가 다른 쪽 인접 두 어절을 붙인
+    문자열('비상수송대책' + '상황실')과 정확히 같으면 일치로 인정한다.
+    """
+    bigrams_a = _build_joined_bigrams(canon_a)
+    bigrams_b = _build_joined_bigrams(canon_b)
+    matched: set[str] = set()
+    for token in tokens_a:
+        if len(token) >= COMPOUND_JOIN_MIN_LENGTH and token in bigrams_b:
+            matched.add(token)
+    for token in tokens_b:
+        if len(token) >= COMPOUND_JOIN_MIN_LENGTH and token in bigrams_a:
+            matched.add(token)
+    return matched
+
+
+def _has_stage_conflict(raw_a: str, raw_b: str) -> bool:
+    """한쪽은 잠정합의·파업유보·타결·수정의결 등 반전/결과 단계이고 다른 쪽은 예고·대비·심사 돌입 단계인지 확인한다."""
+    a = raw_a or ""
+    b = raw_b or ""
+    a_res = any(kw in a for kw in _STAGE_RESOLUTION_KEYWORDS)
+    b_res = any(kw in b for kw in _STAGE_RESOLUTION_KEYWORDS)
+    a_pre = any(kw in a for kw in _STAGE_PRE_EVENT_KEYWORDS)
+    b_pre = any(kw in b for kw in _STAGE_PRE_EVENT_KEYWORDS)
+    return (a_res and b_pre and not b_res) or (b_res and a_pre and not a_res)
+
+
+def _normalize_body_for_fact_matching(body: str) -> str:
+    """본문/AI 요약 앞부분을 고유 사실 핵심어 추출용으로 정규화한다."""
+    text = (body or "").strip()[:BODY_FACT_MAX_CHARS]
+    if not text:
+        return ""
+    text = _BODY_NOISE_RE.sub(" ", text)
+    for pattern, replacement in _MEDIA_HANJA_RULES:
+        text = pattern.sub(replacement, text)
+    text = _SHARED_SUFFIX_ABBREV_RE.sub(r"\1\3 \2\3", text)
+    text = _DIGIT_COMMA_RE.sub("", text)
+    text = _normalize_korean_units(text)
+    text = _AMOUNT_WON_SPACE_RE.sub(r"\1원", text)
+    text = _TITLE_PUNCT_RE.sub(" ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return canonicalize_title_for_matching(text)
+
+
+def _extract_numeric_facts(canonical_text: str) -> set[str]:
+    """정규화 텍스트에서 사건을 특정할 수 있는 금액·대규모 인원·대수·건수·소수점 비율을 추출한다.
+
+    연도(2026년)·날짜(9일)·소규모 순번(3개, 4대) 등 흔한 숫자는 제외해 오탐을 막는다.
+    """
+    facts: set[str] = set()
+    for match in _NUM_EOK_RE.finditer(canonical_text):
+        val = int(match.group(1))
+        if val > 0:
+            facts.add(f"{val}억")
+    for match in _NUM_JO_RE.finditer(canonical_text):
+        val = int(match.group(1))
+        if val > 0:
+            facts.add(f"{val}조")
+    for match in _NUM_MANWON_RE.finditer(canonical_text):
+        facts.add(f"{int(match.group(1))}만원")
+    for match in _NUM_MAN_MYEONG_RE.finditer(canonical_text):
+        man = int(match.group(1)) * 10000
+        rem = int(match.group(2)) if match.group(2) else 0
+        facts.add(f"{man + rem}명")
+    for match in _NUM_MYEONG_RE.finditer(canonical_text):
+        facts.add(f"{int(match.group(1))}명")
+    for match in _NUM_DAE_RE.finditer(canonical_text):
+        val = int(match.group(1))
+        if val not in _AGE_DECADE_NUMS:
+            facts.add(f"{val}대")
+    for match in _NUM_COUNT_RE.finditer(canonical_text):
+        facts.add(f"{int(match.group(1))}건")
+    for match in _NUM_PERCENT_RE.finditer(canonical_text):
+        facts.add(f"{match.group(1)}%")
+    for match in _NUM_MANTON_RE.finditer(canonical_text):
+        facts.add(f"{int(match.group(1))}만톤")
+    return facts
+
+
+def _extract_body_fact_tokens(canonical_text: str) -> set[str]:
+    """정규화 텍스트(제목+본문 앞부분)에서 일반 서술어·날짜/수치 토큰을 뺀 사건 핵심어를 추출한다."""
+    raw_tokens = extract_event_tokens(canonical_text)
+    return {
+        token
+        for token in raw_tokens
+        if not _VERB_ENDING_RE.search(token)
+        and not _DATE_OR_NUM_TOKEN_RE.match(token)
+    }
+
+
+def _has_title_topic_bridge(canon_title_a: str, canon_title_b: str) -> bool:
+    """두 제목 사이에 일반 지역/기관명을 제외한 주제어 연결고리가 하나라도 있는지 확인한다.
+
+    예: '필수의료' ↔ '의료공백' ('의료'), '체육시설' ↔ '생활체육시설', '청년', '박완수', '섬진강', '공약'
+    전혀 다른 사건이 본문의 우연한 공통 표현(예: '15만원', '재판부', '성과나눔회')만으로 묶이는 것을 차단한다.
+    """
+    words_a = {
+        _strip_korean_particle(w)
+        for w in canon_title_a.split()
+        if len(w) >= 2 and w not in _TITLE_BRIDGE_IGNORED
+    }
+    words_b = {
+        _strip_korean_particle(w)
+        for w in canon_title_b.split()
+        if len(w) >= 2 and w not in _TITLE_BRIDGE_IGNORED
+    }
+    words_a = {
+        w for w in words_a
+        if len(w) >= 2 and w not in _TITLE_BRIDGE_IGNORED and not _DATE_OR_NUM_TOKEN_RE.match(w)
+    }
+    words_b = {
+        w for w in words_b
+        if len(w) >= 2 and w not in _TITLE_BRIDGE_IGNORED and not _DATE_OR_NUM_TOKEN_RE.match(w)
+    }
+    if not words_a or not words_b:
+        return False
+    if words_a & words_b:
+        return True
+    _, matched = match_event_tokens(words_a, words_b)
+    if matched:
+        return True
+    # '필수의료' ↔ '의료공백', '국민체육센터' ↔ '생활체육시설'처럼 2자 핵심어근 공유 확인
+    for wa in words_a:
+        for wb in words_b:
+            if len(wa) >= 2 and len(wb) >= 2:
+                # 2자 이상 공통 부분문자열(한글)이 양쪽 복합명사에 함께 들어 있는지 확인
+                if len(wa) >= 4 and len(wb) >= 4:
+                    for i in range(len(wa) - 1):
+                        sub = wa[i : i + 2]
+                        if sub in wb and sub not in ("경남", "지역", "사업", "지원", "계획", "대책", "예산", "추진", "강화", "확대", "개선"):
+                            return True
+    return False
+
+
+def matches_by_body_facts(
+    title_a: str,
+    body_a: str,
+    title_b: str,
+    body_b: str,
+) -> bool:
+    """본문/AI 요약 앞부분의 고유 사실 핵심어·금액/숫자 겹침으로 같은 사건인지 보수적으로 판정한다.
+
+    - 같은 회차: 양쪽 기사의 summary 비교
+    - 회차 간: 신규 기사의 summary와 기발송 기사의 ai_summary 비교
+    - 최소 한쪽은 본문/요약이 있어야 동작한다(제목만 있는 경우는 제목 규칙에 위임).
+    - 시군 지역 충돌이나 단계 반전(파업 예고 vs 잠정 합의)이 있으면 절대 묶지 않는다.
+    - 같은 보고서/사건을 다룬 [사설]과 스트레이트 보도는 양쪽 본문이 모두 있고
+      강한 고유 사실이 겹칠 때만 허용한다.
+    """
+    clean_body_a = (body_a or "").strip()
+    clean_body_b = (body_b or "").strip()
+    if len(clean_body_a) < BODY_FACT_MIN_BODY_CHARS and len(clean_body_b) < BODY_FACT_MIN_BODY_CHARS:
+        return False
+
+    norm_title_a = normalize_title_for_comparison(title_a)
+    norm_title_b = normalize_title_for_comparison(title_b)
+    if not norm_title_a or not norm_title_b:
+        return False
+
+    # 제목 시군·타시도 지역 충돌 차단
+    title_regions_a = _extract_local_conflict_regions(norm_title_a)
+    title_regions_b = _extract_local_conflict_regions(norm_title_b)
+    if title_regions_a and title_regions_b and not (title_regions_a & title_regions_b):
+        return False
+
+    # 전개 반전(파업 예고 vs 잠정 합의·유보, 심사 돌입 vs 수정의결) 차단
+    if _has_stage_conflict(title_a, title_b):
+        return False
+
+    canon_title_a = canonicalize_title_for_matching(norm_title_a)
+    canon_title_b = canonicalize_title_for_matching(norm_title_b)
+    canon_body_a = _normalize_body_for_fact_matching(clean_body_a)
+    canon_body_b = _normalize_body_for_fact_matching(clean_body_b)
+
+    combined_a = f"{canon_title_a} {canon_body_a}".strip()
+    combined_b = f"{canon_title_b} {canon_body_b}".strip()
+
+    # 한쪽 제목에 특정 시군이 명시됐는데 다른 쪽 제목·본문에 그 시군이 전혀 없으면 별개 지역 사안으로 차단
+    all_regions_a = _extract_local_conflict_regions(combined_a)
+    all_regions_b = _extract_local_conflict_regions(combined_b)
+    if title_regions_a and not title_regions_b and not (title_regions_a & all_regions_b):
+        return False
+    if title_regions_b and not title_regions_a and not (title_regions_b & all_regions_a):
+        return False
+
+    tokens_a = _extract_body_fact_tokens(combined_a)
+    tokens_b = _extract_body_fact_tokens(combined_b)
+    if not tokens_a or not tokens_b:
+        return False
+
+    exact_shared, matched_shared = match_event_tokens(tokens_a, tokens_b)
+    spacing_shared = find_spacing_matched_compounds(combined_a, combined_b, tokens_a, tokens_b)
+    exact_shared = exact_shared | spacing_shared
+    matched_shared = matched_shared | spacing_shared
+
+    strong_exact = {
+        t for t in exact_shared
+        if t not in _BROAD_BODY_WORDS and len(t) >= 2 and not t.endswith(_BODY_GENERIC_SUFFIXES)
+    }
+    strong_matched = {
+        t for t in matched_shared
+        if t not in _BROAD_BODY_WORDS and len(t) >= 2 and not t.endswith(_BODY_GENERIC_SUFFIXES)
+    }
+
+    nums_a = _extract_numeric_facts(combined_a)
+    nums_b = _extract_numeric_facts(combined_b)
+    shared_nums = nums_a & nums_b
+
+    has_body_a = len(clean_body_a) >= BODY_FACT_MIN_BODY_CHARS
+    has_body_b = len(clean_body_b) >= BODY_FACT_MIN_BODY_CHARS
+    is_mixed_editorial = _is_editorial_title(title_a) != _is_editorial_title(title_b)
+    has_bridge = _has_title_topic_bridge(canon_title_a, canon_title_b)
+
+    # 사설·칼럼과 스트레이트 보도: 양쪽 본문이 모두 있고 제목 주제 연결 + 강한 고유 사실이 겹칠 때만 허용
+    if is_mixed_editorial:
+        if not (has_body_a and has_body_b and has_bridge):
+            return False
+        if len(shared_nums) >= 1 and len(strong_exact) >= 3:
+            return True
+        long_strong = [t for t in strong_exact if len(t) >= 3]
+        if (
+            len(strong_exact) >= BODY_FACT_EDITORIAL_MIN_STRONG
+            and len(long_strong) >= 2
+            and sum(len(t) for t in strong_exact) >= BODY_FACT_STRONG_MIN_TOTAL_CHARS
+        ):
+            return True
+        return False
+
+    # 한쪽만 본문/AI 요약이 있고 다른 쪽은 제목뿐인 경우 (예: 구글뉴스 빈 요약 vs 기발송 AI 요약)
+    if has_body_a != has_body_b:
+        if not has_bridge:
+            return False
+        title_only_tokens = tokens_a if not has_body_a else tokens_b
+        overlap_ratio = len(exact_shared) / len(title_only_tokens) if title_only_tokens else 0.0
+        long_strong = [t for t in strong_exact if len(t) >= 4]
+        both_provincial = _is_gyeongnam_provincial_title(norm_title_a) and _is_gyeongnam_provincial_title(norm_title_b)
+        same_local = bool(title_regions_a & title_regions_b)
+
+        if len(shared_nums) >= 1 and len(strong_exact) >= BODY_FACT_MIN_STRONG_WITH_NUM:
+            return True
+        if len(strong_exact) >= BODY_FACT_TITLE_ONLY_MIN_STRONG and len([t for t in strong_exact if len(t) >= 3]) >= 2:
+            return True
+        if (
+            (both_provincial or same_local)
+            and len(long_strong) >= 2
+            and overlap_ratio >= BODY_FACT_TITLE_ONLY_MIN_OVERLAP
+        ):
+            return True
+        return False
+
+    # 양쪽 모두 본문/요약이 있는 경우
+    # 제목 주제 연결고리가 없는 두 기사는 본문 고유 사실이 압도적으로 겹칠 때만 허용한다
+    if not has_bridge:
+        if len(shared_nums) >= 2 and len(strong_exact) >= 3:
+            return True
+        if (
+            len(strong_exact) >= 5
+            and len([t for t in strong_exact if len(t) >= 4]) >= 3
+            and sum(len(t) for t in strong_exact) >= 18
+        ):
+            return True
+        return False
+
+    # 1. 금액·대규모 수치 사실 1개 이상 일치 + 고유 핵심어 2개 이상(합산 6자 이상)
+    if (
+        len(shared_nums) >= 1
+        and len(strong_matched) >= BODY_FACT_MIN_STRONG_WITH_NUM
+        and sum(len(t) for t in strong_matched) >= BODY_FACT_NUM_STRONG_MIN_CHARS
+    ):
+        return True
+
+    # 2. 고유 핵심어 4개 이상 정확 일치 (3자 이상 2개 포함, 합산 12자 이상)
+    long_strong_3 = [t for t in strong_exact if len(t) >= 3]
+    long_strong_4 = [t for t in strong_exact if len(t) >= 4]
+    if (
+        len(strong_exact) >= BODY_FACT_MIN_SHARED_STRONG
+        and len(long_strong_3) >= 2
+        and sum(len(t) for t in strong_exact) >= BODY_FACT_STRONG_MIN_TOTAL_CHARS
+    ):
+        return True
+
+    # 3. 4자 이상 고유 복합명사 2개 이상 포함해 고유 핵심어 3개 이상 정확 일치 (합산 11자 이상)
+    #    예: 한국은행+경남본부+학력별 / 호남권+클러스터+섬진강
+    if (
+        len(strong_exact) >= 3
+        and len(long_strong_4) >= 2
+        and sum(len(t) for t in strong_exact) >= 11
+    ):
+        return True
+
+    return False
+
+
 def _is_same_issue(a: Article, b: Article) -> bool:
-    """두 기사가 같은 사건을 다루는지 판단 (비교용 정규화 제목 기반)
+    """두 기사가 같은 사건을 다루는지 판단 (비교용 정규화 제목 + 본문 앞부분 고유 사실 기반)
 
     - 원본 article.title은 건드리지 않고 비교용 정규화·동의어 통일 제목만 사용한다.
     - 서로 다른 시·군·타시도가 양쪽 제목에 각각 명시된 경우(예: 양산 vs 김해) 별개 사건으로 본다.
     - 단순 기관명·의원명만 겹치는 오병합(예: 경남도의회 A의원 예산 지적 vs B의원 조례 발의)을
       막기 위해 사건 고유 핵심어 일치를 함께 확인한다.
     - 어순이 바뀐 제목(예: 부산은행·경남은행 통합 vs 경남은행·부산은행 통합)과
-      구체적 사건 핵심어·복합명사를 공유하는 같은 사건도 안전하게 묶는다.
+      띄어쓰기가 다른 복합어(비상수송대책 상황실 vs 비상수송대책상황실),
+      본문 앞부분 고유 사실 핵심어·금액이 강하게 겹치는 같은 사건도 안전하게 묶는다.
     """
     norm_a = normalize_title_for_comparison(a.title)
     norm_b = normalize_title_for_comparison(b.title)
@@ -955,6 +1511,10 @@ def _is_same_issue(a: Article, b: Article) -> bool:
     if regions_a and regions_b and not (regions_a & regions_b):
         return False
 
+    # 전개 반전(파업 예고 vs 잠정 합의·유보, 심사 돌입 vs 수정의결)은 다른 단계이므로 분리
+    if _has_stage_conflict(a.title, b.title):
+        return False
+
     canon_a = canonicalize_title_for_matching(norm_a)
     canon_b = canonicalize_title_for_matching(norm_b)
 
@@ -962,13 +1522,15 @@ def _is_same_issue(a: Article, b: Article) -> bool:
     sorted_a = " ".join(sorted(canon_a.split()))
     sorted_b = " ".join(sorted(canon_b.split()))
     sort_sim = SequenceMatcher(None, sorted_a, sorted_b).ratio()
-    best_sim = max(sim, sort_sim)
+    compact_sim = SequenceMatcher(None, canon_a.replace(" ", ""), canon_b.replace(" ", "")).ratio()
+    best_sim = max(sim, sort_sim, compact_sim)
 
     event_tokens_a = extract_event_tokens(canon_a)
     event_tokens_b = extract_event_tokens(canon_b)
     tokens_a = _extract_specific_tokens(canon_a)
     tokens_b = _extract_specific_tokens(canon_b)
-    shared = event_tokens_a & event_tokens_b
+    spacing_shared = find_spacing_matched_compounds(canon_a, canon_b, event_tokens_a, event_tokens_b)
+    shared = (event_tokens_a & event_tokens_b) | spacing_shared
 
     # 1. 기본 제목 유사도 통과 (단, 일반 기관명·상임위·연도만 겹치는 오병합을 막기 위해 고유 핵심어 확인)
     if sim >= TITLE_SIMILARITY_THRESHOLD and (
@@ -1008,13 +1570,15 @@ def _is_same_issue(a: Article, b: Article) -> bool:
     # 4. 5글자 이상 구체적 복합명사(예: 아동급식카드) 공유 + 기본 유사도 충족
     if (
         any(len(w) >= TITLE_LONG_COMPOUND_MIN_LENGTH for w in shared)
-        and sim >= TITLE_LONG_COMPOUND_MIN_SIMILARITY
+        and best_sim >= TITLE_LONG_COMPOUND_MIN_SIMILARITY
     ):
         return True
 
     # 5. 저유사도(0.15+)에서도 지역 충돌·범위 불일치 없이 엄격 사건 핵심어가 충분히 일치할 때
     if event_tokens_a and event_tokens_b:
         exact_shared, matched_shared = match_event_tokens(event_tokens_a, event_tokens_b)
+        exact_shared = exact_shared | spacing_shared
+        matched_shared = matched_shared | spacing_shared
         if _matches_by_event_tokens(
             a.title,
             b.title,
@@ -1027,6 +1591,10 @@ def _is_same_issue(a: Article, b: Article) -> bool:
             best_sim,
         ):
             return True
+
+    # 6. 제목만으로 잡히지 않더라도 본문/요약 앞부분의 고유 사실 핵심어·금액이 강하게 겹칠 때
+    if matches_by_body_facts(a.title, a.summary or "", b.title, b.summary or ""):
+        return True
 
     return False
 

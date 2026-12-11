@@ -45,6 +45,7 @@ from src.section_builder import (
     PHASE1_ACTIVE,
     _is_same_issue,
     build_sections,
+    revalidate_justice_party_sections,
 )
 from src.storage import DEFAULT_RECENT_SENT_HOURS, Storage
 from src.summarize import summarize_articles
@@ -407,8 +408,8 @@ async def run_pipeline():
 
             # 3. 제목 유사도 중복 제거
             logger.info("🔗 Step 3: 유사 제목 중복 제��")
-            recent_sent_titles = storage.get_recent_sent_titles()
-            articles = deduplicate_similar(articles, recent_titles=recent_sent_titles)
+            recent_sent_articles = storage.get_recent_sent_articles()
+            articles = deduplicate_similar(articles, recent_articles=recent_sent_articles)
 
             if not articles:
                 logger.info("유사 중복 제거 후 기사가 없습니다")
@@ -535,6 +536,15 @@ async def run_pipeline():
             to_summarize,
             skip_jina=jina_stats.circuit_opened,
         )
+
+        # 5-c. 본문 보완 직후 정의당(justice_party) 오분류 재검증·섹션 재배치
+        # 짧은 구글알리미 단계에서는 정당명이 가려져 있었으나 원문 확인 결과
+        # 진보당·노동당·녹색당이거나 정의당 무관 기사인 경우 연대정당 섹션 이동/제외 처리한다.
+        sections = revalidate_justice_party_sections(sections)
+        if not sections:
+            logger.info("정당 분류 재검증 후 발송할 기사가 없습니다")
+            return
+        to_summarize = [g.primary for s in sections for g in s.groups]
 
         # 6. 2차 요약 (Sonnet) — 발송할 묶음의 대표 기사만 요약
         # 같은 사건 기사는 대표 하나만 요약하고, 나머지는 링크로만 붙는다.

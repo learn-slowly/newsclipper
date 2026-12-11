@@ -17,6 +17,7 @@ from src.section_builder import (
     find_sigun_section_region,
     is_yangsan_article,
     normalize_title_for_comparison,
+    revalidate_justice_party_sections,
 )
 
 
@@ -913,3 +914,364 @@ def test_언론_한자_약어_정규화가_가운뎃점_축약과_맞물려_확�
     assert "부산은행 경남은행" in norm
     assert "銀" not in norm
     assert normalize_title_for_comparison("창원市, 경남道와 협의…檢 수사 촉구") == "창원시 경남도와 협의 검찰 수사 촉구"
+
+
+def test_12월10일_회차내_본문핵심어_띄어쓰기_중복_4개_사건이_한묶음으로_통합된다():
+    """12/9~12/10 회차 내 동시 발송 4개 사건(한은 청년 보고서 4건[사설 포함], 344억 필수의료, 철도파업 띄어쓰기, 체육시설 454/912억)이 각각 1묶음으로 통합된다."""
+    # 1. 한국은행 경남 청년 일자리 보고서 4건 (사설 1 + 스트레이트 3)
+    bok_articles = [
+        Article(
+            title="경남 청년 일자리 질 개선 됐지만…학력별 엇갈림 뚜렷",
+            url="https://example.com/bok/1",
+            source="경남일보",
+            summary=(
+                "경남 청년층 취업자가 반등하고 일자리의 질도 개선됐지만 학력별 엇갈림이 뚜렷하다. "
+                "한국은행 경남본부가 발표한 ‘경남 청년층의 일자리의 질 분석 및 시사점’ 보고서에 따르면 "
+                "근로시간과 일자리 질 지수가 전문대와 4년제 졸업자 간 상반된 흐름을 보였다."
+            ),
+            category="youth",
+            importance=5,
+            scope="gyeongnam",
+        ),
+        Article(
+            title="경남 청년 취업자 반등…전문대·4년제 ‘희비 교차’",
+            url="https://example.com/bok/2",
+            source="KBS경남",
+            summary=(
+                "[앵커] 조선과 방산 호황 속에 경남 청년 취업자 수가 반등했습니다. "
+                "한국은행 경남본부가 고용형태와 근로시간 등을 토대로 일자리의 질을 분석했는데 "
+                "학력별로 엇갈렸습니다. 전문대 졸업자 일자리 질 지수는 반등한 반면 4년제는 부진했습니다."
+            ),
+            category="youth",
+            importance=5,
+            scope="gyeongnam",
+        ),
+        Article(
+            title="제조업 호황의 그늘… 고학력 청년 못 품는 경남",
+            url="https://example.com/bok/3",
+            source="경남신문",
+            summary=(
+                "조선·방위산업 호황 속에 경남 청년층 취업자는 30만4000명으로 늘었지만 "
+                "4년제 대학 졸업 고학력 청년은 최근 3년간 3만8000명이 순유출됐다. "
+                "한국은행 경남본부가 발표한 보고서에 따르면 학력별 일자리 질은 상반된 흐름을 보였다."
+            ),
+            category="youth",
+            importance=5,
+            scope="gyeongnam",
+        ),
+        Article(
+            title="[사설] 청년 떠나는 경남, 근본 처방 서둘러야",
+            url="https://example.com/bok/4",
+            source="경남신문",
+            summary=(
+                "경남이 조선·방위산업 호황 속에 고학력 청년 순유출 규모가 전국 최대를 기록했다. "
+                "한국은행 경남본부의 경남 청년층 일자리 보고서에 따르면 도내 청년층 취업자는 "
+                "30만4000명으로 늘었지만 4년제 이상 고학력 청년은 최근 3년간 3만8000명이 순유출됐다."
+            ),
+            category="youth",
+            importance=4,
+            scope="gyeongnam",
+        ),
+    ]
+    sec_bok = build_sections(bok_articles, active_sections=PHASE1_ACTIVE, min_importance=4, max_items=None)
+    assert sum(len(s.groups) for s in sec_bok) == 1
+    assert len(sec_bok[0].groups[0].all_articles) == 4
+
+    # 2. 경남도 344억 필수의료·건강의료국 2건
+    med_articles = [
+        Article(
+            title="경남도, 지역에 필요한 의료 직접 설계한다 “투자계획부터 조직개편까지 필수의료 체계 재정비”",
+            url="https://example.com/med/1",
+            source="구글뉴스-경남도",
+            summary=(
+                "경남도가 지역 의료공백 해소를 위해 344억 원 규모의 지역주도 의료공백 해소 지원사업 "
+                "투자계획을 마련하고 내년 1월 건강의료국 신설 등 조직개편을 단행한다."
+            ),
+            category="welfare_care",
+            importance=5,
+            scope="gyeongnam",
+        ),
+        Article(
+            title="경남도, '지역 주도' 의료공백 해소 본격화",
+            url="https://example.com/med/2",
+            source="구글뉴스-경남도",
+            summary=(
+                "경남도는 344억 원 규모의 지역주도 의료공백 해소 지원사업 투자계획을 수립하고 "
+                "전담 행정조직을 건강의료국으로 개편한다고 밝혔다."
+            ),
+            category="welfare_care",
+            importance=5,
+            scope="gyeongnam",
+        ),
+    ]
+    sec_med = build_sections(med_articles, active_sections=PHASE1_ACTIVE, min_importance=4, max_items=None)
+    assert sum(len(s.groups) for s in sec_med) == 1
+
+    # 3. 경남도 철도파업 비상수송대책상황실 vs 비상수송대책 상황실 (띄어쓰기 차이, 요약 없음)
+    rail_articles = [
+        Article(
+            title="경남도, 철도파업 비상수송대책상황실 운영…예비차량 68대 준비",
+            url="https://example.com/rail/1",
+            source="구글뉴스-경남도",
+            summary="",
+            category="labor",
+            importance=5,
+            scope="both",
+        ),
+        Article(
+            title="12월 10일 철도노조 파업예고…경남도 비상수송대책 상황실 운영",
+            url="https://example.com/rail/2",
+            source="구글뉴스-경남도",
+            summary="",
+            category="labor",
+            importance=5,
+            scope="both",
+        ),
+    ]
+    sec_rail = build_sections(rail_articles, active_sections=PHASE1_ACTIVE, min_importance=4, max_items=None)
+    assert sum(len(s.groups) for s in sec_rail) == 1
+
+    # 4. 경남 생활체육시설 국비 454억(국민체육센터) vs 912억
+    sports_articles = [
+        Article(
+            title="경남 내 국민체육센터 추가 건립·노후 체육시설 개선 탄력…내년 국비 454억 확보",
+            url="https://example.com/sports/1",
+            source="경남도민일보",
+            summary=(
+                "경남도는 문화체육관광부 주관 2027 국민체육센터 건립 지원 공모에 창원·거제·거창 3개소, "
+                "공공체육시설 개보수 공모에 47개 시설이 각각 선정됐다고 밝혔다."
+            ),
+            category="regional_politics",
+            importance=5,
+            scope="gyeongnam",
+        ),
+        Article(
+            title="경남 생활체육시설 확충에 912억 원 투입… 국비 역대 최대",
+            url="https://example.com/sports/2",
+            source="경남신문",
+            summary=(
+                "경상남도가 내년도 생활체육시설 확충사업에 국비 454억 원을 확보해 총 912억 원을 투입한다. "
+                "국민체육센터 3곳을 건립하고 노후 공공체육시설 47곳을 개보수한다."
+            ),
+            category="regional_politics",
+            importance=5,
+            scope="gyeongnam",
+        ),
+    ]
+    sec_sports = build_sections(sports_articles, active_sections=PHASE1_ACTIVE, min_importance=4, max_items=None)
+    assert sum(len(s.groups) for s in sec_sports) == 1
+
+
+def test_12월10일_오병합_방지_별개_교육청_보도자료와_철도파업_잠정합의는_분리된다():
+    """별개 교육청 보도자료, 철도파업 예고 vs 잠정 합의, 저작권 고지만 같은 무관 기사는 절대 묶지 않는다."""
+    footer = "< 경남신문의 콘텐츠는 저작권법의 보호를 받는 바, 무단전재·크롤링·복사·재배포를 금합니다. > 홍길동 기자의 다른기사 검색"
+    articles = [
+        Article(
+            title="경남교육청, 미래 산업 변화에 대응하는 직업교육 역량 강화",
+            url="https://example.com/guard/1",
+            source="경남교육청",
+            summary="경상남도교육청은 진주에서 직업계고 취업 담당자 역량 강화 연수와 직업교육 혁신지구 성과나눔회를 열어 우수 사례를 공유했다.",
+            category="youth",
+            importance=4,
+            scope="gyeongnam",
+        ),
+        Article(
+            title="경남교육청, 모두가 함께 성장하는 통합교육 지원 강화",
+            url="https://example.com/guard/2",
+            source="경남교육청",
+            summary="경상남도교육청은 대회의실에서 특수교육 대상 학생을 위한 통합교육지원단 성과 나눔회를 열어 우수 사례를 공유했다.",
+            category="youth",
+            importance=4,
+            scope="gyeongnam",
+        ),
+        Article(
+            title="경남도, 철도파업 비상수송대책상황실 운영…예비차량 68대 준비",
+            url="https://example.com/guard/3",
+            source="구글뉴스-경남도",
+            summary="전국철도노조 총파업 예고에 따라 경남도가 비상수송대책 상황실을 운영하고 예비차량 68대를 투입한다.",
+            category="labor",
+            importance=5,
+            scope="both",
+        ),
+        Article(
+            title="철도노사 총파업 9시간 앞두고 잠정 합의…10일 총파업 유보",
+            url="https://example.com/guard/4",
+            source="경남신문",
+            summary="철도노조가 총파업 예고 9시간을 앞두고 한국철도공사와 안전인력 충원·승진제도 개선에 잠정 합의해 10일 총파업을 유보했다.",
+            category="labor",
+            importance=5,
+            scope="both",
+        ),
+        Article(
+            title="인제대, 마약류 중독자 사회복귀 지원 방안 논의",
+            url="https://example.com/guard/5",
+            source="경남신문",
+            summary=f"인제대 사회복지학과가 마약류 중독자 사회복귀 지원 방안을 논의했다. {footer}",
+            category="welfare_care",
+            importance=4,
+            scope="gyeongnam",
+        ),
+        Article(
+            title="'여러 비위 의혹' 경남경찰청 간부… 경찰, 강제수사 착수",
+            url="https://example.com/guard/6",
+            source="경남신문",
+            summary=f"대전경찰청이 여러 비위 의혹을 받는 경남경찰청 간부에 대해 강제수사에 착수했다. {footer}",
+            category="welfare_care",
+            importance=4,
+            scope="gyeongnam",
+        ),
+    ]
+    sections = build_sections(articles, active_sections=PHASE1_ACTIVE, min_importance=4, max_items=None)
+    assert sum(len(s.groups) for s in sections) == len(articles)
+
+
+def test_같은_중요도에서는_본문길이가_아니라_대응필요도_순서로_정렬되고_분량제한에서_우선한다():
+    """같은 5점 내에서는 1,200자 보도자료(none)보다 83자 도의회 예산 삭감(medium)과 high 기사가 우선한다."""
+    long_press_1 = Article(
+        title="경남도, 지역 관광 축제 홍보 계획 수립",
+        url="https://example.com/sort/press1",
+        source="경남도청",
+        summary="경상남도가 내년도 관광 축제 홍보 계획을 발표하며 다양한 체험 프로그램을 운영한다. " * 30,
+        category="regional_politics",
+        importance=5,
+        scope="gyeongnam",
+        response_needed="none",
+    )
+    long_press_2 = Article(
+        title="경남도, 공공청사 에너지 절감 캠페인 추진",
+        url="https://example.com/sort/press2",
+        source="경남도청",
+        summary="경상남도가 도내 공공청사를 대상으로 에너지 절감 캠페인을 연중 추진한다고 밝혔다. " * 30,
+        category="regional_politics",
+        importance=5,
+        scope="gyeongnam",
+        response_needed="none",
+    )
+    short_budget_cut = Article(
+        title="경남도 내년 예산안 31개 사업 55억 삭감·4개 사업 17억 증액 - 연합뉴스",
+        url="https://example.com/sort/budget",
+        source="구글알리미-경남도의회",
+        summary="(창원=연합뉴스) 이정훈 기자 = 경남도의회 도청 소관 예결위는 9일 경남도가 제출한 14조7368억원 규모 내년도 예산안 중 31개 사업 55억원을 삭감했다.",
+        category="regional_politics",
+        importance=5,
+        scope="gyeongnam",
+        response_needed="medium",
+    )
+    high_urgent = Article(
+        title="주외숙 경남도의원 2심서도 직 상실형 선고",
+        url="https://example.com/sort/high",
+        source="경남일보",
+        summary="공직선거법 위반 혐의로 기소된 주외숙 경남도의원이 항소심에서도 당선무효형을 선고받았다. " * 2,
+        category="regional_politics",
+        importance=5,
+        scope="gyeongnam",
+        response_needed="high",
+    )
+
+    # 분량 제한(max_items=2) 시 high → medium 순으로 살아남고 1,200자 none 보도자료는 밀린다
+    capped = build_sections(
+        [long_press_1, long_press_2, short_budget_cut, high_urgent],
+        active_sections={6},
+        min_importance=4,
+        max_items=2,
+    )
+    assert [g.primary.url for g in capped[0].groups] == [
+        "https://example.com/sort/high",
+        "https://example.com/sort/budget",
+    ]
+
+    # 전체 정렬 순서도 high > medium > none 순이다
+    uncapped = build_sections(
+        [long_press_1, short_budget_cut, high_urgent],
+        active_sections={6},
+        min_importance=4,
+        max_items=None,
+    )
+    assert [g.primary.url for g in uncapped[0].groups] == [
+        "https://example.com/sort/high",
+        "https://example.com/sort/budget",
+        "https://example.com/sort/press1",
+    ]
+
+    # 같은 사건 묶음 내 대표 기사 선정(_primary_sort_key)은 기존대로 본문이 충실한 기사를 대표로 고른다
+    same_short = Article(
+        title="경남도 내년 예산안 31개 사업 55억 삭감 - 연합뉴스",
+        url="https://example.com/same/short",
+        source="구글알리미-경남도의회",
+        summary="(창원=연합뉴스) 경남도의회 예결위가 31개 사업 55억원을 삭감했다. 짧은 미리보기 85자 수준.",
+        category="regional_politics",
+        importance=5,
+        scope="gyeongnam",
+        response_needed="high",
+    )
+    same_rich = Article(
+        title="경남도 내년 예산안 31개 사업 55억 삭감…도의회 예결위 수정 의결",
+        url="https://example.com/same/rich",
+        source="경남도민일보",
+        summary="경남도의회 도청 소관 예산결산특별위원회가 내년도 경남도 예산안에서 31개 사업 55억 원을 삭감하고 4개 사업 17억 원을 증액했다. " * 4,
+        category="regional_politics",
+        importance=5,
+        scope="gyeongnam",
+        response_needed="medium",
+    )
+    grouped = build_sections([same_short, same_rich], active_sections={6}, min_importance=4, max_items=None)
+    assert len(grouped[0].groups) == 1
+    assert grouped[0].groups[0].primary.source == "경남도민일보"
+
+
+def test_본문보완_후_정의당_섹션_재검증이_연대정당_이동과_기타_제외_빈섹션_정리를_수행한다():
+    """Step 5-b 원문 보완 직후 정의당 오분류 기사는 연대정당 섹션으로 이동하거나 발송에서 제외되고 빈 섹션은 정리된다."""
+    # 1. Step 5 시점에는 요약이 비어 있어 정의당 전국(8)에 임시 배치된 2건 + 정의당 경남(7) 정상 1건
+    sonsol = Article(
+        title="손솔, 법관 집단행동 내막 공개…탄핵 반대 동참 40%뿐 - OBC 더원방송",
+        url="https://example.com/jp/sonsol",
+        source="구글알리미-정의당",
+        summary="",
+        category="justice_party",
+        importance=4,
+        scope="national",
+    )
+    unrelated = Article(
+        title="Reform Party budget briefing",
+        url="https://example.com/jp/reform",
+        source="구글알리미-정의당",
+        summary="",
+        category="justice_party",
+        importance=4,
+        scope="national",
+    )
+    real_jp_gn = Article(
+        title="정의당 경남도당, 공공의료 확충 촉구 논평",
+        url="https://example.com/jp/real",
+        source="경남도민일보",
+        summary="정의당 경남도당이 서부의료원 조속 착공을 촉구하는 논평을 발표했다. " * 3,
+        category="justice_party",
+        importance=4,
+        scope="gyeongnam",
+    )
+
+    sections = build_sections(
+        [sonsol, unrelated, real_jp_gn],
+        active_sections=PHASE1_ACTIVE,
+        min_importance=4,
+        max_items=None,
+    )
+    assert [s.number for s in sections] == [7, 8]
+
+    # 2. Step 5-b 본문 보완 시뮬레이션
+    sonsol.summary = "손솔 진보당 의원은 8일 국회 법사위 긴급현안질의에서 법관 내부 표결 수치를 공개했다."
+    sonsol.body_fetched = True
+    unrelated.summary = "개혁신당 지도부가 국회에서 내년도 예산안 관련 기자회견을 열고 입장을 밝혔다."
+    unrelated.body_fetched = True
+
+    # 3. 재검증 실행: 손솔→연대정당(9) 이동, 개혁신당→제외(other), 빈 정의당 전국(8) 섹션 제거
+    revalidated = revalidate_justice_party_sections(sections)
+    assert [s.number for s in revalidated] == [7, 9]
+
+    jp_gn = next(s for s in revalidated if s.number == 7)
+    assert [g.primary.url for g in jp_gn.groups] == ["https://example.com/jp/real"]
+
+    allied = next(s for s in revalidated if s.number == 9)
+    assert [g.primary.url for g in allied.groups] == ["https://example.com/jp/sonsol"]
+    assert sonsol.category == "allied_parties"
+    assert unrelated.category == "other"

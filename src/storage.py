@@ -176,19 +176,25 @@ class Storage:
                     hashes.add(compute_url_hash(url))
             return hashes
 
-    def get_recent_sent_titles(self, hours: int = DEFAULT_RECENT_SENT_HOURS) -> list[str]:
-        """최근 N시간 이내 실제로 발송된(ai_summary가 비어 있지 않은) 기사 제목 목록 반환."""
+    def get_recent_sent_articles(
+        self, hours: int = DEFAULT_RECENT_SENT_HOURS
+    ) -> list[tuple[str, str]]:
+        """최근 N시간 이내 실제로 발송된(ai_summary가 비어 있지 않은) 기사의 (제목, AI 요약) 목록 반환."""
         cutoff = (datetime.now() - timedelta(hours=hours)).isoformat()
         with sqlite3.connect(self.db_path) as conn:
             cursor = conn.cursor()
             cursor.execute(
-                """SELECT title FROM articles
+                """SELECT title, ai_summary FROM articles
                    WHERE created_at >= ?
                      AND ai_summary IS NOT NULL
                      AND TRIM(ai_summary) != ''""",
                 (cutoff,),
             )
-            return [row[0] for row in cursor.fetchall()]
+            return [(row[0], row[1] or "") for row in cursor.fetchall()]
+
+    def get_recent_sent_titles(self, hours: int = DEFAULT_RECENT_SENT_HOURS) -> list[str]:
+        """최근 N시간 이내 실제로 발송된(ai_summary가 비어 있지 않은) 기사 제목 목록 반환."""
+        return [title for title, _ in self.get_recent_sent_articles(hours=hours)]
 
     def mark_seen(self, url_hash: str, url: str, title: str):
         """기사를 처리 완료로 기록"""
