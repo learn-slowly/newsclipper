@@ -45,6 +45,7 @@ from src.section_builder import (
     PHASE1_ACTIVE,
     _is_same_issue,
     build_sections,
+    replace_failed_primary_articles,
     revalidate_justice_party_sections,
 )
 from src.storage import DEFAULT_RECENT_SENT_HOURS, Storage
@@ -119,6 +120,100 @@ URGENT_PLANNED_PHRASES = (
     "청구 예정",
 )
 
+# 속보 단계 분류 값: 결과 확정 단계(2) > 일반/중립(1) > 예비·추진 단계(0)
+URGENT_STAGE_PRELIMINARY = 0
+URGENT_STAGE_NEUTRAL = 1
+URGENT_STAGE_CONFIRMED = 2
+
+# 확정 키워드가 겉으로만 포함된 예비·심사 복합 표현 (확정 단계 판정 전에 먼저 걷어낸다)
+# 예: "구속영장 청구"는 '구속' 글자가 들어 있지만 실제 의미는 예비 단계(청구)다.
+URGENT_CONFIRMED_FALSE_POSITIVES: tuple[str, ...] = (
+    "구속영장 청구",
+    "구속영장 신청",
+    "구속영장 심사",
+    "구속영장 실질심사",
+    "구속 전 피의자 심문",
+    "구속심사",
+    "돌입 예고",
+    "돌입 예정",
+    "돌입 추진",
+    "통과 예고",
+    "통과 예정",
+    "통과 추진",
+    "가결 예고",
+    "가결 예정",
+    "가결 추진",
+)
+
+# 결과 확정 단계 키워드 (같은 회차에서 예비 단계보다 우선 채택, 예비→확정 전환 시 재발송 허용)
+URGENT_CONFIRMED_STAGE_KEYWORDS: tuple[str, ...] = (
+    "통과",
+    "가결",
+    "직무정지",
+    "인용",
+    "기각",
+    "구속영장 발부",
+    "영장 발부",
+    "구속",
+    "타결",
+    "잠정 합의",
+    "잠정합의",
+    "최종 합의",
+    "최종합의",
+    "파업 유보",
+    "파업유보",
+    "유보",
+    "철회",
+    "파업 종료",
+    "파업 돌입",
+    "총파업 돌입",
+    "전면파업 돌입",
+    "직장폐쇄 단행",
+    "직장폐쇄 돌입",
+)
+
+# 예비·추진·예고 단계 키워드
+URGENT_PRELIMINARY_STAGE_KEYWORDS: tuple[str, ...] = (
+    "발의",
+    "예고",
+    "청구",
+    "추진",
+    "돌입 예고",
+    "신청",
+    "예정",
+    "대비",
+    "초읽기",
+)
+
+
+def _get_urgent_stage(title: str) -> int:
+    """속보 제목의 사건 진행 단계를 판정한다 (확정=2 > 일반=1 > 예비=0).
+
+    제목에 '구속영장 청구'·'돌입 예고'처럼 확정 단어가 포함된 예비 표현은 먼저 걷어낸 뒤
+    확정 단계 여부를 검사해 예비 보도가 확정으로 오분류되지 않게 한다.
+    """
+    raw = (title or "").strip()
+    if not raw:
+        return URGENT_STAGE_NEUTRAL
+
+    masked = raw
+    for phrase in URGENT_CONFIRMED_FALSE_POSITIVES:
+        masked = masked.replace(phrase, " ")
+
+    if any(kw in masked for kw in URGENT_CONFIRMED_STAGE_KEYWORDS):
+        return URGENT_STAGE_CONFIRMED
+    if any(kw in raw for kw in URGENT_PRELIMINARY_STAGE_KEYWORDS):
+        return URGENT_STAGE_PRELIMINARY
+    return URGENT_STAGE_NEUTRAL
+
+
+def _is_preliminary_to_confirmed_transition(new_title: str, prev_title: str) -> bool:
+    """이미 발송된 속보가 예비 단계이고 새 속보가 결과 확정 단계로 전환됐는지 판정한다."""
+    return (
+        _get_urgent_stage(prev_title) == URGENT_STAGE_PRELIMINARY
+        and _get_urgent_stage(new_title) == URGENT_STAGE_CONFIRMED
+    )
+
 
 def get_now_kst() -> datetime:
     """현재 한국 시각(KST)을 반환한다."""
@@ -151,7 +246,13 @@ def is_alert_quiet_hour(now_kst: datetime, quiet_hours: dict | None) -> bool:
 
 
 def _is_same_alert_topic(article: Article, sent_title: str) -> bool:
-    """속보 후보 기사가 이미 발송된 속보(또는 같은 회차 대표 속보)와 같은 사건·주제인지 판정한다."""
+    """속보 후보 기사가 이미 발송된 속보(또는 같은 회차 대표 속보)와 같은 사건·주제인지 판정한다.
+
+    이미 발송된 속보가 예비 단계(발의·예고·청구 등)이고 새 속보가 결과 확정 단계
+    (통과·가결·직무정지·인용·기각·타결·유보·구속 등)로 전환된 경우는 중복 차단하지 않는다.
+    """
+    if _is_preliminary_to_confirmed_transition(article.title, sent_title):
+        return False
     if is_duplicate_of_sent_title(article.title, sent_title):
         return True
     sent_stub = Article(title=sent_title, url="", source="")
@@ -164,8 +265,10 @@ def filter_duplicate_urgent_articles(
 ) -> tuple[list[Article], list[Article]]:
     """속보 후보 중 최근 48시간 이미 발송된 주제 및 같은 회차 내 중복 사건을 걸러낸다.
 
-    - 같은 회차 안에 같은 사건 후보가 여러 건 잡히면 중요도가 높고 요약이 충실한 대표 1건만 남긴다.
-    - 최근 발송된 속보 제목과 겹치거나 같은 회차 대표 기사와 같은 사건인 후보는 제외 목록으로 분리한다.
+    - 같은 회차 안에 같은 사건 후보가 여러 건 잡히면 중요도 → 결과 확정 단계(통과·가결·직무정지 등) →
+      요약 길이 순으로 대표 1건을 우선 채택한다.
+    - 이미 발송된 속보가 예비 단계이고 새 속보가 결과 확정 단계로 전환된 경우 발송을 허용하며,
+      확정 단계가 이미 발송된 뒤의 예비·중복 확정 보도는 기존처럼 중복 차단한다.
 
     Returns:
         (발송할 속보 목록, 중복으로 제외된 속보 목록)
@@ -173,10 +276,14 @@ def filter_duplicate_urgent_articles(
     if not urgent_articles:
         return [], []
 
-    # 중요도 높고 요약이 충실한 기사부터 대표로 우선 채택 (동점은 원래 순서 유지)
+    # 중요도 → 결과 확정 단계(확정>일반>예비) → 요약 길이 순으로 대표 우선 채택
     ordered = sorted(
         urgent_articles,
-        key=lambda a: (a.importance, len((a.summary or "").strip())),
+        key=lambda a: (
+            a.importance,
+            _get_urgent_stage(a.title),
+            len((a.summary or "").strip()),
+        ),
         reverse=True,
     )
 
@@ -535,6 +642,13 @@ async def run_pipeline():
         enrich_primary_articles_for_summary(
             to_summarize,
             skip_jina=jina_stats.circuit_opened,
+        )
+        replace_failed_primary_articles(
+            sections,
+            enrich_fn=lambda cands: enrich_primary_articles_for_summary(
+                cands,
+                skip_jina=jina_stats.circuit_opened,
+            ),
         )
 
         # 5-c. 본문 보완 직후 정의당(justice_party) 오분류 재검증·섹션 재배치

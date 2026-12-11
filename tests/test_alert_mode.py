@@ -734,3 +734,127 @@ async def test_run_alert_pipeline_classifies_only_keyword_candidates_and_records
         low_score_cand.url_hash: (3, 0),
         real_urgent.url_hash: (5, 1),
     }
+
+
+def test_urgent_keywords_include_passage_and_suspension_1211():
+    """12/11 보강: 탄핵안 통과·탄핵소추안 통과·직무정지가 속보 키워드에 포함되고 반응 제외 규칙은 유지된다."""
+    settings = load_keywords()
+    urgent_kw = settings["urgent_keywords"]
+    for kw in ("탄핵안 통과", "탄핵소추안 통과", "직무정지"):
+        assert kw in urgent_kw
+
+    kwargs = dict(
+        urgent_keywords=urgent_kw,
+        exclude_phrases=settings["urgent_exclude_phrases"],
+        exclude_title_keywords=settings["urgent_exclude_title_keywords"],
+        soft_exclude_title_keywords=settings["urgent_soft_exclude_title_keywords"],
+        confirmed_event_keywords=settings["urgent_confirmed_event_keywords"],
+    )
+
+    passed = Article(
+        title="[속보] 사상 초유의 ‘대법원장 탄핵안’ 국회 통과···조희대 즉시 직무정지",
+        url="https://example.com/impeach-pass",
+        source="경향신문",
+        importance=5,
+    )
+    passed_with_reaction = Article(
+        title="대법원장 탄핵소추안 통과·즉시 직무정지…국민의힘 반발",
+        url="https://example.com/impeach-pass-react",
+        source="한겨레",
+        importance=5,
+    )
+    reaction_only = Article(
+        title="‘조희대 탄핵’ 반기, 법관 반발 전국 확산",
+        url="https://example.com/impeach-react",
+        source="경향신문",
+        importance=4,
+    )
+
+    assert is_urgent_article(passed, **kwargs) is True
+    assert is_urgent_article(passed_with_reaction, **kwargs) is True
+    assert is_urgent_article(reaction_only, **kwargs) is False
+
+
+def test_filter_duplicate_urgent_prefers_confirmed_stage_and_allows_stage_transition():
+    """같은 회차 발의(긴 본문) vs 국회 통과·직무정지(짧은 본문)에서 확정 단계를 채택하고, 예비→확정 전환만 허용한다."""
+    proposal_long = Article(
+        title="과반 여권, 조희대 대법원장 탄핵소추안 발의",
+        url="https://example.com/impeach-proposal",
+        source="한겨레",
+        summary="여권 의원들이 대법원장 탄핵소추안을 발의하고 국회 의안과에 제출했다. " * 6,
+        importance=5,
+    )
+    passed_short = Article(
+        title="[속보] 사상 초유의 ‘대법원장 탄핵안’ 국회 통과···조희대 즉시 직무정지",
+        url="https://example.com/impeach-passed",
+        source="경향신문",
+        summary="국회 본회의 통과.",
+        importance=5,
+    )
+
+    # 1. 같은 회차: 발의(긴 요약)보다 국회 통과·직무정지(짧은 요약)를 우선 채택
+    to_send, skipped = filter_duplicate_urgent_articles([proposal_long, passed_short], [])
+    assert [a.url for a in to_send] == [passed_short.url]
+    assert [a.url for a in skipped] == [proposal_long.url]
+
+    # 2. 앞서 발의 발송 후 국회 통과·직무정지 도착 → 예비→확정 전환이므로 통과
+    to_send_trans, skipped_trans = filter_duplicate_urgent_articles(
+        [passed_short],
+        recent_alert_titles=[proposal_long.title],
+    )
+    assert [a.url for a in to_send_trans] == [passed_short.url]
+    assert skipped_trans == []
+
+    # 3. 국회 통과 발송 후 발의 또는 또 다른 국회 통과·가결 보도 → 중복 차단
+    passed_another = Article(
+        title="조희대 대법원장 탄핵소추안 국회 가결…헌정 사상 첫 직무정지",
+        url="https://example.com/impeach-passed-2",
+        source="오마이뉴스",
+        importance=5,
+    )
+    to_send_blk, skipped_blk = filter_duplicate_urgent_articles(
+        [proposal_long, passed_another],
+        recent_alert_titles=[passed_short.title],
+    )
+    assert to_send_blk == []
+    assert {a.url for a in skipped_blk} == {proposal_long.url, passed_another.url}
+
+    # 4. '구속영장 청구'(예비)와 '구속영장 발부'(확정), '돌입 예고'(예비)와 '돌입'(확정)도 정확히 구분
+    warrant_req = Article(
+        title="검찰, 전 경남지사 구속영장 청구",
+        url="https://example.com/warrant-req",
+        source="경남도민일보",
+        summary="상세 설명 " * 20,
+        importance=5,
+    )
+    warrant_issued = Article(
+        title="법원, 전 경남지사 구속영장 발부",
+        url="https://example.com/warrant-issued",
+        source="경남신문",
+        summary="짧음",
+        importance=5,
+    )
+    to_send_w, skipped_w = filter_duplicate_urgent_articles([warrant_req, warrant_issued], [])
+    assert [a.url for a in to_send_w] == [warrant_issued.url]
+    assert [a.url for a in skipped_w] == [warrant_req.url]
+
+    # 예비(구속영장 청구) 기발송 후 확정(구속영장 발부) → 통과
+    to_send_w2, _ = filter_duplicate_urgent_articles(
+        [warrant_issued],
+        recent_alert_titles=[warrant_req.title],
+    )
+    assert [a.url for a in to_send_w2] == [warrant_issued.url]
+
+    # 예비(총파업 돌입 예고) 기발송 후 확정(총파업 돌입) → 통과
+    strike_preview = "철도노조 10일 총파업 돌입 예고"
+    strike_start = Article(
+        title="철도노조 오늘 총파업 돌입…전국 열차 감축",
+        url="https://example.com/strike-start",
+        source="매일노동뉴스",
+        importance=5,
+    )
+    to_send_s, _ = filter_duplicate_urgent_articles(
+        [strike_start],
+        recent_alert_titles=[strike_preview],
+    )
+    assert [a.url for a in to_send_s] == [strike_start.url]
