@@ -38,6 +38,14 @@ USER_PROMPT_TEMPLATE = "제목: {title}\n요약: {summary}\n출처: {source}"
 # 분류 프롬프트 파일 경로
 PROMPT_PATH = Path(__file__).parent / "prompts" / "classify.txt"
 
+# 구글알리미 출처 중립화 상수 (출처 꼬리표에 의한 정당·지역 오분류 차단)
+GOOGLE_ALERT_SOURCE_PREFIX = "구글알리미-"
+GOOGLE_ALERT_NEUTRAL_SOURCE = "구글알리미"
+
+# 정의당(justice_party) 분류 사후 검증용 정당 키워드
+JUSTICE_PARTY_KEYWORD = "정의당"
+ALLIED_PARTY_KEYWORDS: tuple[str, ...] = ("진보당", "노동당", "녹색당")
+
 # 유효한 카테고리 목록
 VALID_CATEGORIES = {
     "labor", "climate", "gender_minority", "youth", "welfare_care",
@@ -73,6 +81,68 @@ def _load_prompt() -> str:
         return f.read()
 
 
+def normalize_source_for_classify(source: str) -> str:
+    """AI 분류 요청에 전달할 출처 이름을 중립화한다 (원본 article.source는 변경하지 않음).
+
+    '구글알리미-정의당', '구글알리미-경남도의회'처럼 검색 키워드 꼬리표가 붙은 출처명은
+    AI가 기사 내용 대신 출처 이름만 보고 정당·지역을 오판하는 원인이 되므로 '구글알리미'로만 전달한다.
+    """
+    if (source or "").startswith(GOOGLE_ALERT_SOURCE_PREFIX):
+        return GOOGLE_ALERT_NEUTRAL_SOURCE
+    return source
+
+
+def resolve_justice_party_category(
+    article: Article,
+    category: Optional[str] = None,
+) -> str:
+    """justice_party 분류 결과를 제목·본문(summary) 근거로 검증·교정한다.
+
+    - category가 'justice_party'가 아니면 그대로 반환한다.
+    - 제목+본문에 '정의당'이 있으면 'justice_party'를 유지한다.
+    - '정의당'이 없고 '진보당'·'노동당'·'녹색당' 중 하나가 있으면 'allied_parties'로 교정한다.
+    - '정의당'도 연대정당명도 없으며 본문이 충분히 확보된 경우(1차 분류 시 MIN_CONTENT_LENGTH 이상
+      또는 Step 5-b에서 body_fetched=True로 원문을 보완해 온 뒤)에는 'other'로 교정한다.
+    """
+    current = category if category is not None else article.category
+    if current != "justice_party":
+        return current
+
+    text = f"{article.title or ''} {article.summary or ''}"
+    if JUSTICE_PARTY_KEYWORD in text:
+        return "justice_party"
+
+    matched_allied = next((kw for kw in ALLIED_PARTY_KEYWORDS if kw in text), None)
+    if matched_allied is not None:
+        logger.info(
+            f"정당 분류 교정(justice_party→allied_parties, '{matched_allied}' 확인): "
+            f"{article.title[:45]}"
+        )
+        return "allied_parties"
+
+    has_sufficient_body = (
+        getattr(article, "body_fetched", False)
+        or len((article.summary or "").strip()) >= MIN_CONTENT_LENGTH
+    )
+    if has_sufficient_body:
+        logger.info(
+            f"정당 분류 교정(justice_party→other, '정의당' 미언급 본문 확인): "
+            f"{article.title[:45]}"
+        )
+        return "other"
+
+    return "justice_party"
+
+
+def validate_justice_party_category(article: Article) -> bool:
+    """기사 객체의 justice_party 분류를 검증·교정하고, 변경됐으면 True를 반환한다."""
+    resolved = resolve_justice_party_category(article)
+    if resolved != article.category:
+        article.category = resolved
+        return True
+    return False
+
+
 def build_classify_messages(
     article: Article,
     prompt_template: str,
@@ -84,16 +154,18 @@ def build_classify_messages(
     - 기본 분류 지침(`classify.txt`처럼 `{title}` 자리표시자가 없는 고정 지침)은
       `system` 메시지로 두고, 기사마다 달라지는 제목·요약·출처(+ 본문 미확인 가드)를
       `user` 메시지로 분리해 OpenAI 자동 프롬프트 캐싱(동일 접두사 할인)이 작동하게 한다.
+    - 출처가 '구글알리미-'로 시작하면 AI에게는 키워드 꼬리표를 뗀 '구글알리미'만 전달한다.
     - 테스트 등에서 `{title}` 자리표시자가 포함된 커스텀 템플릿을 넘긴 경우에는
       기존과 호환되도록 단일 `user` 메시지로 포맷팅한다.
     """
     summary = article.summary or "(요약 없음)"
+    classify_source = normalize_source_for_classify(article.source)
 
     if "{title}" in prompt_template or "{summary}" in prompt_template or "{source}" in prompt_template:
         prompt = prompt_template.format(
             title=article.title,
             summary=summary,
-            source=article.source,
+            source=classify_source,
         )
         if is_low_content:
             prompt = LOW_CONTENT_GUARD + prompt
@@ -102,7 +174,7 @@ def build_classify_messages(
     user_content = USER_PROMPT_TEMPLATE.format(
         title=article.title,
         summary=summary,
-        source=article.source,
+        source=classify_source,
     )
     if is_low_content:
         user_content = LOW_CONTENT_GUARD + user_content
@@ -176,6 +248,7 @@ def classify_article(
         if category not in VALID_CATEGORIES:
             logger.warning(f"유효하지 않은 카테고리 '{category}' → other로 변경")
             category = FALLBACK_CATEGORY
+        category = resolve_justice_party_category(article, category)
 
         importance = result.get("importance", FALLBACK_IMPORTANCE)
         if not isinstance(importance, int) or not (1 <= importance <= 5):

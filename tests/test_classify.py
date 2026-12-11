@@ -14,6 +14,9 @@ from src.classify import (
     PROMPT_PATH,
     build_classify_messages,
     classify_article,
+    normalize_source_for_classify,
+    resolve_justice_party_category,
+    validate_justice_party_category,
 )
 from src.collect import Article
 
@@ -258,3 +261,94 @@ def test_커스텀_템플릿_호환성_유지():
     assert sent_messages[0]["role"] == "user"
     assert sent_messages[0]["content"].startswith(LOW_CONTENT_GUARD)
     assert "제목:정의당 논평" in sent_messages[0]["content"]
+
+
+def test_구글알리미_출처는_키워드_꼬리표를_떼고_AI에_전달하되_원본은_유지한다():
+    """구글알리미-정의당·구글알리미-경남도의회 등은 AI에게 '구글알리미'로만 전달하고 원본 source는 보존한다."""
+    assert normalize_source_for_classify("구글알리미-정의당") == "구글알리미"
+    assert normalize_source_for_classify("구글알리미-경남도의회") == "구글알리미"
+    assert normalize_source_for_classify("경남도민일보") == "경남도민일보"
+
+    prompt = PROMPT_PATH.read_text(encoding="utf-8")
+    alert_article = Article(
+        title="손솔, 법관 집단행동 내막 공개…탄핵 반대 동참 40%뿐",
+        url="http://example.com/sonsol",
+        source="구글알리미-정의당",
+        summary="손솔 진보당 의원은 국회 법제사법위원회 긴급현안질의에서 표결 수치를 공개했다. " * 2,
+    )
+
+    # 기본 system/user 분리 경로
+    messages = build_classify_messages(alert_article, prompt)
+    assert "출처: 구글알리미" in messages[1]["content"]
+    assert "구글알리미-정의당" not in messages[1]["content"]
+    assert alert_article.source == "구글알리미-정의당"
+
+    # 커스텀 템플릿 경로
+    custom_messages = build_classify_messages(alert_article, _TEMPLATE)
+    assert "매체:구글알리미" in custom_messages[0]["content"]
+    assert "구글알리미-정의당" not in custom_messages[0]["content"]
+    assert alert_article.source == "구글알리미-정의당"
+
+
+def test_정의당_분류_사후검증이_진보당_노동당_녹색당은_연대정당으로_무관본문은_other로_교정한다():
+    """justice_party 분류 시 본문에 정의당이 없고 진보당·노동당·녹색당이면 allied_parties, 무관 충분 본문이면 other로 교정."""
+    # 1. 12/10 실사례: 손솔 진보당 의원 기사가 justice_party로 분류돼도 allied_parties로 교정
+    client = _make_client(
+        text='{"category":"justice_party","importance":4,"scope":"national","response_needed":"none"}'
+    )
+    sonsol = Article(
+        title="손솔, 법관 집단행동 내막 공개…탄핵 반대 동참 40%뿐 - OBC 더원방송",
+        url="http://example.com/sonsol",
+        source="구글알리미-정의당",
+        summary="손솔 진보당 의원은 8일 국회 법제사법위원회 긴급현안질의에서 법관 내부 표결 수치를 공개했다. " * 2,
+    )
+    res_sonsol = classify_article(sonsol, client, _TEMPLATE)
+    assert res_sonsol["category"] == "allied_parties"
+
+    # 2. 노동당·녹색당 기사도 allied_parties로 교정
+    labor_party = Article(
+        title="기후위기 대응 공동행동 제안",
+        url="http://example.com/lp",
+        source="구글알리미-정의당",
+        summary="녹색당과 노동당이 기후위기 대응 공동행동을 제안했다.",
+        category="justice_party",
+    )
+    assert validate_justice_party_category(labor_party) is True
+    assert labor_party.category == "allied_parties"
+
+    # 3. 12/2 실사례: 개혁신당 등 정의당 무관 기사(본문 충분) → other로 교정
+    reform_youtube = Article(
+        title="Reform Party holds press conference on budget",
+        url="http://example.com/reform",
+        source="구글알리미-정의당",
+        summary="개혁신당 지도부가 국회에서 내년도 예산안 관련 기자회견을 열고 입장을 밝혔다. " * 3,
+    )
+    res_reform = classify_article(reform_youtube, client, _TEMPLATE)
+    assert res_reform["category"] == "other"
+
+    # 4. 본문이 아직 비어 있는 짧은 기사는 1차 분류에서 바로 other로 버리지 않고 Step 5-b 보완 후 판정
+    short_unfetched = Article(
+        title="법관 집단행동 내막 공개",
+        url="http://example.com/short",
+        source="구글알리미-정의당",
+        summary="",
+        category="justice_party",
+    )
+    assert resolve_justice_party_category(short_unfetched) == "justice_party"
+
+    # 5. Step 5-b 원문 보완(body_fetched=True) 이후 정의당 미언급이 확인되면 other로 교정
+    short_unfetched.summary = "국회 법사위 회의에서 법관 내부 표결 수치가 공개됐다."
+    short_unfetched.body_fetched = True
+    assert validate_justice_party_category(short_unfetched) is True
+    assert short_unfetched.category == "other"
+
+    # 6. 제목·본문에 '정의당'이 명시된 정상 기사는 justice_party 유지
+    real_jp = Article(
+        title="정의당 경남도당, 공공의료 확충 촉구 논평",
+        url="http://example.com/jp",
+        source="구글알리미-정의당",
+        summary="정의당 경남도당이 논평을 냈다.",
+        category="justice_party",
+    )
+    assert validate_justice_party_category(real_jp) is False
+    assert real_jp.category == "justice_party"

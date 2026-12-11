@@ -333,3 +333,65 @@ def test_변형_칼럼_시론_사설_포토_발언대는_가산여부_무관하�
     assert not is_opinion_title(straight.title, opinion_cfg)
     apply_keyword_boost([straight])
     assert straight.importance == 5
+
+
+def test_교차매칭_단독가산은_4점_상한이_적용되고_AI_5점과_의회일정은_5점이_허용된다(tmp_path):
+    """일반 교차 매칭은 3→4점 승격만 허용하고 4→5점 과밀을 막으며, AI 5점과 의회 일정은 5점을 허용한다."""
+    import yaml
+
+    config = load_keywords()
+    assert config["cross_boost_max_importance"] == 4
+
+    # 1. 3점 + 일반 교차 매칭 → 4점 승격 유지
+    three_cross = _article("창원 공장 노동자 파업 돌입", 3, "gyeongnam")
+    # 2. 4점 + 일반 교차 매칭(의회 일정 없음) → 5점으로 올리지 않고 4점 유지
+    four_cross = _article("경남 청년 일자리 질 분석 보고서 발표", 4, "gyeongnam")
+    # 3. AI가 직접 5점을 준 기사 + 교차 매칭 → 5점 그대로 유지 (4점으로 깎지 않음)
+    five_ai = _article("창원 조선소 중대재해 사망 사고 발생", 5, "gyeongnam")
+    # 4. 4점 + 의회 핵심 일정 가산 → 5점 허용
+    four_council = _article("경남도의회, 내년도 예산안 심사 돌입", 4, "gyeongnam")
+    # 5. 4점 + 의회 핵심 일정이지만 [사설] → 기존 사설 4점 상한 유지
+    four_editorial_council = _article("[사설] 경남도의회 내년도 예산안 심사 철저해야", 4, "gyeongnam")
+
+    apply_keyword_boost([three_cross, four_cross, five_ai, four_council, four_editorial_council])
+
+    assert three_cross.importance == 4
+    assert four_cross.importance == 4
+    assert five_ai.importance == 5
+    assert four_council.importance == 5
+    assert four_editorial_council.importance == 4
+
+    # 6. 설정 파일에서 cross_boost_max_importance를 5로 바꾸면 교차 매칭 단독도 5점이 가능하다
+    config["cross_boost_max_importance"] = 5
+    custom_path = tmp_path / "keywords_cap5.yaml"
+    custom_path.write_text(yaml.safe_dump(config, allow_unicode=True), encoding="utf-8")
+    custom_four = _article("경남 청년 일자리 질 분석 보고서 발표", 4, "gyeongnam")
+    apply_keyword_boost([custom_four], keywords_path=custom_path)
+    assert custom_four.importance == 5
+
+
+def test_공공기관_홍보성_행사_키워드는_가산_제외되고_쟁점_예외는_유지된다():
+    """12/9 경남교육청 보도자료 등 홍보성 행사 키워드 10종은 가산 제외, 예산·삭감 등 쟁점 예외는 보호한다."""
+    promo_titles = [
+        "경남교육청, ‘초등 기초학력 이음-성장 성과 공유회’ 개최",
+        "경남교육청, 직업계고 혁신지구 성과공유회 열어",
+        "경남교육청, 통합교육지원단 성과 나눔회 개최",
+        "경남교육청, 학교 현장 지원 성과나눔회 성황",
+        "경남교육청, 대구교육청과 국제 바칼로레아(IB) 도입 업무 협약 체결",
+        "창원시, 대학과 청년 일자리 업무협약 체결",
+        "김해시, 지역 의료기관과 돌봄 MOU 체결",
+        "경상남도 교육정책협의회 출범, 각계 전문가 25명 위촉",
+        "경남교육청, 직업계고 취업 담당자 역량 강화 연수 실시",
+        "양산시 청년 서포터즈 발대식 개최",
+    ]
+    promo_articles = [_article(t, 3, "gyeongnam") for t in promo_titles]
+    apply_keyword_boost(promo_articles)
+    assert [a.importance for a in promo_articles] == [3] * len(promo_titles)
+
+    # 기존 exception_keywords(예산·삭감·비리·파업 등)가 제목에 있으면 예외로 정상 가산
+    issue_articles = [
+        _article("경남도의회, 교육청 연수 예산 삭감 논란", 3, "gyeongnam"),
+        _article("창원시 청년 일자리 업무협약 특혜 의혹·비리 감사 착수", 3, "gyeongnam"),
+    ]
+    apply_keyword_boost(issue_articles)
+    assert all(a.importance >= 4 for a in issue_articles)

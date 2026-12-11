@@ -28,6 +28,9 @@ KEYWORDS_PATH = Path(__file__).parent.parent / "config" / "keywords.yaml"
 # 가산 후 최대 중요도
 MAX_IMPORTANCE = 5
 
+# 일반 교차 매칭 단독 가산 시 기본 중요도 상한 (3→4점 승격은 유지, 4→5점 과밀 방지)
+DEFAULT_CROSS_BOOST_MAX_IMPORTANCE = 4
+
 # 변형 사설·칼럼·기고·포토 말머리 기본 정규식 (keywords.yaml의 opinion_boost_cap.patterns 미지정 시 fallback)
 DEFAULT_OPINION_TITLE_PATTERNS: tuple[str, ...] = (
     r"\[[^\]\n]{0,20}(?:칼럼|시론|사설|기고|포토|포토뉴스|포토누스|발언대|5분\s*(?:자유)?\s*발언|오피니언|독자투고)[^\]\n]{0,10}\]",
@@ -288,6 +291,10 @@ def apply_keyword_boost(articles: list[Article], keywords_path: Path = KEYWORDS_
     exclude_config = config.get("boost_exclude", {})
     opinion_config = config.get("opinion_boost_cap", {})
     boost = config.get("boost_score", 1)
+    cross_max = min(
+        MAX_IMPORTANCE,
+        int(config.get("cross_boost_max_importance", DEFAULT_CROSS_BOOST_MAX_IMPORTANCE)),
+    )
     council_boost = council_config.get("boost", boost)
     max_total = council_config.get("max_total_boost", boost)
     opinion_max = min(
@@ -323,8 +330,15 @@ def apply_keyword_boost(articles: list[Article], keywords_path: Path = KEYWORDS_
                     bool(matches), council_match is not None, boost, council_boost, max_total
                 )
                 old_importance = article.importance
-                cap = opinion_max if is_opinion else MAX_IMPORTANCE
-                article.importance = min(article.importance + total, cap)
+                # 일반 교차 매칭만 해당할 때는 cross_boost_max_importance(기본 4점)까지만 올리고,
+                # AI가 이미 5점을 준 기사는 낮추지 않는다. 5점 승격은 의회 핵심 일정 가산에만 허용한다.
+                boost_cap = (
+                    MAX_IMPORTANCE
+                    if council_match is not None
+                    else max(old_importance, cross_max)
+                )
+                cap = min(boost_cap, opinion_max) if is_opinion else boost_cap
+                article.importance = min(old_importance + total, cap)
 
                 # scope도 지역 매칭이면 gyeongnam 또는 both로 조정
                 if matches and article.scope == "national":
@@ -340,6 +354,8 @@ def apply_keyword_boost(articles: list[Article], keywords_path: Path = KEYWORDS_
                     reasons.append(f"의회일정:{council_match}")
                 if is_opinion and old_importance + total > cap:
                     reasons.append(f"사설·칼럼·포토 상한:{cap}점")
+                elif council_match is None and old_importance + total > cap:
+                    reasons.append(f"교차매칭 상한:{cross_max}점")
                 logger.debug(
                     f"가산 적용: [{article.title[:30]}] "
                     f"{old_importance}→{article.importance}점 ({', '.join(reasons)})"
