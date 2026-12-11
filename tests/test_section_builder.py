@@ -12,11 +12,14 @@ from src.section_builder import (
     DEFAULT_SIGUN_MIN_PER_REGION,
     PHASE1_ACTIVE,
     SIGUN_SECTION_NUMBER,
+    ArticleGroup,
+    Section,
     build_sections,
     find_region,
     find_sigun_section_region,
     is_yangsan_article,
     normalize_title_for_comparison,
+    replace_failed_primary_articles,
     revalidate_justice_party_sections,
 )
 
@@ -1275,3 +1278,133 @@ def test_본문보완_후_정의당_섹션_재검증이_연대정당_이동과_�
     assert [g.primary.url for g in allied.groups] == ["https://example.com/jp/sonsol"]
     assert sonsol.category == "allied_parties"
     assert unrelated.category == "other"
+
+
+def test_대표기사_본문보완_실패시_묶음내_정상본문_기사로_대표를_자동_교체한다():
+    """Step 5-b에서 대표 기사가 보안 차단 등으로 짧은 미리보기에 머무르면, 묶음 내 정상 본문 기사로 교체한다."""
+    # 시나리오 1: 관련 기사에 이미 200자 이상 정상 본문이 있는 경우 → 즉시 교체
+    blocked_primary = Article(
+        title="경남도·교육청 예산 심사서 드러난 재정 민낯…인건비·기관 팽창 집중 추궁",
+        url="https://www.kukinews.com/article/view/1",
+        source="구글알리미-경남도의회",
+        summary="예산 심사에서 인건비와 기관 팽창 문제가 제기됐다.",
+        category="regional_politics",
+        importance=5,
+        scope="gyeongnam",
+    )
+    healthy_related = Article(
+        title="경남도의회 예결특위, 경남도·교육청 예산 심사서 인건비 팽창 추궁",
+        url="https://www.idomin.com/news/articleView.html?idxno=1",
+        source="경남도민일보",
+        summary=(
+            "경남도의회 예산결산특별위원회가 내년도 경남도 및 경남교육청 본예산안 종합심사에서 "
+            "인건비 증가와 출자·출연기관 규모 확대에 따른 재정 부담을 집중 추궁했다. " * 3
+        ),
+        category="regional_politics",
+        importance=4,
+        scope="gyeongnam",
+    )
+    group_ready = ArticleGroup(primary=blocked_primary, related=[healthy_related])
+
+    # 시나리오 2: 관련 기사도 짧지만 enrich_fn 본문 보완에 성공하는 경우 → 보완 후 교체
+    blocked_primary_2 = Article(
+        title="창원 산단 노동자 안전대책 촉구 기자회견",
+        url="https://www.kukinews.com/article/view/2",
+        source="구글알리미-경남노동",
+        summary="창원 산단 안전대책을 촉구했다.",
+        category="labor",
+        importance=5,
+        scope="gyeongnam",
+    )
+    enrichable_related = Article(
+        title="창원국가산단 노동계, 중대재해 안전대책 마련 촉구",
+        url="https://www.knnews.co.kr/news/articleView.php?idxno=2",
+        source="경남신문",
+        summary="창원 산단 안전대책 짧은 소개글",
+        category="labor",
+        importance=4,
+        scope="gyeongnam",
+    )
+    untouched_related = Article(
+        title="창원 산단 노조 안전 점검 요구",
+        url="https://www.gnnews.co.kr/news/articleView.html?idxno=3",
+        source="경남일보",
+        summary="짧은 소개글",
+        category="labor",
+        importance=4,
+        scope="gyeongnam",
+    )
+    group_enrich = ArticleGroup(
+        primary=blocked_primary_2,
+        related=[enrichable_related, untouched_related],
+    )
+
+    sections = [
+        Section(
+            number=6,
+            name="경남 지역 정치·선거",
+            emoji="🗳",
+            articles=group_ready.all_articles,
+            groups=[group_ready],
+        ),
+        Section(
+            number=1,
+            name="노동·파업·산재",
+            emoji="💼",
+            articles=group_enrich.all_articles,
+            groups=[group_enrich],
+        ),
+    ]
+
+    enriched_urls: list[str] = []
+
+    def fake_enrich(cands: list[Article]) -> None:
+        for cand in cands:
+            enriched_urls.append(cand.url)
+            if cand.url == enrichable_related.url:
+                cand.summary = "창원국가산단 노동계가 중대재해 예방을 위한 현장 안전대책 강화를 촉구했다. " * 5
+                cand.body_fetched = True
+
+    replaced = replace_failed_primary_articles(sections, enrich_fn=fake_enrich)
+
+    assert replaced == 2
+    # 시나리오 1: 이미 본문이 충분한 경남도민일보가 대표로 승격되고 기존 쿠키뉴스는 related로 이동
+    assert group_ready.primary is healthy_related
+    assert group_ready.related == [blocked_primary]
+    assert sections[0].articles[0] is healthy_related
+
+    # 시나리오 2: 보완에 성공한 경남신문이 대표로 승격되고, 성공 즉시 나머지 관련 기사 보완을 멈춤
+    assert group_enrich.primary is enrichable_related
+    assert group_enrich.related == [blocked_primary_2, untouched_related]
+    assert enriched_urls == [enrichable_related.url]
+    assert sections[1].articles[0] is enrichable_related
+
+
+def test_대표기사_본문이_이미_충분하면_교체하지_않는다():
+    """대표 기사가 이미 충분한 본문(또는 보완 성공)을 가졌으면 관련 기사로 교체하거나 추가 보완하지 않는다."""
+    ok_primary = Article(
+        title="경남도, 내년도 복지 예산 확대",
+        url="https://www.idomin.com/news/10",
+        source="경남도민일보",
+        summary="경남도가 내년도 복지 예산을 대폭 확대해 취약계층 돌봄을 강화한다. " * 6,
+        category="welfare_care",
+        importance=5,
+        scope="gyeongnam",
+    )
+    other = Article(
+        title="경남도 복지 예산안 편성",
+        url="https://www.knnews.co.kr/news/11",
+        source="경남신문",
+        summary="경남도 복지 예산안이 편성됐다. " * 10,
+        category="welfare_care",
+        importance=4,
+        scope="gyeongnam",
+    )
+    group = ArticleGroup(primary=ok_primary, related=[other])
+    section = Section(number=5, name="복지·돌봄", emoji="🤝", articles=group.all_articles, groups=[group])
+
+    called = []
+    replaced = replace_failed_primary_articles([section], enrich_fn=lambda cands: called.extend(cands))
+    assert replaced == 0
+    assert group.primary is ok_primary
+    assert called == []

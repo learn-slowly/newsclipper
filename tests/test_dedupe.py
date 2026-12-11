@@ -460,3 +460,80 @@ def test_cross_run_duplicate_body_facts_blocks_false_positives_on_boilerplate_an
         summary=f"인제대학교 사회복지학과가 마약류 중독자 회복 지원 방안을 논의했다. {footer}",
         sent_ai_summary=f"대전경찰청이 경남경찰청 간부 비위 의혹과 관련해 강제수사에 착수했다. {footer}",
     )
+
+
+def test_stale_pre_event_article_blocked_after_resolution_while_forward_transition_allowed():
+    """종료·확정 단계(잠정 합의·파업 유보) 기발송 뒤 구식 예고·대비 기사는 차단하고, 반대 순서(예고→타결)는 통과한다."""
+    resolved_title = "철도노사 총파업 9시간 앞두고 잠정 합의…10일 총파업 유보"
+    resolved_ai = (
+        "철도노조와 한국철도공사가 총파업 예고 9시간을 앞두고 잠정 합의에 도달해 "
+        "10일 예정된 총파업이 유보됐다."
+    )
+    stale_prep_title = "경남도, 철도노조 총파업 대비 비상수송체제 가동···예비버스 68대 확보"
+    stale_prep_summary = "전국철도노조가 10일 파업 돌입을 예고함에 따라 경남도가 비상수송체제를 가동했다."
+
+    # 1. 종료·확정 기발송 후 구식 예고·대비 기사 → 차단 (요약 유무 모두)
+    assert is_duplicate_of_sent_title(
+        stale_prep_title,
+        resolved_title,
+        summary=stale_prep_summary,
+        sent_ai_summary=resolved_ai,
+    )
+    assert is_duplicate_of_sent_title(stale_prep_title, resolved_title)
+
+    # 2. 반대 순서(예고·대비 기발송 후 잠정 합의·파업 유보) → 기존 전개 반전 보호 유지(통과)
+    assert not is_duplicate_of_sent_title(
+        resolved_title,
+        stale_prep_title,
+        summary=resolved_ai,
+        sent_ai_summary=stale_prep_summary,
+    )
+    assert not is_duplicate_of_sent_title(resolved_title, stale_prep_title)
+
+    # 3. 다른 주체(학교비정규직·화물연대)의 파업 예고·대비는 철도노사 타결 때문에 오차단하지 않음
+    assert not is_duplicate_of_sent_title(
+        "경남교육청, 학교비정규직 총파업 대비 대체급식 비상체제 가동",
+        resolved_title,
+        sent_ai_summary=resolved_ai,
+    )
+    assert not is_duplicate_of_sent_title(
+        "화물연대 총파업 예고…경남도 비상수송체제 가동",
+        resolved_title,
+        sent_ai_summary=resolved_ai,
+    )
+
+    # 4. 특정 시군(김해) 타결이 다른 시군(창원)이나 광역(경남도) 예고 기사를 오차단하지 않음
+    assert not is_duplicate_of_sent_title(
+        "창원시, 시내버스 파업 대비 비상수송체제 가동",
+        "김해시 시내버스 노사 극적 타결…파업 철회",
+    )
+    assert not is_duplicate_of_sent_title(
+        "경남도, 시내버스 파업 대비 비상수송대책 마련",
+        "김해시 시내버스 노사 극적 타결…파업 철회",
+    )
+    # 반면 같은 시군(김해)의 구식 예고 기사는 정상 차단
+    assert is_duplicate_of_sent_title(
+        "김해시, 시내버스 파업 예고에 비상수송대책 가동",
+        "김해시 시내버스 노사 극적 타결…파업 철회",
+    )
+
+    # 5. deduplicate_similar 종단 검증
+    incoming = [
+        Article(
+            title=stale_prep_title,
+            url="https://example.com/1210/rail-stale",
+            source="경남신문",
+            summary=stale_prep_summary,
+        ),
+        Article(
+            title="경남교육청, 학교비정규직 총파업 대비 대체급식 비상체제",
+            url="https://example.com/1210/school-strike",
+            source="경남도민일보",
+            summary="학교비정규직 노조 파업 예고에 따라 대체급식을 준비한다.",
+        ),
+    ]
+    kept = deduplicate_similar(
+        incoming,
+        recent_articles=[(resolved_title, resolved_ai)],
+    )
+    assert [a.url for a in kept] == ["https://example.com/1210/school-strike"]

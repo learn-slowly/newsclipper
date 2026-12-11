@@ -9,6 +9,7 @@
   - 주제가 애매한 지역 생활·시정 기사만 시군 섹션으로 모은다.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 import re
@@ -657,6 +658,106 @@ def build_sections(
         ))
 
     return sections
+
+
+def _has_enriched_or_rich_body(
+    article: Article,
+    min_summary_length: int = RICH_CONTENT_LENGTH,
+) -> bool:
+    """요약 직전 본문 보완 후 대표 기사로 쓰기에 본문이 충분히 확보됐는지 판정한다.
+
+    - 본문 미확인(low_content), 본문 없는 영상, 미해석 구글뉴스 중계 주소는 False
+    - 요약문이 min_summary_length(기본 200자) 이상이면 True
+    - Step 5-b 본문 보완(body_fetched=True)으로 MIN_CONTENT_LENGTH(80자) 이상 확보했으면 True
+    """
+    if not _has_sufficient_content(article):
+        return False
+    summary_len = len((article.summary or "").strip())
+    if summary_len >= min_summary_length:
+        return True
+    return bool(getattr(article, "body_fetched", False) and summary_len >= MIN_CONTENT_LENGTH)
+
+
+def replace_failed_primary_articles(
+    sections: list[Section],
+    enrich_fn: Callable[[list[Article]], object] | None = None,
+    *,
+    min_summary_length: int = RICH_CONTENT_LENGTH,
+) -> int:
+    """Step 5-b에서 본문 확보에 실패한 대표 기사를 같은 묶음의 정상 본문 기사로 교체한다.
+
+    대표 기사가 보안 차단 등으로 본문 보완에 실패해 여전히 짧거나 본문이 없을 때,
+    같은 사건 묶음(group.related)에서
+    1) 이미 충분한 본문(200자 이상 또는 본문 보완 완료)이 있는 기사,
+    2) enrich_fn을 통해 본문 보완에 성공한 기사,
+    3) (대표 기사가 본문 자체가 없을 때) 기본 본문 기준(80자 이상)을 충족하는 기사
+    순으로 대체 대표를 찾아 교체하고 기존 대표는 group.related로 옮긴다.
+
+    Args:
+        sections: build_sections()가 반환한 섹션 목록 (in-place 수정)
+        enrich_fn: 짧은 관련 기사 본문 보완을 시도할 콜백 (선택)
+        min_summary_length: 대표 기사에 충분한 본문으로 인정할 기준 길이 (기본 200자)
+
+    Returns:
+        대표 기사가 교체된 묶음 건수
+    """
+    if not sections:
+        return 0
+
+    replaced_count = 0
+
+    for section in sections:
+        section_changed = False
+        for group in section.groups:
+            if not group.related:
+                continue
+            if _has_enriched_or_rich_body(group.primary, min_summary_length=min_summary_length):
+                continue
+
+            replacement: Article | None = None
+
+            # 1순위: 관련 기사 중 이미 충분한 본문이 확보된 기사
+            ready = [
+                a
+                for a in group.related
+                if _has_enriched_or_rich_body(a, min_summary_length=min_summary_length)
+            ]
+            if ready:
+                replacement = max(ready, key=_primary_sort_key)
+
+            # 2순위: 관련 기사 중 본문 보완(직접읽기/Jina)에 성공하는 기사 탐색
+            if replacement is None and enrich_fn is not None:
+                candidates = sorted(group.related, key=_primary_sort_key, reverse=True)
+                for cand in candidates:
+                    enrich_fn([cand])
+                    if _has_enriched_or_rich_body(cand, min_summary_length=min_summary_length):
+                        replacement = cand
+                        break
+
+            # 3순위: 대표가 본문 미확보 상태(80자 미만 등)인데 관련 기사에 기본 본문이 있는 경우
+            if replacement is None and not _has_sufficient_content(group.primary):
+                sufficient = [a for a in group.related if _has_sufficient_content(a)]
+                if sufficient:
+                    replacement = max(sufficient, key=_primary_sort_key)
+
+            if replacement is not None:
+                old_primary = group.primary
+                group.primary = replacement
+                group.related = [old_primary] + [a for a in group.related if a is not replacement]
+                section_changed = True
+                replaced_count += 1
+                logger.info(
+                    f"  대표 기사 교체(본문 확보 실패): "
+                    f"[{old_primary.source}] → [{replacement.source}] {replacement.title[:40]}"
+                )
+
+        if section_changed:
+            section.articles = [a for g in section.groups for a in g.all_articles]
+
+    if replaced_count:
+        logger.info(f"  대표 기사 자동 교체 완료: {replaced_count}건")
+
+    return replaced_count
 
 
 def revalidate_justice_party_sections(sections: list[Section]) -> list[Section]:
