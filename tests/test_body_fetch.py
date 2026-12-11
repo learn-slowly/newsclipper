@@ -22,6 +22,8 @@ from src.scrape import (
     build_jina_failure_alert,
     enrich_articles_with_body,
     enrich_rss_articles_with_body,
+    fetch_body_via_jina,
+    is_security_block_page,
     scrape_all,
 )
 from src.storage import Storage
@@ -569,3 +571,115 @@ def test_이전단계_차단_전달시_RSS_본문은_Jina를_건너뛰고_직접
     assert stats.jina_failed == 0
     assert hani.body_fetched is True
     assert "합성 테스트 문장입니다." in hani.summary
+
+
+# ── 보안 차단 화면(Cloudflare 등) 오인 방지 ───────────────
+
+def test_Cloudflare_및_보안차단_화면을_판별하고_정상_기사는_오차단하지_않는다():
+    """500자 이상의 Cloudflare·WAF·CAPTCHA 차단 페이지는 차단하고, Cloudflare를 언급한 정상 한국어 기사는 통과한다."""
+    cloudflare_516 = (
+        "Attention Required! | Cloudflare "
+        "Sorry, you have been blocked. You are unable to access kukinews.com. "
+        "Why have I been blocked? This website is using a security service to protect itself "
+        "from online attacks. The action you just performed triggered the security solution. "
+        "There are several actions that could trigger this block including submitting a certain word "
+        "or phrase, a SQL command or malformed data. "
+        "What can I do to resolve this? You can email the site owner to let them know you were blocked. "
+        "Cloudflare Ray ID: 9a1b2c3d4e5f6789 • Performance & security by Cloudflare"
+    )
+    assert len(cloudflare_516) >= 500
+    assert is_security_block_page(cloudflare_516) is True
+
+    turnstile_page = (
+        "Just a moment... www.kukinews.com needs to review the security of your connection "
+        "before proceeding. Verify you are human by completing the action below. "
+        "Enable JavaScript and cookies to continue. Ray ID: 8f1234567890abcd"
+    )
+    assert is_security_block_page(turnstile_page) is True
+
+    korean_block = (
+        "보안 확인이 필요합니다. 자동화된 접근이 감지되어 일시적으로 접근이 차단되었습니다. "
+        "계속하려면 로봇이 아닙니다 확인을 완료해 주세요."
+    )
+    assert is_security_block_page(korean_block) is True
+
+    # 정상 한국어 기사가 본문에서 Cloudflare나 보안 확인을 언급하는 경우는 오차단 금지
+    normal_cloudflare_news = (
+        "글로벌 네트워크 기업 Cloudflare 장애로 국내외 주요 공공기관과 언론사 웹사이트 접속이 "
+        "한때 지연됐다. 11일 과학기술정보통신부에 따르면 이날 오전 발생한 접속 오류는 라우팅 설정 "
+        "변경 과정에서 비롯된 것으로 파악됐다. 전문가들은 단일 서비스 의존도를 낮추고 이중화 대책을 "
+        "강화해야 한다고 지적했다."
+    )
+    assert is_security_block_page(normal_cloudflare_news) is False
+
+    normal_security_news = (
+        "경남도청은 내년도 행정망 고도화 사업에 맞춰 민원 시스템 보안 확인 절차를 개편한다고 밝혔다. "
+        "이번 개편으로 외부 침입 대응력을 높이면서도 도민 이용 불편을 줄일 계획이다."
+    )
+    assert is_security_block_page(normal_security_news) is False
+
+
+def test_Jina와_직접읽기가_Cloudflare_차단화면을_반환하면_실패처리하고_기존_미리보기를_보존한다(monkeypatch):
+    """쿠키뉴스 사례처럼 Jina가 500자+ Cloudflare 차단 화면을 200 OK로 돌려줘도 기존 미리보기를 덮어쓰지 않는다."""
+    monkeypatch.setattr(scrape, "JINA_RATE_LIMIT_SLEEP", 0)
+    monkeypatch.setattr(scrape, "DIRECT_FETCH_SLEEP", 0)
+
+    cloudflare_jina = (
+        "Title: Just a moment...\n"
+        "URL Source: https://www.kukinews.com/article/view/kuk202612110001\n"
+        "Markdown Content:\n"
+        "Sorry, you have been blocked. You are unable to access kukinews.com.\n"
+        "Why have I been blocked? This website is using a security service to protect itself "
+        "from online attacks. The action you just performed triggered the security solution. "
+        "There are several actions that could trigger this block including submitting a certain word "
+        "or phrase, a SQL command or malformed data.\n"
+        "Cloudflare Ray ID: 9a1b2c3d4e5f6789 Performance & security by Cloudflare\n"
+    )
+    cloudflare_html = (
+        "<html><head><title>Just a moment...</title></head>"
+        "<body><div class='article_body'>"
+        "Checking your browser before accessing www.kukinews.com. "
+        "Enable JavaScript and cookies to continue. "
+        "Verify you are human by completing the action below. "
+        "Performance & security by Cloudflare. Ray ID: 8f1234567890abcd."
+        "</div></body></html>"
+    )
+
+    def handler(req):
+        url = str(req.url)
+        if url.startswith(JINA_BASE_URL):
+            return httpx.Response(200, text=cloudflare_jina)
+        return httpx.Response(
+            200,
+            text=cloudflare_html,
+            headers={"content-type": "text/html; charset=utf-8"},
+        )
+
+    client = _client(handler)
+
+    # fetch_body_via_jina 직접 호출 시에도 실패 처리
+    body, status, reason = fetch_body_via_jina(
+        "https://www.kukinews.com/article/view/kuk202612110001", client
+    )
+    assert body == ""
+    assert status == "error"
+    assert reason == scrape.SECURITY_BLOCK_REASON
+
+    # enrich_articles_with_body에서 직접읽기·Jina 모두 보안 차단 시 기존 미리보기 보존
+    original_preview = "경남도의회 예산 심사에서 인건비와 출연기관 팽창 문제가 집중 추궁됐다."
+    art = Article(
+        title="경남도·교육청 예산 심사서 드러난 재정 민낯…인건비·기관 팽창 집중 추궁",
+        url="https://www.kukinews.com/article/view/kuk202612110001",
+        source="구글알리미-경남도의회",
+        summary=original_preview,
+    )
+    stats = enrich_articles_with_body([art], client, min_summary_length=200)
+
+    assert stats.attempted == 1
+    assert stats.succeeded == 0
+    assert stats.failed == 1
+    assert stats.direct_failed == 1
+    assert stats.jina_failed == 1
+    assert stats.circuit_opened is False
+    assert art.summary == original_preview
+    assert "Cloudflare" not in art.summary

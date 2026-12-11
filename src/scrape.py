@@ -182,6 +182,76 @@ DEFAULT_JINA_ALERT_FAILURE_RATIO = 0.5   # 시도 중 이 비율 이상 실패�
 DEFAULT_JINA_ALERT_MIN_ATTEMPTS = 10     # 시도가 이보다 적으면 알림 안 함 (몇 건 실패로 울리지 않게)
 JINA_ALERT_TOP_REASONS = 3               # 알림에 보여줄 실패 이유 개수
 
+# ── 보안 차단·봇 확인 페이지 판별 설정 ─────────────────────
+# Cloudflare·WAF·CAPTCHA 차단 화면이 500자 이상 텍스트로 내려와 정상 본문으로 오인되는 것을 막는다.
+SECURITY_BLOCK_REASON = "보안 차단 화면"
+SECURITY_BLOCK_MAX_SHORT_CHARS = 1200     # 영문 차단 화면으로 간주할 짧은 페이지 상한
+SECURITY_BLOCK_MAX_KO_SHORT_CHARS = 600   # 한글 차단 안내 화면으로 간주할 짧은 페이지 상한
+SECURITY_BLOCK_LONG_NEWS_CHARS = 1500     # 긴 한글 기사에서 영문 문구를 단순 인용한 예외 기준
+SECURITY_BLOCK_LOW_HANGUL_RATIO = 0.15    # 영문 위주 차단 화면 판별용 한글 비율 기준
+SECURITY_BLOCK_HIGH_HANGUL_RATIO = 0.40   # 정상 한국어 기사 본문 보호용 한글 비율 기준
+
+JINA_TITLE_LINE_RE = re.compile(r"^Title\s*:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
+
+# 정상 기사 본문에 거의 등장하지 않는 보안 차단 화면 전용 문구 (1개만 있어도 차단 화면 판정)
+SECURITY_BLOCK_STRONG_PHRASES: tuple[str, ...] = (
+    "verify you are human",
+    "checking your browser",
+    "checking if the site connection is secure",
+    "enable javascript and cookies",
+    "attention required! | cloudflare",
+    "sorry, you have been blocked",
+    "you are unable to access",
+    "review the security of your connection",
+    "performance & security by cloudflare",
+    "ddos protection by cloudflare",
+    "cloudflare ray id",
+    "why have i been blocked",
+    "this website is using a security service to protect itself",
+    "you don't have permission to access",
+    "please complete the security check",
+    "please enable cookies",
+    "pardon our interruption",
+    "robot or human?",
+    "접근이 차단되었습니다",
+    "접근이 거부되었습니다",
+    "웹 방화벽에 의해 차단",
+    "보안 확인을 완료",
+    "로봇이 아님을 확인",
+    "자동화된 접근이 감지",
+    "비정상적인 접근이 감지",
+)
+
+# 단독으로는 정상 기사 본문에도 스칠 수 있어 복수 신호 조합·짧은 페이지/낮은 한글 비율과 함께 판별하는 신호
+SECURITY_BLOCK_SIGNAL_PHRASES: tuple[str, ...] = (
+    "cloudflare",
+    "just a moment",
+    "attention required",
+    "ray id",
+    "access denied",
+    "captcha",
+    "recaptcha",
+    "hcaptcha",
+    "turnstile",
+    "403 forbidden",
+    "로봇이 아닙니다",
+    "보안 확인",
+    "접근이 차단",
+    "차단된 요청",
+)
+SECURITY_BLOCK_ENGLISH_SIGNALS: frozenset[str] = frozenset({
+    "cloudflare",
+    "just a moment",
+    "attention required",
+    "ray id",
+    "access denied",
+    "captcha",
+    "recaptcha",
+    "hcaptcha",
+    "turnstile",
+    "403 forbidden",
+})
+
 
 @dataclass
 class JinaFetchStats:
@@ -911,6 +981,65 @@ def _clean_jina_markdown(text: str) -> str:
     return " ".join(cleaned_lines).strip()
 
 
+def _hangul_ratio(text: str) -> float:
+    """공백을 제외한 전체 글자 중 한글 음절 비율을 계산한다."""
+    non_space = [ch for ch in text if not ch.isspace()]
+    if not non_space:
+        return 0.0
+    hangul_count = sum(1 for ch in non_space if "가" <= ch <= "힣")
+    return hangul_count / len(non_space)
+
+
+def is_security_block_page(text: str) -> bool:
+    """본문 추출 결과가 Cloudflare·WAF·CAPTCHA 등 보안 차단 화면인지 판별한다.
+
+    정상 기사가 본문에서 우연히 'Cloudflare'나 '보안 확인' 같은 단어를 언급한 경우는
+    오차단하지 않도록, 차단 화면 고유 문구·복수 신호 조합·한글 비율과 길이를 함께 확인한다.
+    """
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+
+    lowered = cleaned.lower()
+    hangul_ratio = _hangul_ratio(cleaned)
+
+    # 1. 차단 화면 고유 문구가 있으면 보안 차단 페이지로 판정
+    #    (단, 한글이 풍부한 긴 기사 본문 안에 영문 문구를 인용한 드문 경우는 보호)
+    if any(phrase in lowered for phrase in SECURITY_BLOCK_STRONG_PHRASES):
+        if not (
+            len(cleaned) >= SECURITY_BLOCK_LONG_NEWS_CHARS
+            and hangul_ratio >= SECURITY_BLOCK_HIGH_HANGUL_RATIO
+        ):
+            return True
+
+    # 2. 단독으로는 정상 기사에도 스칠 수 있는 보안 신호 검사
+    matched_signals = [sig for sig in SECURITY_BLOCK_SIGNAL_PHRASES if sig in lowered]
+    if not matched_signals:
+        return False
+
+    # 2-a. 영문 위주(한글 비율 15% 미만) 페이지에서 신호 2개 이상이거나,
+    #      짧은 페이지(1200자 이하)에 영문 보안 신호가 포함된 경우 차단 화면으로 판정
+    if hangul_ratio < SECURITY_BLOCK_LOW_HANGUL_RATIO:
+        if len(matched_signals) >= 2:
+            return True
+        if len(cleaned) <= SECURITY_BLOCK_MAX_SHORT_CHARS and any(
+            sig in SECURITY_BLOCK_ENGLISH_SIGNALS for sig in matched_signals
+        ):
+            return True
+
+    # 2-b. 한글이 포함된 짧은 안내 페이지(600자 이하)에 보안 신호 2개 이상이 겹치면 차단 화면으로 판정
+    if len(cleaned) <= SECURITY_BLOCK_MAX_KO_SHORT_CHARS and len(matched_signals) >= 2:
+        return True
+
+    return False
+
+
+def _extract_jina_title(raw_text: str) -> str:
+    """Jina Reader 마크다운 응답 상단의 Title: 헤더 값을 꺼낸다."""
+    match = JINA_TITLE_LINE_RE.search(raw_text or "")
+    return match.group(1).strip() if match else ""
+
+
 def fetch_body_via_jina(url: str, client: httpx.Client) -> tuple[str, str, str]:
     """Jina Reader로 기사 본문 추출 (웹페이지 메뉴·아이콘 마크다운 정제 포함)
 
@@ -952,6 +1081,10 @@ def fetch_body_via_jina(url: str, client: httpx.Client) -> tuple[str, str, str]:
         return "", status, reason
 
     body = _clean_jina_markdown(response.text)
+    jina_title = _extract_jina_title(response.text)
+    check_text = f"{jina_title}\n{body}".strip() if jina_title else body
+    if is_security_block_page(body) or is_security_block_page(check_text):
+        return "", "error", SECURITY_BLOCK_REASON
     return body, "ok", ""
 
 
@@ -1086,7 +1219,10 @@ def enrich_articles_with_body(
             legacy_client=legacy_client,
         )
 
-        if direct_status == "ok" and len(direct_body) >= required_len:
+        if direct_status == "ok" and is_security_block_page(direct_body):
+            stats.direct_failed += 1
+            direct_fail_reason = SECURITY_BLOCK_REASON
+        elif direct_status == "ok" and len(direct_body) >= required_len:
             stats.succeeded += 1
             stats.direct_succeeded += 1
             article.summary = direct_body[:BODY_TRUNCATE_LENGTH]
@@ -1108,7 +1244,12 @@ def enrich_articles_with_body(
             used_jina = True
             jina_body, jina_status, jina_reason = fetch_body_via_jina(fetch_url, client)
 
-            if jina_status == "ok" and len(jina_body) >= required_len:
+            if jina_status == "ok" and is_security_block_page(jina_body):
+                stats.jina_failed += 1
+                consecutive_jina_blocks = 0
+                consecutive_jina_errors = 0
+                jina_fail_reason = SECURITY_BLOCK_REASON
+            elif jina_status == "ok" and len(jina_body) >= required_len:
                 consecutive_jina_blocks = 0
                 consecutive_jina_errors = 0
                 stats.succeeded += 1
@@ -1126,6 +1267,11 @@ def enrich_articles_with_body(
                     consecutive_jina_blocks = 0
                     consecutive_jina_errors = 0
                     jina_fail_reason = f"본문 부족({len(jina_body)}자)"
+                elif jina_reason == SECURITY_BLOCK_REASON:
+                    # 대상 언론사의 보안 차단 화면 → Jina 자체 장애가 아니므로 연속 오류에 누적하지 않음
+                    consecutive_jina_blocks = 0
+                    consecutive_jina_errors = 0
+                    jina_fail_reason = jina_reason
                 else:
                     jina_fail_reason = jina_reason
                     consecutive_jina_errors += 1
