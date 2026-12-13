@@ -395,3 +395,80 @@ def test_공공기관_홍보성_행사_키워드는_가산_제외되고_쟁점_�
     ]
     apply_keyword_boost(issue_articles)
     assert all(a.importance >= 4 for a in issue_articles)
+
+
+def test_other_카테고리와_짧은_유튜브SNS_기사는_교차가산과_both승격을_막고_의회일정은_유지한다():
+    """12/13 실사례: category=other 기사나 200자 미만 SNS 릴스는 교차 가산·both 승격을 막고 정상 뉴스·의회 일정은 유지한다."""
+    # 1. 12/13 실사례: 1946년 역사 설명 인스타그램 릴스 (구글 리다이렉트, 90자 미리보기, category=other)
+    insta_reel = Article(
+        title="1946년 마산 노동 역사 설명 릴스 - Instagram",
+        url="https://www.google.com/url?rct=j&sa=t&url=https://www.instagram.com/reel/abc123/&ct=ga",
+        source="구글알리미-마산",
+        summary="1946년 마산 지역 노동자들의 역사적 배경과 당시 생활상을 짧게 소개하는 릴스 영상입니다...",
+    )
+    insta_reel.category = "other"
+    insta_reel.importance = 3
+    insta_reel.scope = "national"
+
+    # 2. category가 labor로 분류됐더라도 200자 미만 짧은 SNS 주소 기사면 교차 가산·both 승격 제외
+    short_sns_labor = Article(
+        title="마산 노동 현안 짧은 클립 - Instagram",
+        url="https://www.instagram.com/reel/xyz999/",
+        source="구글알리미-마산",
+        summary="마산 노동 현안 짧은 소개글입니다.",
+    )
+    short_sns_labor.category = "labor"
+    short_sns_labor.importance = 3
+    short_sns_labor.scope = "national"
+
+    # 3. 일반 매체라도 AI가 category=other로 분류한 기사는 교차 가산·both 승격 제외
+    other_news = Article(
+        title="창원 전통시장 주말 플리마켓 개장",
+        url="https://www.idomin.com/news/999",
+        source="경남도민일보",
+        summary="창원 전통시장에서 주말 문화 체험 행사가 열립니다. " * 10,
+    )
+    other_news.category = "other"
+    other_news.importance = 3
+    other_news.scope = "national"
+
+    # 4. 200자 이상 충분한 방송 원고가 있는 유튜브(KBS경남 등) + 정상 카테고리는 교차 가산 정상 허용
+    long_yt = Article(
+        title="창원 산단 하청 노동자 파업 돌입",
+        url="https://www.youtube.com/watch?v=kbs12345",
+        source="KBS경남",
+        summary="[앵커] 창원 국가산단 하청 노동자들이 임금 체불 해소를 촉구하며 전면 파업에 돌입했습니다. " * 5,
+    )
+    long_yt.category = "labor"
+    long_yt.importance = 3
+    long_yt.scope = "gyeongnam"
+
+    # 5. 본문이 짧은 유튜브(MBC경남 등)라도 경남 의회 핵심 일정 가산은 기존대로 유지
+    yt_council = Article(
+        title="도의회, 내일부터 새해 예산안 심사 돌입",
+        url="https://www.youtube.com/watch?v=mbc12345",
+        source="MBC경남",
+        summary="",
+    )
+    yt_council.category = "regional_politics"
+    yt_council.importance = 3
+    yt_council.scope = "gyeongnam"
+
+    apply_keyword_boost([insta_reel, short_sns_labor, other_news, long_yt, yt_council])
+
+    assert insta_reel.importance == 3
+    assert insta_reel.scope == "national"
+    assert short_sns_labor.importance == 3
+    assert short_sns_labor.scope == "national"
+    assert other_news.importance == 3
+    assert other_news.scope == "national"
+    assert long_yt.importance == 4
+    assert yt_council.importance == 4
+
+
+def test_분류_프롬프트에_과거역사_교양_비시사_콘텐츠_1_2점_기준이_있다():
+    prompt = PROMPT_PATH.read_text(encoding="utf-8")
+    assert "과거 역사 해설" in prompt
+    assert "오늘의 시사·현안" in prompt
+    assert "1~2점" in prompt
+    assert "{title}" not in prompt
