@@ -472,3 +472,51 @@ def test_분류_프롬프트에_과거역사_교양_비시사_콘텐츠_1_2점_�
     assert "오늘의 시사·현안" in prompt
     assert "1~2점" in prompt
     assert "{title}" not in prompt
+
+
+def test_제목에_타시도_지자체명이_있고_확실한_경남근거가_없으면_교차가산과_both승격을_막는다():
+    """12/13 실사례: '오산시, 양산1초...시장'처럼 동명이인 지명이 섞인 타 시도 기사는 교차 가산·both 승격·의회 가산을 막는다."""
+    # 1. '오산시' + '양산1초' + '시장' — 과거에는 '양산'+'시장' 교차 매칭으로 +1 및 scope=both로 오승격됐다
+    osan_school = _article(
+        "오산시, 양산1초 통학로 안전점검…이권재 시장 현장 방문",
+        3,
+        "national",
+        summary="경기도 오산시 양산동 양산1초 개교를 앞두고 이권재 오산시장이 현장을 점검했다.",
+    )
+    osan_school.category = "youth"
+
+    # 2. AI가 scope=gyeongnam으로 오판했더라도 제목에 '오산시의회'가 있고 확실한 경남 근거가 없으면 의회·교차 가산 모두 차단
+    osan_council = _article(
+        "오산시의회, 양산1초 통학로 예산안 심사 돌입",
+        3,
+        "gyeongnam",
+        summary="오산시의회가 양산동 통학로 예산을 심사했다.",
+    )
+    osan_council.category = "regional_politics"
+
+    # 3. 확실한 경남 근거('양산시'·'경남')가 제목에 함께 있으면 정상 교차 가산 및 both 승격 허용
+    joint_city = _article(
+        "오산시·양산시, 아동 돌봄 정책 교류 협약 체결",
+        3,
+        "national",
+        summary="경기도 오산시와 경남 양산시가 돌봄 정책을 교류한다.",
+    )
+    joint_city.category = "welfare_care"
+
+    # 4. 타 시도 지자체명이 없는 정상 경남 양산 기사는 기존대로 교차 가산 및 both 승격 작동
+    real_yangsan = _article(
+        "양산 물금읍 노동자 파업 돌입",
+        3,
+        "national",
+    )
+    real_yangsan.category = "labor"
+
+    apply_keyword_boost([osan_school, osan_council, joint_city, real_yangsan])
+
+    assert osan_school.importance == 3
+    assert osan_school.scope == "national"
+    assert osan_council.importance == 3
+    assert joint_city.importance == 4
+    assert joint_city.scope == "both"
+    assert real_yangsan.importance == 4
+    assert real_yangsan.scope == "both"
