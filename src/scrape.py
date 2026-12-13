@@ -1336,45 +1336,45 @@ def enrich_articles_with_body(
 
 def select_rss_body_targets(
     articles: list[Article],
-    keywords: list[str],
+    keywords: Optional[list[str]] = None,
 ) -> list[Article]:
     """RSS 기사 중 본문을 가져올 대상 고르기
 
-    세 조건을 모두 만족해야 대상이 된다 (실행 시간·저작권 부담을 줄이려고 최소한만):
+    두 조건을 모두 만족하는 기사를 본문 앞부분(500자) 직접 읽기 대상으로 선별한다:
     1. feeds.yaml에서 fetch_body: true 인 매체(한겨레·구글뉴스-경남도)이거나
        구글 뉴스 중계 기사 주소(news.google.com/rss/articles/...)인 경우
-    2. RSS 소개글이 비었거나 너무 짧음 (MIN_CONTENT_LENGTH 미만) 또는 구글 뉴스 중계 주소
-    3. 제목에 사전 필터 키워드(keywords.yaml의 prefilter_keywords)가 하나라도 있음
-       — 한겨레는 신뢰 매체라 사전 필터를 무조건 통과하므로, 여기서 한 번 더 거른다.
+    2. RSS 소개글이 비었거나 너무 짧음(MIN_CONTENT_LENGTH 미만) 또는 구글 뉴스 중계 주소
+
+    ※ 한겨레 등 fetch_body 허용 매체는 제목에 prefilter_keywords가 없어도 핵심 현안이 많아
+       키워드 일치 여부와 무관하게 새 기사 전체를 본문 읽기 대상에 포함한다.
+       keywords 인자는 기존 호출부·테스트 호환성을 위해 선택 인자로만 유지한다.
     """
-    if not keywords:
-        return []
+    _ = keywords  # 기존 호출부 호환성 유지용 선택 인자
     return [
         a for a in articles
         if (a.fetch_body or is_google_news_article_url(a.url))
         and (
-            len(a.summary or "") < MIN_CONTENT_LENGTH
+            len((a.summary or "").strip()) < MIN_CONTENT_LENGTH
             or is_google_news_article_url(a.url)
         )
-        and any(kw in a.title for kw in keywords)
     ]
 
 
 def enrich_rss_articles_with_body(
     articles: list[Article],
-    keywords: list[str],
+    keywords: Optional[list[str]] = None,
     client: Optional[httpx.Client] = None,
     *,
     skip_jina: bool = False,
 ) -> JinaFetchStats:
-    """fetch_body 매체(한겨레) 기사의 빈 소개글을 본문 앞부분으로 채운다.
+    """fetch_body 매체(한겨레·구글뉴스-경남도) 기사의 빈 소개글을 본문 앞부분으로 채운다.
 
     스크래핑 매체에 쓰는 enrich_articles_with_body를 그대로 쓴다.
     본문을 채운 기사는 body_fetched=True로 표시해 DB에 남지 않게 한다 (저작권).
 
     Args:
         articles: 사전 필터를 통과한 기사 목록 (in-place로 summary를 채움)
-        keywords: 사전 필터 키워드 목록
+        keywords: 하위 호환성 유지용 선택 인자 (현재 선별에 사용하지 않음)
         client: 테스트용 httpx 클라이언트 (없으면 새로 만든다)
         skip_jina: 이전 단계에서 이미 Jina 차단이 감지돼 처음부터 직접 읽기로 갈지
 
@@ -1385,7 +1385,7 @@ def enrich_rss_articles_with_body(
     if not targets:
         return JinaFetchStats()
 
-    logger.info(f"📥 RSS 매체 본문 가져오기 시작 ({len(targets)}건, fetch_body 매체·키워드 일치만)")
+    logger.info(f"📥 RSS 매체 본문 가져오기 시작 ({len(targets)}건, fetch_body 매체 전체)")
     before = {id(a): a.summary for a in targets}
 
     if client is not None:

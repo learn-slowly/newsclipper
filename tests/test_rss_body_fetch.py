@@ -1,8 +1,8 @@
 """
 RSS 매체 본문 가져오기 (feeds.yaml의 fetch_body 스위치) 테스트
 
-한겨레처럼 RSS 소개글이 사진뿐이라 제목만 들어오는 매체를 위해,
-소개글이 빈 기사 중 제목에 사전 필터 키워드가 있는 것만 본문 앞부분을 가져온다.
+한겨레처럼 RSS 소개글이 사진뿐이라 제목만 들어오는 매체와 구글뉴스 중계 기사를 위해,
+제목 키워드 일치 여부와 무관하게 소개글이 비었거나 짧은 새 기사 전체의 본문 앞부분을 가져온다.
 가져온 본문은 분류·요약에만 쓰고 DB에는 남기지 않는다 (저작권).
 실제 네트워크 접속은 하지 않는다.
 """
@@ -98,27 +98,38 @@ def test_실제_설정은_한겨레와_구글뉴스경남도만_켜져_있다():
 
 # ── 대상 고르기 ─────────────────────────────────
 
-def test_소개글_비고_키워드_있는_fetch_body_기사만_대상():
-    target = _hani("노동부 장관 발언", 1)
-    no_keyword = _hani("프로야구 결과", 2)
-    has_summary = _hani("노동 기사", 3, summary="가" * 100)
+def test_소개글_빈_fetch_body_기사는_제목_키워드_유무와_무관하게_모두_대상():
+    with_keyword = _hani("노동부 장관 발언", 1)
+    without_keyword = _hani("임신중지약 먹으려면 병원에 최소 세 번…건강보험도 안 돼", 2)
+    short_summary = _hani("지역 현안 짧은 소개", 3, summary="짧은 요약")
+    has_summary = _hani("노동 기사", 4, summary="가" * 100)
     other_source = Article(title="노동 기사", url="https://example.com/x", source="경향신문")
+    gnews_no_keyword = Article(
+        title="경남도는 도민 생활 밀착 지원 확대 추진",
+        url="https://news.google.com/rss/articles/CBMiTEST?oc=5",
+        source="구글뉴스-경남도",
+        summary="경남도는 도민 생활 밀착 지원 확대 추진 경남도민일보 " * 3,
+        fetch_body=True,
+    )
 
     result = select_rss_body_targets(
-        [target, no_keyword, has_summary, other_source], KEYWORDS
+        [with_keyword, without_keyword, short_summary, has_summary, other_source, gnews_no_keyword],
+        KEYWORDS,
     )
-    assert result == [target]
+    assert result == [with_keyword, without_keyword, short_summary, gnews_no_keyword]
 
 
-def test_키워드_목록이_없으면_아무것도_안_가져온다():
-    assert select_rss_body_targets([_hani("노동 기사")], []) == []
+def test_키워드_인자를_생략하거나_비워도_fetch_body_기사를_선별한다():
+    art = _hani("임신중지약 먹으려면 병원에 최소 세 번…건강보험도 안 돼")
+    assert select_rss_body_targets([art]) == [art]
+    assert select_rss_body_targets([art], []) == [art]
 
 
 # ── 본문 가져오기 ───────────────────────────────
 
 def test_본문을_채우고_가져왔다고_표시한다(monkeypatch):
     monkeypatch.setattr("src.scrape.time.sleep", lambda s: None)
-    article = _hani("노동 기사")
+    article = _hani("임신중지약 먹으려면 병원에 최소 세 번…건강보험도 안 돼")
     calls = []
     ok_html = "<html><body><article><p>" + "가" * 300 + "</p></article></body></html>"
 
@@ -130,7 +141,7 @@ def test_본문을_채우고_가져왔다고_표시한다(monkeypatch):
             headers={"content-type": "text/html; charset=utf-8"},
         )
 
-    stats = enrich_rss_articles_with_body([article], KEYWORDS, _client(handler))
+    stats = enrich_rss_articles_with_body([article], client=_client(handler))
 
     assert len(calls) == 1
     assert calls[0] == article.url
@@ -155,7 +166,11 @@ def test_대상이_없으면_요청하지_않는다():
     def handler(req):
         raise AssertionError("요청하면 안 됨")
 
-    stats = enrich_rss_articles_with_body([_hani("프로야구")], KEYWORDS, _client(handler))
+    already_long = _hani("이미 소개글 충분한 기사", summary="가" * 100)
+    non_fetch_body = Article(title="일반 매체 기사", url="https://example.com/k", source="경향신문")
+    stats = enrich_rss_articles_with_body(
+        [already_long, non_fetch_body], KEYWORDS, _client(handler)
+    )
     assert stats.attempted == 0
 
 
