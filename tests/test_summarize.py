@@ -281,3 +281,79 @@ def test_today_플레이스홀더_없는_커스텀_템플릿도_오류없이_동
     assert art.title in sent_prompt
     assert "{today}" not in sent_prompt
     assert result["summary"] == "커스텀 템플릿 요약"
+
+
+def test_120자미만_말줄임표로_끝나는_잘린_미리보기는_low_content로_스킵한다():
+    """12/12 진주인터넷뉴스 사례처럼 80~119자이고 '...'/'…'로 끝나는 잘린 조각은 Sonnet을 스킵한다."""
+    for suffix in ("...", "…"):
+        client = MagicMock()
+        snippet = (
+            "진주시가 내년도 지역 복지·돌봄 예산 집행 계획을 발표하며 시민단체와 현장 의견을 폭넓게 수렴하기로 했다. "
+            "시 관계자는 주요 사업 현장 점검을 이어갈 예정" + suffix
+        )
+        assert 80 <= len(snippet) < 120
+        art = Article(
+            title="진주시 내년도 복지 예산 집행 계획 발표 - 진주인터넷뉴스",
+            url="https://www.jinju.news/article/12345",
+            source="구글알리미-진주",
+            summary=snippet,
+        )
+        art.importance = 4
+        art.category = "welfare_care"
+        art.scope = "gyeongnam"
+
+        result = summarize_article(art, client, prompt_template=_SIMPLE_PROMPT)
+
+        assert not client.messages.create.called
+        assert art.low_content is True
+        assert result["summary"] == LOW_CONTENT_SUMMARY
+        assert result["comment"] == ""
+        assert result["tokens_in"] == 0
+        assert result["tokens_out"] == 0
+
+
+def test_80자이상_완결본문과_120자이상_말줄임표_본문은_정상_Sonnet_요약한다():
+    """정상적인 80자 이상 완결 문장이나 120자 이상 본문은 잘린 미리보기 차단 대상이 아니다."""
+    complete_90 = (
+        "진주시가 내년도 지역 복지·돌봄 예산 집행 계획을 발표하며 시민단체와 현장 의견을 폭넓게 수렴하기로 했다. "
+        "시 관계자는 주요 사업 현장 점검도 함께 추진한다고 밝혔다."
+    )
+    assert 80 <= len(complete_90) < 120
+    assert not complete_90.endswith(("...", "…"))
+
+    art_complete = _make_article(importance=4)
+    art_complete.summary = complete_90
+    client1 = _make_mock_client('{"summary": "완결 본문 요약", "comment": "코멘트"}')
+    res1 = summarize_article(art_complete, client1, prompt_template=_SIMPLE_PROMPT)
+    assert client1.messages.create.called
+    assert art_complete.low_content is False
+    assert res1["summary"] == "완결 본문 요약"
+
+    long_ellipsis = "경남도의회가 내년도 예산안 심사 과정에서 복지·노동 관련 사업비를 집중 점검했다. " * 3 + "..."
+    assert len(long_ellipsis) >= 120
+    art_long = _make_article(importance=4)
+    art_long.summary = long_ellipsis
+    client2 = _make_mock_client('{"summary": "긴 본문 요약", "comment": "코멘트"}')
+    res2 = summarize_article(art_long, client2, prompt_template=_SIMPLE_PROMPT)
+    assert client2.messages.create.called
+    assert art_long.low_content is False
+    assert res2["summary"] == "긴 본문 요약"
+
+
+def test_요약_프롬프트에_기관성격_추측단정_금지_규칙이_있다():
+    """summarize.txt에 노조명만으로 사립병원을 공공병원으로 단정하는 등 기관 성격 추측 금지 규칙이 포함된다."""
+    from src.summarize import PROMPT_PATH
+
+    prompt = PROMPT_PATH.read_text(encoding="utf-8")
+    assert "공공병원" in prompt
+    assert "사립병원" in prompt
+    assert "추측·단정하지 말 것" in prompt
+    formatted = prompt.format(
+        today="2026년 12월 13일",
+        title="공공운수노조 울산대병원분회 파업 돌입",
+        source="민중의소리",
+        category="labor",
+        scope="national",
+        content="울산대병원 노조가 처우 개선을 요구하며 파업에 돌입했다.",
+    )
+    assert "공공병원" in formatted

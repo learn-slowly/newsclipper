@@ -28,6 +28,10 @@ except ZoneInfoNotFoundError:
 LOW_CONTENT_SUMMARY = "본문을 가져오지 못했습니다. 원문을 직접 확인해 주세요."
 VIDEO_CONTENT_SUMMARY = "🎬 영상 보도입니다. 원문 링크에서 영상을 확인해 주세요."
 
+# 말줄임표('...', '…')로 끝나는 짧은 잘린 미리보기(구글알리미 등 원문 보완 실패 상태) 판별 기준 길이
+TRUNCATED_PREVIEW_MAX_LENGTH = 120
+TRUNCATED_ELLIPSIS_SUFFIXES: tuple[str, ...] = ("...", "…")
+
 
 # ── 상수 ────────────────────────────────────
 SONNET_MODEL = "claude-sonnet-4-6"
@@ -92,6 +96,15 @@ def _parse_summary_json(raw_text: str) -> dict:
     return data
 
 
+def _is_truncated_preview(content: str) -> bool:
+    """120자 미만이고 말줄임표('...', '…')로 끝나는 잘린 미리보기 조각인지 판별한다."""
+    stripped = (content or "").strip()
+    return (
+        len(stripped) < TRUNCATED_PREVIEW_MAX_LENGTH
+        and stripped.endswith(TRUNCATED_ELLIPSIS_SUFFIXES)
+    )
+
+
 def summarize_article(
     article: Article,
     client: anthropic.Anthropic,
@@ -115,14 +128,22 @@ def summarize_article(
     # 본문이 없으면 RSS 요약문을 사용
     content = article.summary or article.title
 
-    # 본문이 너무 짧으면 Sonnet 호출을 스킵 (환각 방지 + 비용 절감)
-    if len(content) < MIN_CONTENT_LENGTH:
+    # 본문이 너무 짧거나(80자 미만), 120자 미만 잘린 미리보기 조각('...', '…')이면
+    # 환각 방지 및 비용 절감을 위해 Sonnet 호출을 스킵한다.
+    is_too_short = len(content) < MIN_CONTENT_LENGTH
+    is_truncated = not is_too_short and _is_truncated_preview(content)
+    if is_too_short or is_truncated:
         article.low_content = True
         is_video = is_video_url(article.url)
         fallback_summary = VIDEO_CONTENT_SUMMARY if is_video else LOW_CONTENT_SUMMARY
+        reason_label = (
+            "영상 보도(본문 없음)"
+            if is_video
+            else ("잘린 미리보기 조각" if is_truncated else "본문 미확인")
+        )
         logger.info(
-            f"{'영상 보도(본문 없음)' if is_video else '본문 미확인'} — Sonnet 스킵 "
-            f"[{article.title[:30]}] (길이 {len(content)}자)"
+            f"{reason_label} — Sonnet 스킵 "
+            f"[{article.title[:30]}] (길이 {len(content.strip())}자)"
         )
         return {
             "summary": fallback_summary,

@@ -19,7 +19,14 @@ import re
 import yaml
 from loguru import logger
 
-from src.collect import Article
+from src.collect import (
+    DEFAULT_GYEONGNAM_REGION_KEYWORDS,
+    Article,
+    _find_keyword_in_text,
+    _strip_trailing_media_suffix,
+    has_strong_gyeongnam_evidence,
+)
+from src.scrape import is_non_article_body_url
 
 
 # ── 설정 파일 경로 ─────────────────────────────
@@ -30,6 +37,9 @@ MAX_IMPORTANCE = 5
 
 # 일반 교차 매칭 단독 가산 시 기본 중요도 상한 (3→4점 승격은 유지, 4→5점 과밀 방지)
 DEFAULT_CROSS_BOOST_MAX_IMPORTANCE = 4
+
+# 유튜브·SNS 주소 기사에서 교차 가산을 허용할 최소 본문 길이 (이 미만이면 짧은 미리보기 조각으로 보아 교차 가산·scope 승격 제외)
+SHORT_SNS_CROSS_BOOST_MIN_LENGTH = 200
 
 # 변형 사설·칼럼·기고·포토 말머리 기본 정규식 (keywords.yaml의 opinion_boost_cap.patterns 미지정 시 fallback)
 DEFAULT_OPINION_TITLE_PATTERNS: tuple[str, ...] = (
@@ -172,6 +182,38 @@ def is_opinion_title(title: str, opinion_config: dict) -> bool:
     )
 
 
+def is_short_sns_article(
+    article: Article,
+    min_length: int = SHORT_SNS_CROSS_BOOST_MIN_LENGTH,
+) -> bool:
+    """본문이 짧은(기본 200자 미만) 유튜브·SNS 주소 기사인지 확인한다.
+
+    구글 알리미 리다이렉트 주소(google.com/url?...)도 실제 주소를 꺼내 판별한다.
+    """
+    if not is_non_article_body_url(article.url):
+        return False
+    return len((article.summary or "").strip()) < min_length
+
+
+def is_other_region_title_without_gyeongnam(
+    title: str,
+    other_region_kws: list[str],
+    gn_region_kws: list[str] | tuple[str, ...] = DEFAULT_GYEONGNAM_REGION_KEYWORDS,
+) -> bool:
+    """제목에 타 시도 지자체명이 명시돼 있고 확실한 경남 근거가 없는지 확인한다.
+
+    예: '오산시, 양산1초 통학로 안전점검'은 타 시도명('오산시')이 명시돼 있고
+    '양산1초'의 '양산'은 동명이인 지명이므로 True를 반환한다.
+    '오산시·양산시 정책 교류'나 '경기도·경남도 공동 건의'는 확실한 경남 근거가 있어 False.
+    """
+    if not title or not other_region_kws:
+        return False
+    title_for_region = _strip_trailing_media_suffix(title.strip())
+    if not _find_keyword_in_text(title_for_region, other_region_kws):
+        return False
+    return not has_strong_gyeongnam_evidence(title_for_region, gn_region_kws)
+
+
 def prefilter_articles(
     articles: list[Article],
     trusted_sources: set[str],
@@ -290,6 +332,12 @@ def apply_keyword_boost(articles: list[Article], keywords_path: Path = KEYWORDS_
     council_config = config.get("council_agenda", {})
     exclude_config = config.get("boost_exclude", {})
     opinion_config = config.get("opinion_boost_cap", {})
+    collect_exclude = config.get("collect_exclude", {}) or {}
+    other_region_kws = collect_exclude.get("other_region_exclude_keywords") or []
+    gn_region_kws = (
+        collect_exclude.get("gyeongnam_region_keywords")
+        or DEFAULT_GYEONGNAM_REGION_KEYWORDS
+    )
     boost = config.get("boost_score", 1)
     cross_max = min(
         MAX_IMPORTANCE,
@@ -308,15 +356,28 @@ def apply_keyword_boost(articles: list[Article], keywords_path: Path = KEYWORDS_
 
     for article in articles:
         is_opinion = is_opinion_title(article.title, opinion_config)
+        is_other_region = is_other_region_title_without_gyeongnam(
+            article.title, other_region_kws, gn_region_kws
+        )
+        skip_cross_boost = (
+            article.category == "other"
+            or is_short_sns_article(article)
+            or is_other_region
+        )
 
         # 제목 + 요약을 합쳐서 검색
-        text = f"{article.title} {article.summary}"
-        matches = find_cross_matches(text, regions, category_keywords)
+        # AI가 other로 분류했거나, 본문이 짧은(200자 미만) 유튜브·SNS 주소 기사거나,
+        # 제목에 타 시도 지자체명이 명시되고 확실한 경남 근거가 없는 기사는
+        # 지역×주제어 교차 가산(+1)과 scope both 승격을 적용하지 않는다.
+        matches = []
+        if not skip_cross_boost:
+            text = f"{article.title} {article.summary}"
+            matches = find_cross_matches(text, regions, category_keywords)
 
         # 의회 핵심 일정은 경남 기사로 판정된 것만, 제목에서만 찾는다
         # (요약까지 보면 의회가 곁가지로 언급된 기사까지 걸린다)
         council_match = None
-        if article.scope in ("gyeongnam", "both"):
+        if not is_other_region and article.scope in ("gyeongnam", "both"):
             council_match = find_council_agenda_match(article.title, council_config)
 
         if matches or council_match is not None:

@@ -508,6 +508,42 @@ DEFAULT_GYEONGNAM_REGION_KEYWORDS: tuple[str, ...] = (
     "의령", "함안", "창녕", "고성", "남해", "하동", "산청", "함양", "거창", "합천",
 )
 
+# 타 시도 키워드가 함께 감지됐을 때 단순 글자 일치만으로 경남 예외로 인정하지 않을 동명이인·모호 지명
+# 예: 경기 오산시 양산동(양산1초)·광주 양산동·양주시 덕계동·인천 서창동·성남 사송동·강원 고성군 등
+AMBIGUOUS_GYEONGNAM_REGION_KEYWORDS: frozenset[str] = frozenset({
+    "양산", "덕계", "평산", "서창", "사송", "고성",
+})
+
+# 타 시도 기사 속 동명이인 지명('양산1초'·'양산초'·'양산중'·'양산고'·'양산동'·'양산지구'·'양산면'·'양산리') 마스킹용
+_AMBIGUOUS_YANGSAN_PLACE_RE = re.compile(
+    r"양산(?:\d*초(?:등학교)?|중(?:학교)?|고(?:등학교)?|동|지구|면|리)"
+)
+
+# 타 시도 키워드와 함께 등장해도 확실한 경남 양산시 근거로 인정하는 명시적 키워드
+STRONG_YANGSAN_KEYWORDS: tuple[str, ...] = (
+    "양산시",
+    "양산시청",
+    "양산시장",
+    "양산시의회",
+    "양산부산대",
+    "양산경찰",
+    "양산소방",
+    "양산교육",
+    "양산신도시",
+    "양산일반산단",
+    "양산산단",
+    "양산갑",
+    "양산을",
+    "양산선",
+    "양산시민",
+    "양산신문",
+    "양산뉴스파크",
+    "양산타임스",
+    "웅상출장소",
+    "경남 양산",
+    "경상남도 양산",
+)
+
 # 구글 알리미 제목 끝의 짧은 매체명 꼬리표(예: " - 경남포스트", " | 서울경제") 제거용
 # 부제(긴 문장이나 쉼표·따옴표 포함)는 훼손하지 않도록 짧은 매체명 형태만 제거한다.
 _TRAILING_SHORT_MEDIA_RE = re.compile(r"\s+[-|ㅣ]\s+([^\s\-|ㅣ,.\"'“”‘’…][^,\-|ㅣ\"'“”‘’…]{0,24})$")
@@ -568,6 +604,30 @@ def _find_keyword_in_text(text: str, keywords: list[str] | tuple[str, ...]) -> O
         elif kw in text:
             return kw
     return None
+
+
+def has_strong_gyeongnam_evidence(
+    text: str,
+    gn_region_kws: list[str] | tuple[str, ...] = DEFAULT_GYEONGNAM_REGION_KEYWORDS,
+) -> bool:
+    """타 시도 키워드가 감지된 텍스트에 확실한 경남 근거가 있는지 판정한다.
+
+    '양산1초'·'양산초'·'양산중'·'양산고'·'양산동'·'양산지구'·'양산면'·'양산리' 같은
+    동명이인 지명이나 타 시도 지자체명이 명시된 기사의 단순 '양산'·'고성'·'덕계'·'서창'·
+    '사송'·'평산' 글자 일치로는 경남 예외를 인정하지 않고,
+    '경남'·'경상남도'·'부울경'·'양산시'·'양산시청'·'양산시장'·'양산시의회'·'양산부산대' 및
+    명확한 경남 시군명(창원·김해·진주 등)이 있을 때만 True를 반환한다.
+    """
+    if not text:
+        return False
+    cleaned = _AMBIGUOUS_YANGSAN_PLACE_RE.sub(" ", text)
+    if _find_keyword_in_text(cleaned, STRONG_YANGSAN_KEYWORDS):
+        return True
+    strong_gn_kws = [
+        kw for kw in gn_region_kws
+        if str(kw).strip() not in AMBIGUOUS_GYEONGNAM_REGION_KEYWORDS
+    ]
+    return _find_keyword_in_text(cleaned, strong_gn_kws) is not None
 
 
 def get_collect_exclude_reason(
@@ -681,14 +741,14 @@ def get_collect_exclude_reason(
         title_for_region = _strip_trailing_media_suffix(clean_title)
 
         matched_other_in_title = _find_keyword_in_text(title_for_region, other_region_kws)
-        if matched_other_in_title and not _find_keyword_in_text(title_for_region, gn_region_kws):
+        if matched_other_in_title and not has_strong_gyeongnam_evidence(title_for_region, gn_region_kws):
             return f"타 시도 기사({matched_other_in_title})"
 
         if clean_summary:
             matched_other_in_summary = _find_keyword_in_text(clean_summary, other_region_kws)
             if matched_other_in_summary:
                 combined_for_region = f"{title_for_region} {clean_summary}"
-                if not _find_keyword_in_text(combined_for_region, gn_region_kws):
+                if not has_strong_gyeongnam_evidence(combined_for_region, gn_region_kws):
                     return f"타 시도 기사({matched_other_in_summary})"
 
     return None

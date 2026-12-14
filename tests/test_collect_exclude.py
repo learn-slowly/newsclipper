@@ -836,3 +836,120 @@ def test_metro_and_capital_region_articles_excluded_from_gyeongnam_alerts_1211()
     }
     collected = _collect(feed_council, content)
     assert [a.title for a in collected] == ["경남도의회·경기도, 지방재정 분권 공동 촉구"]
+
+
+def test_osan_yangsan1cho_and_homonym_places_are_excluded_without_affecting_real_yangsan():
+    """12/13 보강: 경기 오산시 양산1초·양산동 등 동명이인 타 시도 지명은 차단하고, 확실한 경남·정상 양산 기사는 통과한다."""
+    rules = load_collect_exclude_rules()
+    other_kws = set(rules.get("other_region_exclude_keywords", []))
+
+    # 보강된 경기·타 시도 시군명 포함 및 부산·울산·모호한 단독어 미포함 검증
+    for kw in (
+        "오산시", "오산시장", "오산시의회",
+        "군포시", "의왕시", "구리시", "이천시", "안성시",
+        "양주시", "포천시", "여주시", "과천시", "동두천시",
+    ):
+        assert kw in other_kws
+    assert "오산" not in other_kws
+    assert "부산" not in other_kws
+    assert "울산" not in other_kws
+
+    news_url = _google_redirect("https://www.kyeonggi.com/article/202612130001")
+
+    # 1. 오산시 양산1초·양산초·양산중·양산고·양산동·양산지구·양산면·양산리 및 단순 '양산' 동반 타 시도 기사 → 모두 차단
+    blocked_cases = [
+        (
+            "오산시, 양산1초 통학로 안전점검…이권재 시장 현장 방문 - 경기일보",
+            "오산시가 양산동 양산1초 신설 개교를 앞두고 통학로 안전을 점검했다.",
+        ),
+        (
+            "이권재 오산시장, 양산초·양산중·양산고 통학 안전 대책 논의 - 중부일보",
+            "오산시 양산지구 일대 어린이보호구역 정비 사업을 추진한다.",
+        ),
+        (
+            "오산시의회, 양산동 통학로 예산안 심사 돌입 - 기호일보",
+            "오산시의회가 양산1초 통학로 확보 예산을 심의했다.",
+        ),
+        (
+            "양산1초 개교 앞두고 통학로 안전점검 실시 - 경기신문",
+            "경기 오산시 양산동에 들어서는 양산1초 주변 보행로 개선 공사가 진행된다.",
+        ),
+        (
+            "충북 영동군 양산면 주민자치회 축제 개최 - 충청일보",
+            "충북도 영동군 양산면에서 지역 행사가 열렸다.",
+        ),
+        (
+            "전남 담양군 양산리 마을도로 정비 완료 - 남도일보",
+            "전라남도 담양군 양산리 일대 도로를 정비했다.",
+        ),
+        (
+            "광주시, 양산지구 교통 대책 마련 - 광주일보",
+            "광주시 북구 양산동 일대 교통 혼잡 개선 방안을 발표했다.",
+        ),
+        (
+            "오산시, 양산 통학로 개선 추진 - 경기일보",
+            "경기도 오산시가 통학로 안전을 강화한다.",
+        ),
+        (
+            "양주시 덕계동 복합문화센터 착공 - 경기일보",
+            "경기도 양주시가 덕계 지역 생활 SOC를 확충한다.",
+        ),
+        (
+            "군포시, 청년 주거 지원 확대 발표 - 중부일보",
+            "군포시청이 내년 청년 월세 지원을 늘린다.",
+        ),
+    ]
+    for title, summary in blocked_cases:
+        reason = get_collect_exclude_reason(
+            news_url,
+            title,
+            rules,
+            scope="gyeongnam",
+            is_untrusted=True,
+            summary=summary,
+            source="구글알리미-양산",
+        )
+        assert reason is not None and "타 시도 기사" in reason, f"차단되어야 함: {title}"
+
+    # 2. 정상 경남 양산 기사(타 시도 키워드 없음)와 확실한 경남 근거(경남·양산시·양산시의회·양산부산대 등) 동반 기사 → 통과
+    allowed_cases = [
+        (
+            "양산 통학로 안전점검 강화…학부모 간담회 개최 - 양산신문",
+            "양산 지역 초등학교 통학로 안전 개선을 요구하는 목소리가 높다.",
+        ),
+        (
+            "물금읍 아파트 하자 갈등…입주민 대책위 기자회견 - 경남도민일보",
+            "물금 신도시 입주민들이 시공사에 전면 보수를 촉구했다.",
+        ),
+        (
+            "양산초 앞 어린이보호구역 정비 완료 - 양산뉴스파크",
+            "지역 학부모와 주민이 함께 점검에 나섰다.",
+        ),
+        (
+            "오산시·양산시, 아동친화도시 정책 교류 협약 - 연합뉴스",
+            "경기도 오산시와 경남 양산시가 아동 복지 정책을 공유한다.",
+        ),
+        (
+            "경기도 오산시의회, 양산시의회 방문해 지방의회 교류 간담회 - 연합뉴스",
+            "양산시의회 본회의장에서 의정 교류가 진행됐다.",
+        ),
+        (
+            "서울시·경남 양산시청, 공공돌봄 협력 모델 논의 - 한겨레",
+            "경상남도 양산시와 서울시가 돌봄 연계 방안을 검토했다.",
+        ),
+        (
+            "서울·제주 고위험 산모 잇단 수용…양산부산대병원, 동남권 중증진료 이끈다",
+            "양산부산대병원이 권역 중증진료 거점 역할을 맡고 있다.",
+        ),
+    ]
+    for title, summary in allowed_cases:
+        reason = get_collect_exclude_reason(
+            news_url,
+            title,
+            rules,
+            scope="gyeongnam",
+            is_untrusted=True,
+            summary=summary,
+            source="구글알리미-양산",
+        )
+        assert reason is None, f"정상 경남 기사가 오차단됨: {title} ({reason})"
