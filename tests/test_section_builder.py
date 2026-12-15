@@ -1408,3 +1408,95 @@ def test_대표기사_본문이_이미_충분하면_교체하지_않는다():
     assert replaced == 0
     assert group.primary is ok_primary
     assert called == []
+
+
+def test_other_분류라도_중요도5점_대응높음_핵심사건은_안전망으로_발송섹션에_포함된다():
+    """12/15 실사례: other 분류 중 importance>=5 & response_needed=='high'만 6번 섹션에 안전망 배치하고 나머지는 엄격히 제외한다."""
+    # 1. 12/14~15 실사례: 대법원 내란 첫 유죄 확정(5점·high·other·national) 2건 → 6번 섹션 1묶음으로 구제
+    supreme_1 = Article(
+        title="대법원, 이상민 전 장관 내란 혐의 징역 9년 확정…내란 첫 유죄 확정",
+        url="https://www.hani.co.kr/news/1",
+        source="한겨레",
+        summary="대법원이 이상민 전 행정안전부 장관의 내란 중요임무 종사 혐의에 대해 징역 9년을 확정했다. " * 3,
+        category="other",
+        importance=5,
+        scope="national",
+        response_needed="high",
+    )
+    supreme_2 = Article(
+        title="이상민 전 장관 내란 혐의 징역 9년 대법원 확정",
+        url="https://www.pressian.com/pages/articles/2",
+        source="프레시안",
+        summary="이상민 전 장관에 대한 대법원의 징역 9년 확정 판결이 내려지며 내란 사건 첫 유죄가 확정됐다. " * 3,
+        category="other",
+        importance=5,
+        scope="national",
+        response_needed="high",
+    )
+    # 2. 제외 대상: importance=4 & response_needed='high' (4점은 안전망 대상 아님)
+    other_4_high = Article(
+        title="헌재, 대법원장 탄핵심판 첫 변론준비기일 회의",
+        url="https://www.hani.co.kr/news/3",
+        source="한겨레",
+        summary="헌법재판소가 대법원장 탄핵심판 첫 회의를 열었다. " * 3,
+        category="other",
+        importance=4,
+        scope="national",
+        response_needed="high",
+    )
+    # 3. 제외 대상: importance=5 & response_needed='medium' 또는 'none'
+    other_5_medium = Article(
+        title="전국 주요 경제 지표 변동성 확대 분석",
+        url="https://www.hani.co.kr/news/4",
+        source="한겨레",
+        summary="전국 주요 경제 지표의 변동성이 확대되고 있다. " * 3,
+        category="other",
+        importance=5,
+        scope="national",
+        response_needed="medium",
+    )
+    other_5_none = Article(
+        title="수도권 대형 유통사 지분 변동 소식",
+        url="https://www.hani.co.kr/news/5",
+        source="한겨레",
+        summary="수도권 대형 유통사의 지분 구조가 바뀌었다. " * 3,
+        category="other",
+        importance=5,
+        scope="national",
+        response_needed="none",
+    )
+    # 4. 기존 시군 소식 판정 유지: 제목에 시군 키워드가 있는 other 기사는 10번 시군 섹션으로만 배치(6번 중복 금지)
+    sigun_other = Article(
+        title="거제시 시내버스 노선 개편 전면 시행",
+        url="https://www.geoje.com/news/6",
+        source="거제신문",
+        summary="거제시가 시내버스 노선을 전면 개편해 다음 달부터 시행한다. " * 3,
+        category="other",
+        importance=5,
+        scope="gyeongnam",
+        response_needed="high",
+    )
+
+    sections = build_sections(
+        [supreme_1, supreme_2, other_4_high, other_5_medium, other_5_none, sigun_other],
+        active_sections=PHASE1_ACTIVE,
+        min_importance=4,
+        max_items=None,
+    )
+
+    by_num = {s.number: s for s in sections}
+    assert set(by_num.keys()) == {6, 10}
+    # 6번 섹션에는 대법원 내란 유죄 확정 2건이 1묶음으로만 들어가야 한다
+    assert len(by_num[6].groups) == 1
+    assert len(by_num[6].articles) == 2
+    assert {a.url for a in by_num[6].articles} == {supreme_1.url, supreme_2.url}
+    # 4점·medium·none other 기사는 어느 섹션에도 들어가지 않는다
+    all_urls = {a.url for s in sections for a in s.articles}
+    assert other_4_high.url not in all_urls
+    assert other_5_medium.url not in all_urls
+    assert other_5_none.url not in all_urls
+    # 시군 제목 other 기사는 10번 시군 소식에만 존재한다
+    assert [a.url for a in by_num[10].articles] == [sigun_other.url]
+    # 기존 10개 섹션 정의 틀은 그대로 유지된다
+    from src.section_builder import SECTION_DEFS
+    assert len(SECTION_DEFS) == 10
