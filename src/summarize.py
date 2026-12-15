@@ -36,8 +36,8 @@ TRUNCATED_ELLIPSIS_SUFFIXES: tuple[str, ...] = ("...", "…")
 # ── 상수 ────────────────────────────────────
 SONNET_MODEL = "claude-sonnet-4-6"
 
-# 요약 응답 최대 토큰 수 (한국어 요약+코멘트가 JSON 중간에 잘리지 않도록 넉넉히 확보)
-MAX_SUMMARY_TOKENS = 1000
+# 요약 응답 최대 토큰 수 (5점 핵심 기사의 한국어 요약+코멘트가 JSON 중간에 잘리지 않도록 여유 확보)
+MAX_SUMMARY_TOKENS = 1400
 
 # 요약 프롬프트 파일 경로
 PROMPT_PATH = Path(__file__).parent / "prompts" / "summarize.txt"

@@ -49,6 +49,17 @@ BODY_FACT_STRONG_MIN_TOTAL_CHARS = 12  # 숫자 없는 본문 사실 매칭 시 
 BODY_FACT_NUM_STRONG_MIN_CHARS = 6     # 숫자 일치 시 고유 핵심어 합산 최소 글자 수
 COMPOUND_JOIN_MIN_LENGTH = 4           # 띄어쓰기 차이 복합어 결합 일치 최소 길이
 
+# 같은 정당 지역위원회·도당 성명의 타 매체 중복 보도 매칭 상수 (2026-12-15 보강)
+_PARTY_STATEMENT_NAMES: tuple[str, ...] = ("정의당", "진보당", "노동당", "녹색당")
+PARTY_STATEMENT_MIN_SIMILARITY = 0.35
+PARTY_STATEMENT_BODY_MIN_STRONG = 2
+PARTY_STATEMENT_BODY_MIN_LONG_LEN = 3
+PARTY_STATEMENT_BODY_MIN_CHARS = 6
+PARTY_STATEMENT_BODY_NO_BRIDGE_MIN_STRONG = 3
+PARTY_STATEMENT_BODY_NO_BRIDGE_MIN_CHARS = 10
+_STANCE_SUPPORT_KEYWORDS: tuple[str, ...] = ("찬성", "환영", "지지")
+_STANCE_OPPOSE_KEYWORDS: tuple[str, ...] = ("반대", "부결", "철회", "규탄", "중단", "폐기")
+
 # 대표 기사 선정 시 "본문이 넉넉한 일반 기사"로 보는 기준 길이 (80~110자 구글알리미 미리보기와 구분)
 RICH_CONTENT_LENGTH = 200
 
@@ -254,7 +265,7 @@ _EXTRA_GENERIC_EVENT_WORDS = frozenset({
     "경남도의원", "창원시의원", "양산시의원", "김해시의원", "진주시의원", "거제시의원",
     "의원", "시장", "지사", "대통령", "장관", "대표", "회장", "원장", "청장", "교육감",
     "유감", "깊은", "발생", "방문", "진행", "개최", "선정",
-    "비판", "촉구", "반발", "논란", "입장", "주장", "지적", "강조", "기대", "전망",
+    "비판", "촉구", "반발", "반대", "찬성", "환영", "규탄", "논란", "입장", "주장", "지적", "강조", "기대", "전망",
     "개선", "대책", "대응", "지원", "확대", "강화", "현안", "논의", "점검", "확인",
     "관련", "대상", "위해", "통해", "따라", "함께", "가운데", "대한", "위한",
     "기자", "언론", "매체", "보도", "속보", "단독", "사설", "칼럼",
@@ -263,6 +274,11 @@ _EXTRA_GENERIC_EVENT_WORDS = frozenset({
 })
 _YEAR_TOKEN_RE = re.compile(r"^\d{4}년?도?$")
 _PURE_NUMBER_RE = re.compile(r"^\d+$")
+# 정당 조직명(경남도당·거제시위원회 등)은 사건 고유 핵심어가 아니므로 서로 다른 성명 오병합을 막기 위해 제외한다
+_PARTY_CHAPTER_TOKEN_RE = re.compile(
+    r"^(?:(?:경남|경상남도|부산|울산|서울|경기|인천|대구|대전|광주|세종|강원|충북|충남|전북|전남|경북|제주)?(?:도당|시당)"
+    r"|중앙당|지역위원회|[가-힣]{2,4}(?:시|군|구)위원회)$"
+)
 
 # 같은 사건 판정에서 제외할 일반 기관명·지역명·흔한 기사 동사 (오병합 방지용)
 # 예: "경남도의회 A의원 예산 지적" vs "경남도의회 B의원 조례 발의"가 기관명·의원만 겹쳐 묶이지 않게 한다.
@@ -1176,7 +1192,7 @@ def _extract_specific_tokens(normalized_title: str) -> set[str]:
 
 
 def extract_event_tokens(canonical_title: str) -> set[str]:
-    """동의어 통일 제목에서 상임위·예산·연도·타시도·상투어를 제외한 사건 고유 핵심어를 뽑는다."""
+    """동의어 통일 제목에서 상임위·예산·연도·타시도·정당 조직명·상투어를 제외한 사건 고유 핵심어를 뽑는다."""
     tokens = _extract_specific_tokens(canonical_title)
     return {
         token
@@ -1184,6 +1200,7 @@ def extract_event_tokens(canonical_title: str) -> set[str]:
         if token not in _EXTRA_GENERIC_EVENT_WORDS
         and not _YEAR_TOKEN_RE.match(token)
         and not _PURE_NUMBER_RE.match(token)
+        and not _PARTY_CHAPTER_TOKEN_RE.match(token)
     }
 
 
@@ -1609,6 +1626,156 @@ def matches_by_body_facts(
     return False
 
 
+def _has_stance_conflict(raw_a: str, raw_b: str) -> bool:
+    """한쪽은 찬성·환영·지지이고 다른 쪽은 반대·부결·철회 등 정반대 논조인지 확인한다."""
+    a = raw_a or ""
+    b = raw_b or ""
+    a_sup = any(kw in a for kw in _STANCE_SUPPORT_KEYWORDS)
+    a_opp = any(kw in a for kw in _STANCE_OPPOSE_KEYWORDS)
+    b_sup = any(kw in b for kw in _STANCE_SUPPORT_KEYWORDS)
+    b_opp = any(kw in b for kw in _STANCE_OPPOSE_KEYWORDS)
+    return (a_sup and not a_opp and b_opp and not b_sup) or (
+        b_sup and not b_opp and a_opp and not a_sup
+    )
+
+
+def _extract_title_word_bigrams(canonical_title: str) -> set[tuple[str, str]]:
+    """정규화 제목에서 조사를 벗긴 인접 2어절 구(예: ('조례', '개정')) 집합을 추출한다."""
+    words = [_strip_korean_particle(w) for w in canonical_title.split() if len(w) >= 2]
+    return {
+        (words[i], words[i + 1])
+        for i in range(len(words) - 1)
+        if len(words[i]) >= 2 and len(words[i + 1]) >= 2
+    }
+
+
+def _is_party_or_region_word(word: str, party_names: set[str]) -> bool:
+    """어절이 정당명 또는 지역명인지 확인한다."""
+    if any(party in word for party in party_names):
+        return True
+    return any(
+        alias in word
+        for aliases in _LOCAL_CONFLICT_REGIONS.values()
+        for alias in aliases
+    )
+
+
+def _matches_same_party_statement(
+    a: Article,
+    b: Article,
+    norm_a: str,
+    norm_b: str,
+    canon_a: str,
+    canon_b: str,
+    regions_a: set[str],
+    regions_b: set[str],
+    shared_event: set[str],
+    best_sim: float,
+) -> bool:
+    """같은 정당 지역위원회·도당 성명의 타 매체 중복 보도를 보수적으로 판정한다.
+
+    오병합 방지 조건:
+    - 양쪽 제목에 동일한 정당명(정의당·진보당·노동당·녹색당)이 명시돼야 한다.
+    - 같은 시군 지역위원회(예: 거제) 또는 둘 다 광역 경남(경남도당)이어야 한다(시군↔광역, 타 시군 불일치 차단).
+    - 찬성/환영 vs 반대/부결 등 정반대 논조나 사설 혼합은 차단한다.
+    - ① 같은 시군 지역위원회 성명은 사건 핵심어가 포함된 공통 2어절 주제구(예: '조례 개정') + 최소 유사도(0.35+)가 있어야 한다.
+    - ② 양쪽 본문이 모두 있으면 정당·지역 일치 전제하에 고유 사실 핵심어 2개 이상(3자+ 포함, 합산 6자+) + 제목 연결고리(또는 3개·10자+)로 확인한다.
+    """
+    if _is_editorial_title(a.title) != _is_editorial_title(b.title):
+        return False
+    if _has_stance_conflict(a.title, b.title):
+        return False
+
+    parties_a = {p for p in _PARTY_STATEMENT_NAMES if p in norm_a}
+    parties_b = {p for p in _PARTY_STATEMENT_NAMES if p in norm_b}
+    if not parties_a or parties_a != parties_b:
+        return False
+
+    same_local_region = bool(regions_a & regions_b)
+    both_provincial = (
+        not regions_a
+        and not regions_b
+        and _is_gyeongnam_provincial_title(norm_a)
+        and _is_gyeongnam_provincial_title(norm_b)
+    )
+    if not (same_local_region or both_provincial):
+        return False
+
+    # 1. 같은 시군 지역위원회 성명: 공통 2어절 주제구(예: '조례 개정') + 사건 핵심어 + 최소 유사도 충족
+    if same_local_region and shared_event and best_sim >= PARTY_STATEMENT_MIN_SIMILARITY:
+        shared_bigrams = _extract_title_word_bigrams(canon_a) & _extract_title_word_bigrams(canon_b)
+        topic_bigrams = {
+            (w1, w2)
+            for w1, w2 in shared_bigrams
+            if (w1 in shared_event or w2 in shared_event)
+            and not _is_party_or_region_word(w1, parties_a)
+            and not _is_party_or_region_word(w2, parties_a)
+        }
+        if topic_bigrams:
+            return True
+
+    # 2. 같은 시군·도당 성명에서 양쪽 본문이 모두 있는 경우: 고유 사실 핵심어 겹침 확인
+    clean_body_a = (a.summary or "").strip()
+    clean_body_b = (b.summary or "").strip()
+    if len(clean_body_a) >= BODY_FACT_MIN_BODY_CHARS and len(clean_body_b) >= BODY_FACT_MIN_BODY_CHARS:
+        combined_a = f"{canon_a} {_normalize_body_for_fact_matching(clean_body_a)}".strip()
+        combined_b = f"{canon_b} {_normalize_body_for_fact_matching(clean_body_b)}".strip()
+        tokens_a = _extract_body_fact_tokens(combined_a)
+        tokens_b = _extract_body_fact_tokens(combined_b)
+        if tokens_a and tokens_b:
+            exact_shared, _ = match_event_tokens(tokens_a, tokens_b)
+            spacing_shared = find_spacing_matched_compounds(combined_a, combined_b, tokens_a, tokens_b)
+            strong_exact = {
+                t for t in (exact_shared | spacing_shared)
+                if t not in _BROAD_BODY_WORDS and len(t) >= 2 and not t.endswith(_BODY_GENERIC_SUFFIXES)
+            }
+            if (
+                len(strong_exact) >= PARTY_STATEMENT_BODY_MIN_STRONG
+                and any(len(t) >= PARTY_STATEMENT_BODY_MIN_LONG_LEN for t in strong_exact)
+                and sum(len(t) for t in strong_exact) >= PARTY_STATEMENT_BODY_MIN_CHARS
+            ):
+                if _has_title_topic_bridge(canon_a, canon_b):
+                    return True
+                if (
+                    len(strong_exact) >= PARTY_STATEMENT_BODY_NO_BRIDGE_MIN_STRONG
+                    and sum(len(t) for t in strong_exact) >= PARTY_STATEMENT_BODY_NO_BRIDGE_MIN_CHARS
+                ):
+                    return True
+
+    return False
+
+
+_LOCAL_PARTY_CHAPTER_RE = re.compile(r"[가-힣]{2,4}(?:시|군|구)위원회")
+_PROVINCIAL_OR_CENTRAL_CHAPTER_RE = re.compile(
+    r"(?:경남|경상남도|부산|울산|서울|경기|인천|대구|대전|광주|세종|강원|충북|충남|전북|전남|경북|제주)?(?:도당|시당)|중앙당"
+)
+
+
+def _has_party_chapter_conflict(
+    norm_a: str,
+    body_a: str,
+    regions_a: set[str],
+    norm_b: str,
+    body_b: str,
+    regions_b: set[str],
+) -> bool:
+    """한쪽은 시군 지역위원회 성명이고 다른 쪽은 그 시군 언급이 전혀 없는 도당·중앙당 성명인지 판정한다."""
+    a_local = bool(_LOCAL_PARTY_CHAPTER_RE.search(norm_a) and regions_a)
+    b_local = bool(_LOCAL_PARTY_CHAPTER_RE.search(norm_b) and regions_b)
+    a_upper = bool(_PROVINCIAL_OR_CENTRAL_CHAPTER_RE.search(norm_a)) and not a_local
+    b_upper = bool(_PROVINCIAL_OR_CENTRAL_CHAPTER_RE.search(norm_b)) and not b_local
+
+    if a_local and b_upper:
+        b_all_regions = _extract_local_conflict_regions(f"{norm_b} {body_b or ''}")
+        if not (regions_a & b_all_regions):
+            return True
+    if b_local and a_upper:
+        a_all_regions = _extract_local_conflict_regions(f"{norm_a} {body_a or ''}")
+        if not (regions_b & a_all_regions):
+            return True
+    return False
+
+
 def _is_same_issue(a: Article, b: Article) -> bool:
     """두 기사가 같은 사건을 다루는지 판단 (비교용 정규화 제목 + 본문 앞부분 고유 사실 기반)
 
@@ -1629,6 +1796,10 @@ def _is_same_issue(a: Article, b: Article) -> bool:
     regions_a = _extract_local_conflict_regions(norm_a)
     regions_b = _extract_local_conflict_regions(norm_b)
     if regions_a and regions_b and not (regions_a & regions_b):
+        return False
+
+    # 시군 지역위원회 성명과 해당 시군 언급이 전혀 없는 도당·중앙당 성명은 별개 사안으로 분리
+    if _has_party_chapter_conflict(norm_a, a.summary or "", regions_a, norm_b, b.summary or "", regions_b):
         return False
 
     # 전개 반전(파업 예고 vs 잠정 합의·유보, 심사 돌입 vs 수정의결)은 다른 단계이므로 분리
@@ -1716,7 +1887,27 @@ def _is_same_issue(a: Article, b: Article) -> bool:
     if matches_by_body_facts(a.title, a.summary or "", b.title, b.summary or ""):
         return True
 
+    # 7. 같은 정당 지역위원회·도당 성명의 타 매체 중복 보도 보수적 매칭
+    if _matches_same_party_statement(
+        a,
+        b,
+        norm_a,
+        norm_b,
+        canon_a,
+        canon_b,
+        regions_a,
+        regions_b,
+        shared,
+        best_sim,
+    ):
+        return True
+
     return False
+
+
+def _is_justice_party_section(section_key) -> bool:
+    """섹션 키가 정의당 전용 섹션(7번 경남·8번 전국)인지 확인한다."""
+    return isinstance(section_key, int) and section_key in JUSTICE_PARTY_SECTION_NUMBERS
 
 
 def _section_priority(section_key) -> int:
@@ -1763,7 +1954,12 @@ def _merge_groups_across_sections(per_section: dict) -> dict:
         return x
 
     for i in range(n):
+        is_jp_i = _is_justice_party_section(entries[i][0])
         for j in range(i + 1, n):
+            # 정의당 전용 섹션(7·8번)의 성명·동향은 비정당 일반 보도 섹션으로 흡수되지 않도록 보호한다.
+            # (정의당 섹션 내부 및 7↔8 정의당 섹션 간 중복 묶기는 정상 동작 유지)
+            if is_jp_i != _is_justice_party_section(entries[j][0]):
+                continue
             ri, rj = _find(i), _find(j)
             if ri == rj:
                 continue

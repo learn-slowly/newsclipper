@@ -11,9 +11,11 @@ from src.section_builder import (
     DEFAULT_SIGUN_MAX_TOTAL,
     DEFAULT_SIGUN_MIN_PER_REGION,
     PHASE1_ACTIVE,
+    SECTION_DEFS,
     SIGUN_SECTION_NUMBER,
     ArticleGroup,
     Section,
+    _is_same_issue,
     build_sections,
     find_region,
     find_sigun_section_region,
@@ -1498,5 +1500,160 @@ def test_other_분류라도_중요도5점_대응높음_핵심사건은_안전망
     # 시군 제목 other 기사는 10번 시군 소식에만 존재한다
     assert [a.url for a in by_num[10].articles] == [sigun_other.url]
     # 기존 10개 섹션 정의 틀은 그대로 유지된다
-    from src.section_builder import SECTION_DEFS
     assert len(SECTION_DEFS) == 10
+
+
+def test_정의당_전용섹션은_비정당_섹션으로_흡수되지_않고_내부_중복만_병합된다():
+    """12/14 저녁 실사례: 정의당 경남도당 경남은행 성명(7번)이 지역정치 일반 경남은행 기사(6번·5점)로 흡수되지 않는다."""
+    # 6번(경남 지역 정치·선거) 일반 보도 5점
+    reg_bnk = Article(
+        title="경남도의회, BNK 경남은행·부산은행 강제 합병 반대 결의안 채택",
+        url="https://www.knnews.co.kr/news/100",
+        source="경남신문",
+        summary="경남도의회가 BNK금융지주의 경남은행 합병 움직임에 반대하는 결의안을 채택했다. " * 4,
+        category="regional_politics",
+        importance=5,
+        scope="gyeongnam",
+    )
+    # 1번(노동) 일반 보도 5점 (기존 비정당 섹션 간 1↔6 병합은 그대로 유지돼야 함)
+    labor_bnk = Article(
+        title="경남은행 노조, BNK 경남·부산은행 합병 반대 총력 대응",
+        url="https://www.idomin.com/news/101",
+        source="경남도민일보",
+        summary="경남은행 노조가 BNK금융지주의 경남은행 합병 시도에 맞서 총력 대응을 선언했다. " * 4,
+        category="labor",
+        importance=5,
+        scope="gyeongnam",
+    )
+    # 7번(정의당 — 경남) 자당 성명 2건 (4점) → 6번·1번으로 흡수되지 않고 7번 안에서 1묶음으로 병합돼야 함
+    jp_bnk_1 = Article(
+        title='정의당 경남도당 "BNK, 경남은행 강제 합병 시도 중단하라"',
+        url="https://www.idomin.com/news/102",
+        source="경남도민일보",
+        summary="정의당 경남도당은 성명을 내고 BNK금융지주의 경남은행 강제 합병 시도를 즉각 중단하라고 촉구했다. " * 3,
+        category="justice_party",
+        importance=4,
+        scope="gyeongnam",
+    )
+    jp_bnk_2 = Article(
+        title="정의당 경남도당 “지역금융 훼손하는 경남은행 합병 추진 철회하라” - 경남일보",
+        url="https://www.gnnews.co.kr/news/103",
+        source="구글알리미-정의당",
+        summary="정의당 경남도당이 BNK의 경남은행 통합 추진 철회를 촉구하는 논평을 발표했다. " * 2,
+        category="justice_party",
+        importance=4,
+        scope="gyeongnam",
+    )
+
+    sections = build_sections(
+        [reg_bnk, labor_bnk, jp_bnk_1, jp_bnk_2],
+        active_sections=PHASE1_ACTIVE,
+        min_importance=4,
+        max_items=None,
+    )
+
+    by_num = {s.number: s for s in sections}
+    # 일반 보도(1번·6번)는 1번(노동)으로 정상 교차 병합되고, 정의당 성명 2건은 7번(정의당 — 경남)에 독립 유지된다
+    assert set(by_num.keys()) == {1, 7}
+    assert len(by_num[1].groups) == 1
+    assert {a.url for a in by_num[1].articles} == {reg_bnk.url, labor_bnk.url}
+    assert len(by_num[7].groups) == 1
+    assert {a.url for a in by_num[7].articles} == {jp_bnk_1.url, jp_bnk_2.url}
+
+
+def test_정의당_거제시위원회_조례개정_성명_타매체_중복이_묶이고_별개_성명은_분리된다():
+    """12/14 실사례: 같은 거제시위원회 조례 개정 반대 성명 2건은 묶이고, 서로 다른 성명·지역·정당은 오병합하지 않는다."""
+    # 1. 12/14 실사례 (제목만 또는 짧은 미리보기 상황에서도 한 묶음으로 통합)
+    geoje_1 = Article(
+        title="정의당 거제시위원회 “잘못된 인사에 짜맞추는 조례 개정…본회의서 부결하라” - 거제뉴스광장",
+        url="https://www.geojenews.co.kr/news/1",
+        source="구글알리미-정의당",
+        summary="정의당 거제시위원회는 14일 성명을 내고 잘못된 인사에 짜맞추는 조례 개정안을 본회의에서 부결하라고 촉구했다.",
+        category="justice_party",
+        importance=4,
+        scope="gyeongnam",
+    )
+    geoje_2 = Article(
+        title="“도시재생인가, 행정 편의인가”…정의당, 거제시 조례 개정 반대",
+        url="https://www.geojenews2.co.kr/news/2",
+        source="거제신문",
+        summary="정의당 거제시위원회가 거제시 도시재생 조례 개정 추진에 대해 행정 편의적 개정이라며 반대 입장을 밝혔다. " * 3,
+        category="justice_party",
+        importance=4,
+        scope="gyeongnam",
+    )
+    assert _is_same_issue(geoje_1, geoje_2) is True
+
+    # 요약문이 비어 있는 경우에도 제목의 같은 정당+같은 시군+공통 주제구('조례 개정')로 묶인다
+    assert _is_same_issue(
+        Article(title=geoje_1.title, url="https://a/1", source="a"),
+        Article(title=geoje_2.title, url="https://b/2", source="b"),
+    ) is True
+
+    # 2. 오병합 방지: 같은 정의당 거제시위원회라도 다른 주제의 성명은 절대 묶이지 않는다
+    geoje_other_topic = Article(
+        title="정의당 거제시위원회 “조선소 하청노동자 임금체불 즉각 해결하라”",
+        url="https://www.geojenews2.co.kr/news/3",
+        source="거제신문",
+        summary="정의당 거제시위원회가 거제 지역 조선소 하청노동자 임금체불 해결을 촉구하는 성명을 냈다. " * 3,
+        category="justice_party",
+        importance=4,
+        scope="gyeongnam",
+    )
+    assert _is_same_issue(geoje_1, geoje_other_topic) is False
+    assert _is_same_issue(geoje_2, geoje_other_topic) is False
+
+    # 3. 오병합 방지: 다른 시군(창원)·광역(경남도당)·타 정당(진보당)·반대 논조(환영)는 묶이지 않는다
+    changwon_ordinance = Article(
+        title="정의당 창원시위원회, 창원시 조례 개정 반대 성명",
+        url="https://www.idomin.com/news/4",
+        source="경남도민일보",
+        summary="정의당 창원시위원회가 창원시 조례 개정에 반대했다.",
+        category="justice_party",
+        importance=4,
+        scope="gyeongnam",
+    )
+    provincial_ordinance = Article(
+        title="정의당 경남도당, 경남도 조례 개정 반대 성명",
+        url="https://www.idomin.com/news/5",
+        source="경남도민일보",
+        summary="정의당 경남도당이 경남도 조례 개정에 반대했다.",
+        category="justice_party",
+        importance=4,
+        scope="gyeongnam",
+    )
+    jinbo_ordinance = Article(
+        title="진보당 거제시위원회, 거제시 조례 개정 반대 성명",
+        url="https://www.geojenews2.co.kr/news/6",
+        source="거제신문",
+        summary="진보당 거제시위원회가 거제시 조례 개정에 반대했다.",
+        category="allied_parties",
+        importance=4,
+        scope="gyeongnam",
+    )
+    geoje_welcome = Article(
+        title="정의당 거제시위원회, 거제시 조례 개정 환영 논평",
+        url="https://www.geojenews2.co.kr/news/7",
+        source="거제신문",
+        summary="정의당 거제시위원회가 거제시 조례 개정을 환영했다.",
+        category="justice_party",
+        importance=4,
+        scope="gyeongnam",
+    )
+    assert _is_same_issue(geoje_2, changwon_ordinance) is False
+    assert _is_same_issue(geoje_2, provincial_ordinance) is False
+    assert _is_same_issue(geoje_2, jinbo_ordinance) is False
+    assert _is_same_issue(geoje_2, geoje_welcome) is False
+
+    # 4. build_sections에서도 거제 조례 반대 2건은 1묶음, 별개 성명들은 각각 독립 묶음으로 유지된다
+    sections = build_sections(
+        [geoje_1, geoje_2, geoje_other_topic, changwon_ordinance, provincial_ordinance],
+        active_sections=PHASE1_ACTIVE,
+        min_importance=4,
+        max_items=None,
+    )
+    assert len(sections) == 1
+    assert sections[0].number == 7
+    assert len(sections[0].groups) == 4
+    merged_group = next(g for g in sections[0].groups if len(g.all_articles) == 2)
+    assert {a.url for a in merged_group.all_articles} == {geoje_1.url, geoje_2.url}
