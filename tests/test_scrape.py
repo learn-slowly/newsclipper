@@ -485,3 +485,75 @@ def test_정상_응답시_백오프_대기와_Jina_호출이_전혀_발생하지
     assert len(articles) == 1
     assert sleep_calls == []
     assert len(requested_urls) == 1
+
+
+def test_경남신문_Jina_목록_수집에서_vod_쿼리_제외하고_리드문을_분리한다():
+    """12/15 실사례: 경남신문 Jina 목록에서 &gubun=vod 링크를 제외하고 카드 리드문을 떼어내 순수 제목만 추출한다."""
+    from src.scrape import _clean_jina_link_title, _extract_links_from_jina_markdown
+
+    jina_md = """Title: 경남신문
+URL Source: https://www.knnews.co.kr
+
+Markdown Content:
+* [경남도의회, ‘창고 보관’ 도 미술품 39점 이달 반납 경남도의회가 경남도에서 빌린 뒤 전시하지 않고 창고에 보관 중인 미술품 39점을 이달 반납하기로 했다.](https://www.knnews.co.kr/news/articleView.php?idxno=1558001)
+* [옛날 영상 코너 보도 기사 제목](https://www.knnews.co.kr/news/articleView.php?idxno=1556240&gubun=vod)
+* [부가 쿼리 붙은 기사 링크 제목](https://www.knnews.co.kr/news/articleView.php?idxno=1556241&page=2)
+* [진주 남강 수질 개선 대책 마련
+
+![Image 1](https://www.knnews.co.kr/img/a.jpg)
+
+진주시가 여름철 녹조 발생에 대비해 남강 수질 개선 종합대책을 수립하고 점검에 나선다.](https://www.knnews.co.kr/news/articleView.php?idxno=1558002)
+* [**거제 조선소 안전 점검 강화** 고용노동부와 지자체가 거제 지역 조선소 하청 사업장을 대상으로 특별 안전 점검을 실시한다.](https://www.knnews.co.kr/news/articleView.php?idxno=1558003)
+* [도청 예산안 심사 돌입 경상남도가 내년도 예산안을 도의회에 제출하며 본격적인 심사가 시작됐다.](/news/articleView.php?idxno=1558004)
+* [창원 시내버스 노사 임금 협상 재개…파업 위기 고비](https://www.knnews.co.kr/news/articleView.php?idxno=1558005)
+"""
+    config = {"name": "경남신문", "base_url": "https://www.knnews.co.kr"}
+    articles = _extract_links_from_jina_markdown(jina_md, config)
+
+    assert [a["url"] for a in articles] == [
+        "https://www.knnews.co.kr/news/articleView.php?idxno=1558001",
+        "https://www.knnews.co.kr/news/articleView.php?idxno=1558002",
+        "https://www.knnews.co.kr/news/articleView.php?idxno=1558003",
+        "https://www.knnews.co.kr/news/articleView.php?idxno=1558004",
+        "https://www.knnews.co.kr/news/articleView.php?idxno=1558005",
+    ]
+    assert [a["title"] for a in articles] == [
+        "경남도의회, ‘창고 보관’ 도 미술품 39점 이달 반납",
+        "진주 남강 수질 개선 대책 마련",
+        "거제 조선소 안전 점검 강화",
+        "도청 예산안 심사 돌입",
+        "창원 시내버스 노사 임금 협상 재개…파업 위기 고비",
+    ]
+
+    # 정상적인 단일 제목(긴 제목·말줄임표 포함 제목)은 훼손하지 않는다
+    normal_long = "경남도의회, 내년도 경남도 예산안 심사 앞두고 교육청·지자체 재정 부담 해소 촉구"
+    assert _clean_jina_link_title(normal_long, "경남신문") == normal_long
+    normal_ellipsis = "경남도의회 ‘창고 보관’ 미술품 반납 촉구…도청 관리 부실 도마 위"
+    assert _clean_jina_link_title(normal_ellipsis, "경남신문") == normal_ellipsis
+    # 12/15 실제 잘린 말줄임표 리드문 사례도 깔끔히 분리한다
+    actual_1215 = (
+        "경남도의회, ‘창고 보관’ 도 미술품 39점 이달 반납 "
+        "경남도의회가 경남도에서 빌린 뒤 전시하지 않고..."
+    )
+    assert (
+        _clean_jina_link_title(actual_1215, "경남신문")
+        == "경남도의회, ‘창고 보관’ 도 미술품 39점 이달 반납"
+    )
+
+
+def test_경남신문_HTML_파싱에서도_vod_링크는_제외하고_일반_기사는_유지한다():
+    """경남신문 직접 HTML 파싱에서 &gubun=vod(및 &amp;gubun=vod)는 제외하고 일반 기사는 정상 수집한다."""
+    html = """
+    <a href="../news/articleView.php?idxno=1558010">정상 일반 기사 제목입니다</a>
+    <a href="../news/articleView.php?idxno=1558011&amp;gubun=">빈 구분값 일반 기사 제목</a>
+    <a href="../news/articleView.php?idxno=1556240&gubun=vod">옛날 영상 코너 링크 제목</a>
+    <a href="../news/articleView.php?idxno=1556241&amp;gubun=VOD">대문자 엔티티 영상 코너 링크</a>
+    """
+    config = {"name": "경남신문", "base_url": "https://www.knnews.co.kr"}
+    articles = _extract_links_from_html(html, config)
+
+    assert [a["title"] for a in articles] == [
+        "정상 일반 기사 제목입니다",
+        "빈 구분값 일반 기사 제목",
+    ]
+    assert all("gubun=vod" not in a["url"].lower() for a in articles)
