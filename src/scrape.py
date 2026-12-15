@@ -70,6 +70,40 @@ KNNEWS_LEAD_STRIP_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 
+# 경남신문 HTML 경로에서 옛날 영상 코너(gubun=vod) 링크를 걸러내기 위한 패턴
+KNNEWS_VOD_QUERY_RE = re.compile(r"[?&]gubun=vod(?:&|$)", re.IGNORECASE)
+
+# 경남신문 Jina 마크다운 링크 텍스트에서 제목과 붙어 나온 리드문을 분리할 때 쓰는 기준 상수
+KNNEWS_JINA_MIN_TITLE_CHARS = 8
+KNNEWS_JINA_MAX_TITLE_CHARS = 65
+KNNEWS_JINA_COMBINED_MIN_LENGTH = 45
+KNNEWS_JINA_MIN_LEAD_CHARS = 18
+KNNEWS_JINA_SUBJECT_MIN_LEAD_CHARS = 25
+KNNEWS_JINA_MIN_LINE_LEAD_CHARS = 25
+KNNEWS_JINA_BOLD_LEAD_RE = re.compile(r"^\*\*([^*]+?)\*\*\s+(.+)$", re.DOTALL)
+KNNEWS_JINA_LEAD_END_RE = re.compile(
+    r"(?:다\.|다[\"”’]|요\.|까\.|\.\.\.|…)$"
+)
+KNNEWS_JINA_SENTENCE_SPLIT_RE = re.compile(r"다\.\s+")
+# 제목 끝이 문장 중간(조사·접속어·쉼표 등)으로 어색하게 잘리지 않았는지 확인하는 패턴
+KNNEWS_JINA_DANGLING_HEAD_RE = re.compile(
+    r"(?:[,·ㆍ…\-\(\[]|(?:에서|에게|으로|까지|부터|처럼|보다|의|을|를|은|는|와|과|및))$|"
+    r"(?:^|\s)(?:이|가|에|도)$"
+)
+# 본문 첫 문장 주어로 자주 등장하는 기관·지자체·단체 + 조사 패턴
+KNNEWS_JINA_ORG_SUBJECT_RE = re.compile(
+    r"^(?:경상남도|경남도|경남도의회|경남교육청|고용노동부|해양수산부|국토교통부|환경부|법무부|대법원|헌법재판소|"
+    r"[가-힣]{2,6}(?:시|도|군|구|청|의회|교육청|부|원|처|공사|공단|노조|지부|위원회|경찰|검찰|법원|지자체|정부|국회))"
+    r"(?:이|가|은|는|와|과|에서)$"
+)
+KNNEWS_JINA_PARTICLE_TAIL_RE = re.compile(
+    r"^(?:시|도|군|구|청|의회|교육청|노조|당|측)?(?:이|가|은|는|에서|도|와|과|측이|측은)?$"
+)
+KNNEWS_JINA_QUOTE_PAIRS: tuple[tuple[str, str], ...] = (
+    ("‘", "’"),
+    ("“", "”"),
+)
+
 # KNN 기사 카드 제목 추출·분야 꼬리표 제거용 패턴
 KNN_CATEGORY_TAGS = (
     "사건사고", "정치", "사회", "경제", "문화", "스포츠",
@@ -114,7 +148,7 @@ _JINA_SOURCE_URL_PATTERNS: dict[str, re.Pattern[str]] = {
     "프레시안": re.compile(r"(?:^https?://(?:www\.)?pressian\.com)?/pages/articles/\d+/?$"),
     "민중의소리": re.compile(r"(?:^https?://(?:www\.)?vop\.co\.kr)?/A\d{6,}\.html$"),
     "KNN": re.compile(r"(?:^https?://news\.knn\.co\.kr)?/news/article/\d+/?$"),
-    "경남신문": re.compile(r"(?:^https?://(?:www\.)?knnews\.co\.kr)?/news/articleView\.php\?idxno=\d+"),
+    "경남신문": re.compile(r"(?:^https?://(?:www\.)?knnews\.co\.kr)?/news/articleView\.php\?idxno=\d+$"),
     "양산웅상신문": re.compile(r"(?:^https?://m\.ungsangnews\.com/)?view\.php\?idx=\d+"),
 }
 
@@ -176,6 +210,9 @@ JINA_MIN_PLAIN_LINE_CHARS = 20   # 문장 종결 부호가 없는 짧은 줄을 
 JINA_BLOCK_STATUS_CODES = {401, 402, 429, 451}
 JINA_BLOCK_CIRCUIT_THRESHOLD = 3  # 차단 응답이 이 횟수 연속 나오면 남은 기사에서 Jina 보조 생략
 JINA_ERROR_CIRCUIT_THRESHOLD = 5  # 그 외 Jina 오류(403·5xx·시간초과 등)가 이 횟수 연속이면 생략
+# 같은 도메인에서 직접 읽기 시간초과가 이 횟수 연속 발생하면 남은 같은 도메인 기사는 직접 읽기를 건너뛰고 Jina 보조로 넘긴다
+DIRECT_DOMAIN_TIMEOUT_THRESHOLD = 3
+DIRECT_TIMEOUT_SKIP_REASON = "직접읽기 생략(도메인 연속 시간초과)"
 
 # 본문 가져오기 대량 실패 알림 기본값 (scrape.yaml의 jina_alert로 덮어쓴다)
 DEFAULT_JINA_ALERT_FAILURE_RATIO = 0.5   # 시도 중 이 비율 이상 실패하면 알림
@@ -425,13 +462,16 @@ def _extract_links_from_html(html_text: str, source_config: dict) -> list[dict]:
 
     elif name == "경남신문":
         # 상대경로: href="../news/articleView.php?idxno=1539710&gubun="
-        # 카드형 링크 안에는 제목 외에 본문 리드문이 함께 들어 있으므로 제목 요소만 꺼낸다.
+        # 옛날 영상 코너(&gubun=vod) 링크는 제외하고, 카드형 링크에서는 리드문 없이 제목 요소만 꺼낸다.
         pattern = r'<a\s+[^>]*href="(?:\.\.)?(/news/articleView\.php\?idxno=\d+[^"]*)"[^>]*>(.*?)</a>'
         for path, inner in re.findall(pattern, html_text, re.DOTALL):
+            clean_path = html.unescape(path)
+            if KNNEWS_VOD_QUERY_RE.search(clean_path):
+                continue
             title = _extract_knnews_title(inner)
             if not title or len(title) < 5:
                 continue
-            url = urljoin(base_url, path)
+            url = urljoin(base_url, clean_path)
             if url not in seen_urls:
                 seen_urls.add(url)
                 articles.append({"title": title, "url": url})
@@ -690,8 +730,163 @@ def _extract_links_from_html(html_text: str, source_config: dict) -> list[dict]:
     return articles
 
 
+def _has_balanced_quotes(text: str) -> bool:
+    """제목 후보 안에 열리고 닫히지 않은 따옴표가 없는지 확인한다."""
+    for open_q, close_q in KNNEWS_JINA_QUOTE_PAIRS:
+        if text.count(open_q) != text.count(close_q):
+            return False
+    for straight_q in ('"', "'"):
+        if text.count(straight_q) % 2 != 0:
+            return False
+    return True
+
+
+def _is_valid_knnews_head(head: str, max_len: int = KNNEWS_JINA_MAX_TITLE_CHARS) -> bool:
+    """분리된 앞부분이 경남신문 단독 기사 제목으로 자연스러운지 확인한다."""
+    stripped = head.strip()
+    if not (KNNEWS_JINA_MIN_TITLE_CHARS <= len(stripped) <= max_len):
+        return False
+    if not _has_balanced_quotes(stripped):
+        return False
+    if KNNEWS_JINA_DANGLING_HEAD_RE.search(stripped):
+        return False
+    return True
+
+
+def _looks_like_knnews_lead(text: str, min_chars: int = KNNEWS_JINA_MIN_LEAD_CHARS) -> bool:
+    """뒷부분 텍스트가 기사 본문 첫 문단(리드문) 형태인지 보수적으로 판별한다."""
+    stripped = text.strip()
+    if len(stripped) < min_chars:
+        return False
+    return bool(
+        KNNEWS_JINA_LEAD_END_RE.search(stripped)
+        or KNNEWS_JINA_SENTENCE_SPLIT_RE.search(stripped)
+    )
+
+
+def _extract_leading_subject_stems(text: str) -> list[str]:
+    """제목 첫 어절에서 리드문 주어로 반복될 수 있는 핵심 명사 어간을 뽑는다."""
+    stems: list[str] = []
+    # 앞쪽 [단독]·[기획] 말머리는 건너뛴다
+    body = re.sub(r"^(?:\[[^\]]+\]\s*)+", "", text.strip())
+    tokens = body.split()
+    if not tokens:
+        return stems
+    cleaned = re.sub(r"^['\"‘’“”(\[]+|['\"‘’“”)\],·ㆍ:…!?]+$", "", tokens[0])
+    if len(cleaned) < 2:
+        return stems
+    stems.append(cleaned)
+    # '진주시' → '진주', '경남도' → '경남'처럼 행정단위가 붙어 바뀔 수 있는 어간도 보조 후보로 추가
+    if len(cleaned) >= 3 and cleaned[-1] in ("시", "도", "군"):
+        short_stem = cleaned[:-1]
+        if len(short_stem) >= 2 and short_stem not in stems:
+            stems.append(short_stem)
+    return stems
+
+
+def _clean_single_jina_line(line: str) -> str:
+    """Jina 마크다운 링크 텍스트 한 줄에서 헤딩·강조 기호와 HTML 태그를 정리한다."""
+    cleaned = re.sub(r"^#{1,6}\s+", "", (line or "").strip())
+    cleaned = re.sub(r"[*_`]+", "", cleaned)
+    return _clean_title(cleaned)
+
+
+def _extract_knnews_jina_title(raw_text: str) -> str:
+    """경남신문 Jina 마크다운 카드 링크 텍스트에서 본문 리드문을 제외하고 순수 제목만 분리한다.
+
+    정상적인 단일 제목은 훼손하지 않도록 보수적 조건을 적용한다:
+    1. 굵은 제목(**제목**) 뒤에 본문 리드문이 이어진 경우
+    2. 줄바꿈으로 제목 줄과 리드문 줄이 나뉜 카드 링크인 경우
+    3. 한 줄에 제목과 리드문이 공백으로 붙은 경우(제목 앞 주어 반복 또는 기관 주어+리드문 종결)
+    """
+    without_images = JINA_IMAGE_RE.sub("", raw_text or "").strip()
+    if not without_images:
+        return ""
+
+    # 1. **제목** 뒤에 리드문이 바로 이어진 마크다운 구조
+    bold_match = KNNEWS_JINA_BOLD_LEAD_RE.match(without_images)
+    if bold_match:
+        head = _clean_single_jina_line(bold_match.group(1))
+        tail = _clean_single_jina_line(bold_match.group(2))
+        if _is_valid_knnews_head(head) and (
+            _looks_like_knnews_lead(tail) or len(tail) >= KNNEWS_JINA_MIN_LINE_LEAD_CHARS
+        ):
+            return head
+
+    # 2. 줄바꿈으로 제목과 본문 첫 문단이 분리된 카드 링크
+    lines = [
+        cleaned_line
+        for raw_line in without_images.splitlines()
+        if (cleaned_line := _clean_single_jina_line(raw_line))
+    ]
+    if len(lines) >= 2:
+        rest_from_1 = " ".join(lines[1:])
+        if _is_valid_knnews_head(lines[0]) and (
+            _looks_like_knnews_lead(rest_from_1)
+            or len(rest_from_1) >= KNNEWS_JINA_MIN_LINE_LEAD_CHARS
+        ):
+            return lines[0]
+        if len(lines) >= 3:
+            rest_from_2 = " ".join(lines[2:])
+            if _is_valid_knnews_head(lines[1]) and (
+                _looks_like_knnews_lead(rest_from_2)
+                or len(rest_from_2) >= KNNEWS_JINA_MIN_LINE_LEAD_CHARS
+            ):
+                return lines[1]
+
+    cleaned = _clean_single_jina_line(without_images)
+    if len(cleaned) < KNNEWS_JINA_COMBINED_MIN_LENGTH or not _looks_like_knnews_lead(
+        cleaned, min_chars=KNNEWS_JINA_COMBINED_MIN_LENGTH
+    ):
+        return cleaned
+
+    # 3-a. 한 줄로 붙은 경우: 제목 앞 주어(예: '경남도의회,', '진주')가 리드문 시작('경남도의회가', '진주시가')으로 반복
+    tokens = cleaned.split()
+    stems = _extract_leading_subject_stems(cleaned)
+    if stems and len(tokens) >= 4:
+        for idx in range(2, len(tokens)):
+            head = " ".join(tokens[:idx])
+            if len(head) < KNNEWS_JINA_MIN_TITLE_CHARS:
+                continue
+            if len(head) > KNNEWS_JINA_MAX_TITLE_CHARS:
+                break
+            tail = " ".join(tokens[idx:])
+            if not _looks_like_knnews_lead(tail, min_chars=KNNEWS_JINA_MIN_LEAD_CHARS):
+                continue
+            if not _is_valid_knnews_head(head):
+                continue
+
+            token = re.sub(r"^['\"‘’“”(\[]+|['\"‘’“”)\],·ㆍ:…!?]+$", "", tokens[idx])
+            for stem in stems:
+                if token.startswith(stem):
+                    suffix = token[len(stem):]
+                    if KNNEWS_JINA_PARTICLE_TAIL_RE.match(suffix):
+                        return head
+
+    # 3-b. 한 줄로 붙고 리드문이 다른 기관·지자체 주어(예: '경상남도가', '고용노동부와')로 시작하는 긴 문자열
+    if len(tokens) >= 5:
+        for idx in range(2, len(tokens)):
+            head = " ".join(tokens[:idx])
+            if len(head) < KNNEWS_JINA_MIN_TITLE_CHARS:
+                continue
+            if len(head) > KNNEWS_JINA_MAX_TITLE_CHARS:
+                break
+            tail = " ".join(tokens[idx:])
+            if not _looks_like_knnews_lead(tail, min_chars=KNNEWS_JINA_SUBJECT_MIN_LEAD_CHARS):
+                continue
+            if not _is_valid_knnews_head(head):
+                continue
+            token = re.sub(r"^['\"‘’“”(\[]+|['\"‘’“”)\],·ㆍ:…!?]+$", "", tokens[idx])
+            if KNNEWS_JINA_ORG_SUBJECT_RE.match(token):
+                return head
+
+    return cleaned
+
+
 def _clean_jina_link_title(raw_text: str, source_name: str) -> str:
     """Jina 마크다운 링크 텍스트에서 이미지·강조 기호를 걷어내고 기사 제목만 정리한다."""
+    if source_name == "경남신문":
+        return _extract_knnews_jina_title(raw_text)
     cleaned = JINA_IMAGE_RE.sub("", raw_text or "")
     cleaned = re.sub(r"^#{1,6}\s+", "", cleaned.strip())
     cleaned = re.sub(r"[*_`]+", "", cleaned)
@@ -1107,6 +1302,11 @@ def _is_jina_block_reason(reason: str) -> bool:
     return int(parts[1]) in JINA_BLOCK_STATUS_CODES
 
 
+def _is_timeout_reason(reason: str) -> bool:
+    """직접 읽기 실패 이유가 시간 초과(Timeout)인지 판별한다."""
+    return (reason or "").startswith("시간초과")
+
+
 def is_non_article_body_url(url: str) -> bool:
     """유튜브·SNS 등 기사 본문 직접 읽기가 적절하지 않은 주소인지 판별한다.
 
@@ -1156,6 +1356,9 @@ def enrich_articles_with_body(
     circuit_open = skip_jina
     consecutive_jina_blocks = 0
     consecutive_jina_errors = 0
+    # 도메인별 직접 읽기 연속 시간초과 횟수 및 직접 읽기 생략 도메인 집합
+    domain_consecutive_timeouts: dict[str, int] = {}
+    timeout_skipped_domains: set[str] = set()
     legacy_names = legacy_ssl_sources or set()
 
     if skip_jina and articles:
@@ -1207,37 +1410,61 @@ def enrich_articles_with_body(
         stats.attempted += 1
         filled = False
         used_jina = False
+        direct_skipped_timeout = False
         direct_fail_reason = ""
         jina_fail_reason = ""
+        domain = (urlparse(fetch_url).hostname or "").lower()
 
         # 1단계: 기사 웹페이지 직접 읽기 우선 시도 (빠르고 메뉴 찌꺼기 없음)
-        is_legacy = article.source in legacy_names
-        direct_body, direct_status, direct_reason = fetch_body_directly(
-            fetch_url,
-            client,
-            legacy_ssl=is_legacy,
-            legacy_client=legacy_client,
-        )
-
-        if direct_status == "ok" and is_security_block_page(direct_body):
-            stats.direct_failed += 1
-            direct_fail_reason = SECURITY_BLOCK_REASON
-        elif direct_status == "ok" and len(direct_body) >= required_len:
-            stats.succeeded += 1
-            stats.direct_succeeded += 1
-            article.summary = direct_body[:BODY_TRUNCATE_LENGTH]
-            filled = True
-            logger.info(
-                f"[직접읽기] ✓ {article.source} | {len(direct_body)}자 → "
-                f"{len(article.summary)}자 저장 | {title_short}"
-            )
+        # 단, 같은 도메인이 연속 시간초과 임계값에 도달했으면 직접 읽기를 건너뛰고 바로 Jina 보조로 넘긴다.
+        if domain and domain in timeout_skipped_domains:
+            direct_skipped_timeout = True
+            direct_fail_reason = DIRECT_TIMEOUT_SKIP_REASON
         else:
-            stats.direct_failed += 1
-            direct_fail_reason = (
-                direct_reason
-                if direct_status != "ok"
-                else f"본문 부족({len(direct_body)}자)"
+            is_legacy = article.source in legacy_names
+            direct_body, direct_status, direct_reason = fetch_body_directly(
+                fetch_url,
+                client,
+                legacy_ssl=is_legacy,
+                legacy_client=legacy_client,
             )
+
+            if direct_status == "ok" and is_security_block_page(direct_body):
+                stats.direct_failed += 1
+                direct_fail_reason = SECURITY_BLOCK_REASON
+                if domain:
+                    domain_consecutive_timeouts[domain] = 0
+            elif direct_status == "ok" and len(direct_body) >= required_len:
+                stats.succeeded += 1
+                stats.direct_succeeded += 1
+                article.summary = direct_body[:BODY_TRUNCATE_LENGTH]
+                filled = True
+                if domain:
+                    domain_consecutive_timeouts[domain] = 0
+                logger.info(
+                    f"[직접읽기] ✓ {article.source} | {len(direct_body)}자 → "
+                    f"{len(article.summary)}자 저장 | {title_short}"
+                )
+            else:
+                stats.direct_failed += 1
+                direct_fail_reason = (
+                    direct_reason
+                    if direct_status != "ok"
+                    else f"본문 부족({len(direct_body)}자)"
+                )
+                if domain:
+                    if direct_status != "ok" and _is_timeout_reason(direct_reason):
+                        timeout_count = domain_consecutive_timeouts.get(domain, 0) + 1
+                        domain_consecutive_timeouts[domain] = timeout_count
+                        if timeout_count >= DIRECT_DOMAIN_TIMEOUT_THRESHOLD:
+                            timeout_skipped_domains.add(domain)
+                            logger.warning(
+                                f"[본문] ⚡ 도메인 직접읽기 연속 시간초과 감지({domain} "
+                                f"{timeout_count}회) — 남은 같은 도메인 기사는 직접 읽기를 건너뛰고 "
+                                "Jina 보조 경로로 바로 전환합니다"
+                            )
+                    else:
+                        domain_consecutive_timeouts[domain] = 0
 
         # 2단계: 직접 읽기 실패 또는 본문 부족일 때만 Jina Reader 보조 시도 (차단 전환 전)
         if not filled and not circuit_open:
@@ -1313,9 +1540,14 @@ def enrich_articles_with_body(
                     f"이유: {direct_fail_reason}"
                 )
 
-        # 마지막 항목 뒤엔 sleep 안 함
+        # 마지막 항목 뒤엔 sleep 안 함 (직접 읽기와 Jina를 모두 생략한 경우에도 대기하지 않음)
         if i < len(articles) - 1:
-            sleep_sec = JINA_RATE_LIMIT_SLEEP if used_jina else DIRECT_FETCH_SLEEP
+            if used_jina:
+                sleep_sec = JINA_RATE_LIMIT_SLEEP
+            elif not direct_skipped_timeout:
+                sleep_sec = DIRECT_FETCH_SLEEP
+            else:
+                sleep_sec = 0
             if sleep_sec > 0:
                 time.sleep(sleep_sec)
 

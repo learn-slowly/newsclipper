@@ -683,3 +683,104 @@ def test_Jina와_직접읽기가_Cloudflare_차단화면을_반환하면_실패�
     assert stats.circuit_opened is False
     assert art.summary == original_preview
     assert "Cloudflare" not in art.summary
+
+
+def test_도메인별_직접읽기_연속_3회_타임아웃시_남은_같은_도메인은_바로_Jina로_넘긴다(monkeypatch):
+    """같은 도메인이 연속 3회 시간초과하면 남은 같은 도메인 기사는 직접 읽기를 건너뛰고 Jina 보조로 넘기며, 타 도메인은 정상 직접 읽기한다."""
+    monkeypatch.setattr(scrape, "JINA_RATE_LIMIT_SLEEP", 0)
+    monkeypatch.setattr(scrape, "DIRECT_FETCH_SLEEP", 0)
+
+    direct_calls: list[str] = []
+    jina_calls: list[str] = []
+    ok_html = _html_page(f"<div class='article_body'><p>{SYNTHETIC_PARAGRAPH}</p></div>")
+    jina_ok = f"Title: 정상 기사\nMarkdown Content:\n{SYNTHETIC_PARAGRAPH}\n"
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if url.startswith(JINA_BASE_URL):
+            jina_calls.append(url)
+            return httpx.Response(200, text=jina_ok)
+        direct_calls.append(url)
+        if "www.knnews.co.kr" in url:
+            raise httpx.ReadTimeout("timeout", request=req)
+        return httpx.Response(200, text=ok_html, headers={"content-type": "text/html; charset=utf-8"})
+
+    knnews_articles = [_article("경남신문", i, domain="www.knnews.co.kr") for i in range(5)]
+    other_articles = [_article("경남도민일보", i, domain="www.idomin.com") for i in range(2)]
+    all_articles = knnews_articles + other_articles
+
+    logs: list[str] = []
+    sink_id = logger.add(lambda m: logs.append(str(m)), level="WARNING")
+    try:
+        stats = enrich_articles_with_body(all_articles, _client(handler))
+    finally:
+        logger.remove(sink_id)
+
+    # 경남신문은 연속 3회 타임아웃까지만 직접 읽고, 4·5번 기사는 직접 읽기를 건너뛰어 바로 Jina로 보낸다
+    knnews_direct = [u for u in direct_calls if "www.knnews.co.kr" in u]
+    idomin_direct = [u for u in direct_calls if "www.idomin.com" in u]
+    assert len(knnews_direct) == scrape.DIRECT_DOMAIN_TIMEOUT_THRESHOLD
+    assert len(idomin_direct) == 2
+    assert len(jina_calls) == 5
+    assert stats.attempted == 7
+    assert stats.succeeded == 7
+    assert stats.failed == 0
+    assert stats.direct_succeeded == 2
+    assert stats.direct_failed == scrape.DIRECT_DOMAIN_TIMEOUT_THRESHOLD
+    assert stats.jina_succeeded == 5
+    assert stats.circuit_opened is False
+    assert all(len(a.summary) >= 100 for a in all_articles)
+    assert any("도메인 직접읽기 연속 시간초과 감지(www.knnews.co.kr 3회)" in m for m in logs)
+
+
+def test_도메인_타임아웃_연속이_끊기면_초기화되고_Jina_차단과도_충돌없이_동작한다(monkeypatch):
+    """2회 타임아웃 뒤 1회 비타임아웃(HTTP 403)이 오면 연속 횟수가 초기화되며, Jina circuit breaker가 열려도 안전하게 처리된다."""
+    monkeypatch.setattr(scrape, "JINA_RATE_LIMIT_SLEEP", 0)
+    monkeypatch.setattr(scrape, "DIRECT_FETCH_SLEEP", 0)
+
+    # 1) 연속 2회 타임아웃 + 1회 HTTP 403 + 2회 타임아웃 → 총 4회 타임아웃이지만 연속 3회 미만이므로 모두 직접 읽기 시도
+    direct_calls_1: list[str] = []
+
+    def handler_non_consecutive(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if url.startswith(JINA_BASE_URL):
+            return httpx.Response(200, text=f"Title: x\nMarkdown Content:\n{SYNTHETIC_PARAGRAPH}")
+        direct_calls_1.append(url)
+        idx = int(url.rsplit("/", 1)[-1])
+        if idx == 2:
+            return httpx.Response(403, text="forbidden")
+        raise httpx.ReadTimeout("timeout", request=req)
+
+    arts_1 = [_article("경남신문", i, domain="www.knnews.co.kr") for i in range(5)]
+    stats_1 = enrich_articles_with_body(arts_1, _client(handler_non_consecutive))
+    assert len(direct_calls_1) == 5
+    assert stats_1.direct_failed == 5
+    assert stats_1.jina_succeeded == 5
+
+    # 2) 도메인 타임아웃 차단과 Jina 401 차단이 동시에 열려도 충돌 없이 나머지 기사를 빠르게 실패 처리하고 타 도메인은 정상 처리
+    direct_calls_2: list[str] = []
+    jina_calls_2: list[str] = []
+    ok_html = _html_page(f"<div class='article_body'><p>{SYNTHETIC_PARAGRAPH}</p></div>")
+
+    def handler_both_breakers(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if url.startswith(JINA_BASE_URL):
+            jina_calls_2.append(url)
+            return httpx.Response(401, text="blocked")
+        direct_calls_2.append(url)
+        if "www.knnews.co.kr" in url:
+            raise httpx.ReadTimeout("timeout", request=req)
+        return httpx.Response(200, text=ok_html, headers={"content-type": "text/html; charset=utf-8"})
+
+    arts_2 = [_article("경남신문", i, domain="www.knnews.co.kr") for i in range(5)] + [
+        _article("경남도민일보", 1, domain="www.idomin.com")
+    ]
+    stats_2 = enrich_articles_with_body(arts_2, _client(handler_both_breakers))
+
+    assert len([u for u in direct_calls_2 if "www.knnews.co.kr" in u]) == scrape.DIRECT_DOMAIN_TIMEOUT_THRESHOLD
+    assert len([u for u in direct_calls_2 if "www.idomin.com" in u]) == 1
+    assert len(jina_calls_2) == JINA_BLOCK_CIRCUIT_THRESHOLD
+    assert stats_2.circuit_opened is True
+    assert stats_2.succeeded == 1
+    assert stats_2.failed == 5
+    assert stats_2.reasons[scrape.DIRECT_TIMEOUT_SKIP_REASON] == 2

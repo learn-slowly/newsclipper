@@ -1,7 +1,7 @@
 """요약 모듈 테스트
 
 1. 비용 안전장치: 월 $30 한도 초과 시 요약 기준이 4→5점으로 올라가는 장치 검증.
-2. 응답 파싱·토큰 한도: max_tokens=1000 적용, 앞뒤 문구가 섞인 JSON 추출,
+2. 응답 파싱·토큰 한도: max_tokens=1400 적용, 앞뒤 문구가 섞인 JSON 추출,
    중간 잘림(stop_reason == "max_tokens") 및 파싱 실패 시 한국어 경고 로그 검증.
 실제 Claude API는 호출하지 않고 모킹한다.
 """
@@ -90,15 +90,15 @@ def test_한도_도달해도_5점_기사는_요약(mock_summarize):
     assert mock_summarize.called
 
 
-def test_요약_호출시_max_tokens_1000_전달():
-    """Claude 호출 시 MAX_SUMMARY_TOKENS(1000)를 전달한다"""
-    assert MAX_SUMMARY_TOKENS == 1000
+def test_요약_호출시_max_tokens_1400_전달():
+    """Claude 호출 시 MAX_SUMMARY_TOKENS(1400)를 전달한다"""
+    assert MAX_SUMMARY_TOKENS == 1400
     client = _make_mock_client('{"summary": "핵심 요약입니다.", "comment": "도당 관점입니다."}')
     art = _make_article(importance=5)
 
     result = summarize_article(art, client, prompt_template=_SIMPLE_PROMPT)
 
-    assert client.messages.create.call_args.kwargs["max_tokens"] == 1000
+    assert client.messages.create.call_args.kwargs["max_tokens"] == 1400
     assert result["summary"] == "핵심 요약입니다."
     assert result["comment"] == "도당 관점입니다."
     assert result["tokens_in"] == 300
@@ -117,7 +117,7 @@ def test_코드블록과_앞뒤_문구가_섞인_JSON_추출():
 def test_토큰한도_초과로_중간잘림시_원인_로그_기록():
     """stop_reason이 max_tokens이고 JSON이 잘리면 원인을 한국어 경고로 남긴다"""
     truncated = '{"summary": "길게 쓰다가 중간에 잘린 문자열'
-    client = _make_mock_client(truncated, stop_reason="max_tokens", output_tokens=1000)
+    client = _make_mock_client(truncated, stop_reason="max_tokens", output_tokens=MAX_SUMMARY_TOKENS)
     art = _make_article(importance=5)
 
     logs: list[str] = []
@@ -129,7 +129,7 @@ def test_토큰한도_초과로_중간잘림시_원인_로그_기록():
 
     assert result["summary"] == ""
     assert result["comment"] == ""
-    assert result["tokens_out"] == 1000
+    assert result["tokens_out"] == MAX_SUMMARY_TOKENS
     assert any("길이 한도" in msg and "잘림" in msg for msg in logs)
 
 
@@ -155,7 +155,7 @@ def test_토큰한도_도달했지만_JSON_성공시에도_경고_로그():
     client = _make_mock_client(
         '{"summary": "요약", "comment": "코멘트"}',
         stop_reason="max_tokens",
-        output_tokens=1000,
+        output_tokens=MAX_SUMMARY_TOKENS,
     )
     art = _make_article(importance=5)
 

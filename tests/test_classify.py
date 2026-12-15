@@ -352,3 +352,23 @@ def test_정의당_분류_사후검증이_진보당_노동당_녹색당은_연�
     )
     assert validate_justice_party_category(real_jp) is False
     assert real_jp.category == "justice_party"
+
+
+def test_분류_프롬프트에_경남_핵심산업_지역경제_민생_분류_기준이_있다():
+    """12/15 개선: 케이조선 매각 난항·경남 가구 부채 등 지역 핵심 산업·민생 사안의 other 누락 방지 기준을 확인한다."""
+    prompt = PROMPT_PATH.read_text(encoding="utf-8")
+    assert "케이조선 매각 난항" in prompt
+    assert "경남 가구 부채 급증" in prompt
+    assert "regional_politics" in prompt
+    assert "고용·노조·노동자" in prompt
+    messages = build_classify_messages(
+        Article(
+            title="케이조선 매각 난항…지역 조선업 위기감 고조",
+            url="http://example.com/kship",
+            source="경남도민일보",
+            summary="케이조선 매각이 난항을 겪으며 경남 지역 조선업계와 노동계의 우려가 커지고 있다.",
+        ),
+        prompt,
+    )
+    assert [m["role"] for m in messages] == ["system", "user"]
+    assert "케이조선 매각 난항" in messages[1]["content"]
