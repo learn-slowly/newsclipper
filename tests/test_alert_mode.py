@@ -858,3 +858,96 @@ def test_filter_duplicate_urgent_prefers_confirmed_stage_and_allows_stage_transi
         recent_alert_titles=[strike_preview],
     )
     assert [a.url for a in to_send_s] == [strike_start.url]
+
+
+def test_산업현장_노동자_사망사고_교차조건_속보_감지_및_비산재_제외():
+    """중대재해 고정 표현이 없어도 산업현장+사망·중상 제목이면 속보로 감지하고 비산재·해외·사설은 제외한다."""
+    settings = load_keywords()
+    cross_rules = settings.get("urgent_cross_rules", [])
+    assert cross_rules
+
+    kwargs = dict(
+        urgent_keywords=settings["urgent_keywords"],
+        exclude_phrases=settings["urgent_exclude_phrases"],
+        exclude_title_keywords=settings["urgent_exclude_title_keywords"],
+        soft_exclude_title_keywords=settings["urgent_soft_exclude_title_keywords"],
+        confirmed_event_keywords=settings["urgent_confirmed_event_keywords"],
+        urgent_cross_rules=cross_rules,
+    )
+
+    # 통과 사례 (12/16~12/17 실제 누락 사례)
+    pass_titles = [
+        "밀양 건설현장 벌목작업 중 나무에 깔린 40대 작업자 숨져",
+        "밀양 창고 신축 현장서 벌목하던 40대 노동자 나무에 맞아 숨져(종합) - 연합뉴스",
+        "HD현대삼호 하청노동자 사망, 질식사 우선 고려",
+    ]
+    for idx, title in enumerate(pass_titles):
+        art = Article(
+            title=title,
+            url=f"https://example.com/industrial-pass-{idx}",
+            source="연합뉴스",
+            summary="현장 사고 경위를 조사하고 있다.",
+            importance=4,
+        )
+        assert matches_urgent_keywords(art, **kwargs) is True, title
+        assert is_urgent_article(art, **kwargs) is True, title
+
+    # 제외 사례 (해수욕장 익사, 해외/군사, 사설, 교통사고 오탐 방지)
+    exclude_titles = [
+        "[사건] 거제 함목해수욕장 인근서 물에 빠진 60대 남성 숨져",
+        "이스라엘군 포탄에 시리아 유엔시설 피격···네팔 평화유지군 2명 사망",
+        "[사설] 건설현장 노동자 사망 막으려면",
+        "밀양 공장 인근 도로 교통사고로 40대 노동자 숨져",
+        "우크라이나 발전소 포격으로 작업자 2명 사망",
+    ]
+    for idx, title in enumerate(exclude_titles):
+        art = Article(
+            title=title,
+            url=f"https://example.com/industrial-exclude-{idx}",
+            source="연합뉴스",
+            summary="",
+            importance=5,
+        )
+        assert matches_urgent_keywords(art, **kwargs) is False, title
+        assert is_urgent_article(art, **kwargs) is False, title
+
+
+@pytest.mark.asyncio
+async def test_run_alert_pipeline이_산업현장_사망_교차조건_속보를_발송한다(monkeypatch, tmp_path):
+    """run_alert_pipeline이 keywords.yaml의 urgent_cross_rules로 산업현장 사망 속보를 선필터·발송한다."""
+    real_settings = load_keywords()
+    sent_batches: list[list[Article]] = []
+
+    accident = Article(
+        title="밀양 창고 신축 현장서 벌목하던 40대 노동자 나무에 맞아 숨져(종합) - 연합뉴스",
+        url="https://example.com/miryang-worker-death",
+        source="구글알리미-경남노동",
+        summary="경남 밀양 창고 신축 현장에서 벌목 작업을 하던 노동자가 숨졌다.",
+        importance=4,
+        classified_ok=True,
+    )
+    non_accident = Article(
+        title="[사건] 거제 함목해수욕장 인근서 물에 빠진 60대 남성 숨져",
+        url="https://example.com/geoje-drowning",
+        source="경남도민일보",
+        summary="해수욕장 인근 해상 사고",
+        importance=5,
+        classified_ok=True,
+    )
+
+    storage = _patch_pipeline(monkeypatch, tmp_path, [accident, non_accident], _send_true)
+    monkeypatch.setattr(main_module, "load_keywords", lambda: real_settings)
+
+    def capture_format(arts):
+        sent_batches.append(list(arts))
+        return "alert"
+
+    monkeypatch.setattr(main_module, "format_alert_message", capture_format)
+
+    await run_alert_pipeline()
+
+    assert len(sent_batches) == 1
+    assert [a.url for a in sent_batches[0]] == [accident.url]
+    assert accident.url_hash in storage.get_seen_hashes()
+    assert non_accident.url_hash not in storage.get_seen_hashes()
+    assert non_accident.url_hash in storage.get_alert_seen_hashes()

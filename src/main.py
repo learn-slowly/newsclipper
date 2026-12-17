@@ -314,6 +314,33 @@ def calculate_cost(
     )
 
 
+def _matches_urgent_cross_rules(
+    title: str,
+    cross_rules: list[dict] | None,
+) -> bool:
+    """기사 제목이 산업현장 노동자 사망·중상 등 속보 교차 조건에 맞는지 검사한다.
+
+    각 규칙의 subjects(대상/현장 단어) 중 하나 이상과 incidents(사망/중상 단어) 중
+    하나 이상이 제목에 함께 나오면 True. 단, exclude_keywords(교통사고·익사·자살·범죄·
+    군사/해외 등 비산재 오탐 단어)가 제목에 있으면 해당 규칙에서 제외한다.
+    """
+    if not title or not cross_rules:
+        return False
+    for rule in cross_rules:
+        if not isinstance(rule, dict):
+            continue
+        subjects = [kw for kw in rule.get("subjects", []) if kw]
+        incidents = [kw for kw in rule.get("incidents", []) if kw]
+        if not subjects or not incidents:
+            continue
+        excludes = [kw for kw in rule.get("exclude_keywords", []) if kw]
+        if excludes and any(kw in title for kw in excludes):
+            continue
+        if any(kw in title for kw in subjects) and any(kw in title for kw in incidents):
+            return True
+    return False
+
+
 def matches_urgent_keywords(
     article: Article,
     urgent_keywords: list[str],
@@ -321,6 +348,7 @@ def matches_urgent_keywords(
     exclude_title_keywords: list[str] | None = None,
     soft_exclude_title_keywords: list[str] | None = None,
     confirmed_event_keywords: list[str] | None = None,
+    urgent_cross_rules: list[dict] | None = None,
 ) -> bool:
     """중요도 점수와 무관하게 기사가 속보 텍스트 조건을 만족하는지 검사한다.
 
@@ -329,9 +357,10 @@ def matches_urgent_keywords(
       단, 제목에 실제 긴급 사건 발생 표현(confirmed_event_keywords: 총파업 돌입, 산재 사망,
       구속영장 청구/발부, 탄핵안 발의/가결 등 — '발의 예정' 등 예정 표현 제외)이 함께 있으면 예외로 허용한다.
     - 제목+요약에서 예방·교육 복합 표현(exclude_phrases)을 먼저 걷어낸 뒤
-      속보 긴급 키워드(urgent_keywords)가 남아 있어야 후보로 인정한다.
+      속보 긴급 키워드(urgent_keywords)가 남아 있거나,
+      제목이 속보 교차 조건(urgent_cross_rules)을 만족하면 후보로 인정한다.
     """
-    if not urgent_keywords:
+    if not urgent_keywords and not urgent_cross_rules:
         return False
     title = article.title or ""
     if exclude_title_keywords and any(kw in title for kw in exclude_title_keywords):
@@ -346,12 +375,15 @@ def matches_urgent_keywords(
         )
         if not has_confirmed_event:
             return False
-    text = f"{title} {article.summary}"
-    if exclude_phrases:
-        for phrase in exclude_phrases:
-            if phrase:
-                text = text.replace(phrase, " ")
-    return any(kw in text for kw in urgent_keywords)
+    if urgent_keywords:
+        text = f"{title} {article.summary}"
+        if exclude_phrases:
+            for phrase in exclude_phrases:
+                if phrase:
+                    text = text.replace(phrase, " ")
+        if any(kw in text for kw in urgent_keywords):
+            return True
+    return _matches_urgent_cross_rules(title, urgent_cross_rules)
 
 
 def is_urgent_article(
@@ -361,6 +393,7 @@ def is_urgent_article(
     exclude_title_keywords: list[str] | None = None,
     soft_exclude_title_keywords: list[str] | None = None,
     confirmed_event_keywords: list[str] | None = None,
+    urgent_cross_rules: list[dict] | None = None,
     *,
     check_importance: bool = True,
 ) -> bool:
@@ -378,6 +411,7 @@ def is_urgent_article(
         exclude_title_keywords=exclude_title_keywords,
         soft_exclude_title_keywords=soft_exclude_title_keywords,
         confirmed_event_keywords=confirmed_event_keywords,
+        urgent_cross_rules=urgent_cross_rules,
     )
 
 
@@ -840,6 +874,7 @@ async def run_alert_pipeline():
         # 속보 텍스트 선필터링 — AI 분류 전에 속보 키워드 조건을 만족하는 후보만 추려 비용을 아낀다.
         # 비후보 기사는 AI 분류 없이 alert_seen에만 기록하고(seen에는 넣지 않아 정기 브리핑에 영향 없음) 건너뛴다.
         urgent_keywords = settings.get("urgent_keywords", [])
+        urgent_cross_rules = settings.get("urgent_cross_rules", [])
         urgent_exclude_phrases = settings.get("urgent_exclude_phrases", [])
         urgent_exclude_title_keywords = settings.get("urgent_exclude_title_keywords", [])
         urgent_soft_exclude_title_keywords = settings.get("urgent_soft_exclude_title_keywords", [])
@@ -856,6 +891,7 @@ async def run_alert_pipeline():
                 exclude_title_keywords=urgent_exclude_title_keywords,
                 soft_exclude_title_keywords=urgent_soft_exclude_title_keywords,
                 confirmed_event_keywords=urgent_confirmed_event_keywords,
+                urgent_cross_rules=urgent_cross_rules,
             ):
                 keyword_candidates.append(article)
             else:
@@ -892,6 +928,7 @@ async def run_alert_pipeline():
                 exclude_title_keywords=urgent_exclude_title_keywords,
                 soft_exclude_title_keywords=urgent_soft_exclude_title_keywords,
                 confirmed_event_keywords=urgent_confirmed_event_keywords,
+                urgent_cross_rules=urgent_cross_rules,
             )
         ]
         for article in non_urgent:
@@ -909,6 +946,7 @@ async def run_alert_pipeline():
                 exclude_title_keywords=urgent_exclude_title_keywords,
                 soft_exclude_title_keywords=urgent_soft_exclude_title_keywords,
                 confirmed_event_keywords=urgent_confirmed_event_keywords,
+                urgent_cross_rules=urgent_cross_rules,
             )
         ]
         if not urgent_candidates:
