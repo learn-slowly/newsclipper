@@ -12,6 +12,7 @@ from html.parser import HTMLParser
 import json
 import re
 from typing import Optional
+from urllib.parse import urlparse
 
 import httpx
 
@@ -26,6 +27,7 @@ from src.collect import (
 
 # ── 직접 읽기 설정 ─────────────────────────────────
 DIRECT_FETCH_TIMEOUT = 15
+DIRECT_RETRY_TIMEOUT = 8          # 403·일시 연결 오류 시 브라우저 헤더·HTTP/1.1 1회 재시도 짧은 타임아웃
 DIRECT_ERROR_SNIPPET_LENGTH = 120
 
 # 브라우저처럼 보이는 기본 요청 헤더 (한국어 응답 우선)
@@ -512,6 +514,49 @@ def _get_direct_response(
         raise
 
 
+def build_browser_retry_headers(url: str) -> dict[str, str]:
+    """직접 읽기 403·일시 연결 오류 재시도용 일반 브라우저 헤더를 구성한다."""
+    parsed = urlparse(url or "")
+    referer = (
+        f"{parsed.scheme}://{parsed.netloc}/"
+        if parsed.scheme and parsed.netloc
+        else "https://www.google.com/"
+    )
+    return {
+        "User-Agent": DIRECT_BROWSER_UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Referer": referer,
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+        "Upgrade-Insecure-Requests": "1",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "same-origin",
+        "Sec-Fetch-User": "?1",
+    }
+
+
+def _extract_body_from_response(response: httpx.Response) -> tuple[str, str, str]:
+    """HTTP 응답의 상태·Content-Type을 확인하고 HTML에서 본문을 추출한다."""
+    if not response.is_success:
+        detail = f"HTTP {response.status_code}"
+        snippet = _short_direct_error(
+            decode_html_bytes(response.content, response.headers.get("content-type", ""))
+        )
+        reason = f"{detail} {snippet}".strip()
+        return "", "error", reason
+
+    content_type = (response.headers.get("content-type") or "").lower()
+    if content_type and not any(ct in content_type for ct in ALLOWED_CONTENT_TYPES):
+        short_ct = content_type.split(";")[0].strip()
+        return "", "error", f"HTML 아님({short_ct})"
+
+    html_text = decode_html_bytes(response.content, content_type)
+    body = extract_body_from_html(html_text)
+    return body, "ok", ""
+
+
 def fetch_body_directly(
     url: str,
     client: httpx.Client,
@@ -542,19 +587,71 @@ def fetch_body_directly(
     except Exception as e:
         return "", "error", f"알 수 없는 오류({type(e).__name__})"
 
-    if not response.is_success:
-        detail = f"HTTP {response.status_code}"
-        snippet = _short_direct_error(
-            decode_html_bytes(response.content, response.headers.get("content-type", ""))
-        )
-        reason = f"{detail} {snippet}".strip()
-        return "", "error", reason
+    return _extract_body_from_response(response)
 
-    content_type = (response.headers.get("content-type") or "").lower()
-    if content_type and not any(ct in content_type for ct in ALLOWED_CONTENT_TYPES):
-        short_ct = content_type.split(";")[0].strip()
-        return "", "error", f"HTML 아님({short_ct})"
 
-    html_text = decode_html_bytes(response.content, content_type)
-    body = extract_body_from_html(html_text)
-    return body, "ok", ""
+def fetch_body_directly_with_browser_headers(
+    url: str,
+    client: Optional[httpx.Client] = None,
+    *,
+    legacy_ssl: bool = False,
+    timeout: float = DIRECT_RETRY_TIMEOUT,
+) -> tuple[str, str, str]:
+    """일반 브라우저 헤더와 HTTP/1.1 설정으로 기사 URL에 1회 직접 읽기 재시도를 수행한다.
+
+    기존 직접 읽기가 HTTP 403 또는 일시 연결 오류(RemoteProtocolError 등)로 실패하고
+    Jina 보조까지 차단된 경우, 짧은 타임아웃(기본 8초)으로 새 HTTP/1.1 요청을 1회만 시도한다.
+    테스트에서 MockTransport 클라이언트가 전달되면 외부 네트워크 없이 해당 transport를 재사용한다.
+    """
+    headers = build_browser_retry_headers(url)
+    mock_transport = (
+        getattr(client, "_transport", None)
+        if client is not None and isinstance(getattr(client, "_transport", None), httpx.MockTransport)
+        else None
+    )
+
+    try:
+        if mock_transport is not None:
+            with httpx.Client(
+                transport=mock_transport,
+                http2=False,
+                follow_redirects=True,
+            ) as retry_client:
+                response = retry_client.get(url, headers=headers, timeout=timeout)
+        else:
+            verify = _legacy_ssl_context() if legacy_ssl else True
+            try:
+                with httpx.Client(
+                    http2=False,
+                    follow_redirects=True,
+                    verify=verify,
+                ) as retry_client:
+                    response = retry_client.get(url, headers=headers, timeout=timeout)
+            except httpx.ConnectError as e:
+                msg = str(e)
+                if not legacy_ssl and "DH_KEY_TOO_SMALL" in msg:
+                    with httpx.Client(
+                        http2=False,
+                        follow_redirects=True,
+                        verify=_legacy_ssl_context(),
+                    ) as retry_client:
+                        response = retry_client.get(url, headers=headers, timeout=timeout)
+                else:
+                    cert_file = _extra_cert_file_for(url)
+                    if cert_file and "CERTIFICATE_VERIFY_FAILED" in msg:
+                        with httpx.Client(
+                            http2=False,
+                            follow_redirects=True,
+                            verify=_ssl_context_with_intermediate(cert_file),
+                        ) as retry_client:
+                            response = retry_client.get(url, headers=headers, timeout=timeout)
+                    else:
+                        raise
+    except httpx.TimeoutException:
+        return "", "error", f"시간초과({timeout}초)"
+    except httpx.HTTPError as e:
+        return "", "error", f"연결 오류({type(e).__name__})"
+    except Exception as e:
+        return "", "error", f"알 수 없는 오류({type(e).__name__})"
+
+    return _extract_body_from_response(response)

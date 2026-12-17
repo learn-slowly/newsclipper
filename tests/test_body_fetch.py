@@ -361,8 +361,10 @@ def test_Jina_보조에서_401이_연속되면_남은_기사는_Jina_보조를_�
         logger.remove(sink_id)
 
     # 직접 읽기 실패 5건 중 앞 3건만 Jina를 시도하고, 3회 연속 401 감지 후 4·5번은 Jina 생략
+    # 403 + Jina 차단(또는 차단 전환 후)인 5건은 각각 브라우저 헤더 1회 재시도만 수행한다 (10 + 5 = 15)
     assert len(jina_calls) == JINA_BLOCK_CIRCUIT_THRESHOLD
-    assert len(direct_calls) == 10
+    assert len(set(direct_calls)) == 10
+    assert len(direct_calls) == 15
     assert stats.circuit_opened is True
     assert stats.attempted == 10
     assert stats.succeeded == 5
@@ -784,3 +786,120 @@ def test_도메인_타임아웃_연속이_끊기면_초기화되고_Jina_차단�
     assert stats_2.succeeded == 1
     assert stats_2.failed == 5
     assert stats_2.reasons[scrape.DIRECT_TIMEOUT_SKIP_REASON] == 2
+
+
+# ── 연합뉴스 모바일/AMP 정규화 & 403/연결오류 + Jina 차단 시 1회 브라우저 헤더 재시도 ──
+
+def test_연합뉴스_AMP_및_모바일_주소를_일반_웹주소로_정규화해_본문을_읽는다(monkeypatch):
+    """연합뉴스 /amp/view/ 및 m.yna.co.kr/view/ 주소는 /view/로 변환해 본문을 읽고 원본 article.url·해시는 보존한다."""
+    monkeypatch.setattr(scrape, "JINA_RATE_LIMIT_SLEEP", 0)
+    monkeypatch.setattr(scrape, "DIRECT_FETCH_SLEEP", 0)
+
+    from src.scrape import normalize_article_fetch_url
+
+    assert (
+        normalize_article_fetch_url("https://www.yna.co.kr/amp/view/AKR20261216089100051")
+        == "https://www.yna.co.kr/view/AKR20261216089100051"
+    )
+    assert (
+        normalize_article_fetch_url("https://m.yna.co.kr/view/AKR20261216089100051?site=topnews")
+        == "https://www.yna.co.kr/view/AKR20261216089100051?site=topnews"
+    )
+    assert (
+        normalize_article_fetch_url("https://m.yna.co.kr/amp/view/AKR20261216089100051")
+        == "https://www.yna.co.kr/view/AKR20261216089100051"
+    )
+    assert (
+        normalize_article_fetch_url("https://www.idomin.com/news/articleView.html?idxno=123")
+        == "https://www.idomin.com/news/articleView.html?idxno=123"
+    )
+
+    requested_urls: list[str] = []
+    ok_html = _html_page(f"<div class='article_body'><p>{SYNTHETIC_PARAGRAPH}</p></div>")
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(req.url))
+        if "/amp/" in str(req.url):
+            raise httpx.RemoteProtocolError("amp disconnected", request=req)
+        return httpx.Response(200, text=ok_html, headers={"content-type": "text/html; charset=utf-8"})
+
+    amp_url = "https://www.yna.co.kr/amp/view/AKR20261216089100051"
+    art = Article(
+        title="밀양 창고 신축 현장서 벌목하던 40대 노동자 숨져 - 연합뉴스",
+        url=amp_url,
+        source="구글알리미-경남노동",
+        summary="",
+    )
+    original_hash = art.url_hash
+
+    stats = enrich_articles_with_body([art], _client(handler))
+
+    assert requested_urls == ["https://www.yna.co.kr/view/AKR20261216089100051"]
+    assert art.url == amp_url
+    assert art.url_hash == original_hash
+    assert stats.succeeded == 1
+    assert stats.direct_succeeded == 1
+    assert stats.failed == 0
+    assert "합성 테스트 문장입니다." in art.summary
+
+
+def test_직접읽기_403과_Jina_401시_브라우저헤더_1회_재시도로_성공과_실패를_처리한다(monkeypatch):
+    """직접 읽기 403 + Jina 401(및 연결오류 + Jina 422)에서 브라우저 헤더·HTTP/1.1 재시도 1회가 정확히 동작한다."""
+    monkeypatch.setattr(scrape, "JINA_RATE_LIMIT_SLEEP", 0)
+    monkeypatch.setattr(scrape, "DIRECT_FETCH_SLEEP", 0)
+
+    ok_html = _html_page(f"<div class='article_body'><p>{SYNTHETIC_PARAGRAPH}</p></div>")
+    seen_requests: list[tuple[str, dict]] = []
+
+    # 1. 성공 사례: 1차 직접 403 → Jina 401 → Referer 포함된 브라우저 헤더 재시도 1회 성공
+    def handler_retry_success(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        headers = {k.lower(): v for k, v in req.headers.items()}
+        seen_requests.append((url, headers))
+        if url.startswith(JINA_BASE_URL):
+            return httpx.Response(401, text="Unauthorized")
+        if "referer" in headers:
+            return httpx.Response(200, text=ok_html, headers={"content-type": "text/html; charset=utf-8"})
+        return httpx.Response(403, text="Forbidden")
+
+    art_ok = _article("현대건강신문", 1, domain="www.hnews.kr")
+    stats_ok = enrich_articles_with_body([art_ok], _client(handler_retry_success))
+
+    assert len(seen_requests) == 3
+    assert seen_requests[0][0] == art_ok.url
+    assert seen_requests[1][0].startswith(JINA_BASE_URL)
+    assert seen_requests[2][0] == art_ok.url
+    retry_headers = seen_requests[2][1]
+    assert retry_headers["referer"] == "https://www.hnews.kr/"
+    assert "ko-kr" in retry_headers["accept-language"].lower()
+    assert "text/html" in retry_headers["accept"].lower()
+    assert stats_ok.attempted == 1
+    assert stats_ok.succeeded == 1
+    assert stats_ok.failed == 0
+    assert stats_ok.direct_succeeded == 1
+    assert stats_ok.direct_failed == 0
+    assert stats_ok.jina_failed == 1
+    assert "합성 테스트 문장입니다." in art_ok.summary
+
+    # 2. 실패 사례: 1차 RemoteProtocolError → Jina 422 → 브라우저 헤더 재시도 1회도 403 실패 → 최종 1건 실패(총 3회 요청 제한)
+    fail_requests: list[str] = []
+
+    def handler_retry_fail(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        fail_requests.append(url)
+        if url.startswith(JINA_BASE_URL):
+            return httpx.Response(422, text="Unprocessable Entity")
+        if "referer" in {k.lower() for k in req.headers}:
+            return httpx.Response(403, text="still forbidden")
+        raise httpx.RemoteProtocolError("server closed connection", request=req)
+
+    art_fail = _article("현대건강신문", 2, domain="www.hnews.kr")
+    stats_fail = enrich_articles_with_body([art_fail], _client(handler_retry_fail))
+
+    assert len(fail_requests) == 3
+    assert stats_fail.attempted == 1
+    assert stats_fail.succeeded == 0
+    assert stats_fail.failed == 1
+    assert stats_fail.direct_failed == 1
+    assert stats_fail.jina_failed == 1
+    assert art_fail.summary == ""

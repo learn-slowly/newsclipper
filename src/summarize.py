@@ -5,6 +5,7 @@
 """
 
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
@@ -27,6 +28,37 @@ except ZoneInfoNotFoundError:
 # ── 본문 미확인 시 사용자 친화 메시지 ─────────────────
 LOW_CONTENT_SUMMARY = "본문을 가져오지 못했습니다. 원문을 직접 확인해 주세요."
 VIDEO_CONTENT_SUMMARY = "🎬 영상 보도입니다. 원문 링크에서 영상을 확인해 주세요."
+PARTIAL_PREVIEW_SUFFIX = "(원문 일부만 확인됨 — 원문 확인 필요)"
+PREVIEW_FALLBACK_MIN_LENGTH = 25   # 실질적인 미리보기 문장으로 인정할 최소 글자 수
+PREVIEW_FALLBACK_MAX_LENGTH = 150  # 저작권 준수를 위한 미리보기 안내 전체 최대 글자 수
+
+_PREVIEW_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_PREVIEW_URL_RE = re.compile(r"(?:https?://\S+|www\.\S+)", re.IGNORECASE)
+_PREVIEW_BOILERPLATE_PHRASES: tuple[str, ...] = (
+    "본문을 가져오지 못했습니다",
+    "원문을 직접 확인해 주세요",
+    "영상 보도입니다",
+    "구독과 좋아요",
+    "좋아요와 구독",
+    "알림 설정",
+    "채널을 구독",
+    "유튜브 채널",
+    "구독하기",
+    "무단전재 및 재배포 금지",
+    "무단 전재 및 재배포 금지",
+    "로그인 후 이용",
+    "유료 회원 전용",
+    "기사가 존재하지 않",
+    "페이지를 찾을 수 없",
+    "접근이 차단",
+    "접근이 거부",
+    "보안 확인",
+    "로봇이 아닙니다",
+    "cloudflare",
+    "access denied",
+    "just a moment",
+    "enable javascript",
+)
 
 # 말줄임표('...', '…')로 끝나는 짧은 잘린 미리보기(구글알리미 등 원문 보완 실패 상태) 판별 기준 길이
 TRUNCATED_PREVIEW_MAX_LENGTH = 120
@@ -105,6 +137,50 @@ def _is_truncated_preview(content: str) -> bool:
     )
 
 
+def _trim_preview_text(text: str, max_length: int) -> str:
+    """미리보기 문장을 max_length 이내로 자연스럽게 줄인다."""
+    if len(text) <= max_length:
+        return text
+    cutoff = max(1, max_length - 1)
+    head = text[:cutoff].rstrip()
+    # 공백 경계가 충분히 뒤쪽에 있으면 어절 중간 절단을 피한다
+    last_space = head.rfind(" ")
+    if last_space >= int(cutoff * 0.7):
+        head = head[:last_space].rstrip()
+    return f"{head}…"
+
+
+def _build_low_content_summary(raw_summary: str, title: str = "") -> str:
+    """본문 미확보 기사에서 실질적인 짧은 미리보기가 남아 있으면 안내 문구와 함께 반환한다.
+
+    - 25자 이상의 실질적인 기사 미리보기 문장이 남아 있으면
+      `"{정리된 미리보기 문장} (원문 일부만 확인됨 — 원문 확인 필요)"` 형태로 반환한다.
+    - 저작권 준수를 위해 전체 반환 길이는 PREVIEW_FALLBACK_MAX_LENGTH(150자) 이내로 제한한다.
+    - 빈 요약·25자 미만·URL 조각·안내문·유튜브 구독 문구·제목 단순 반복이면
+      기존 LOW_CONTENT_SUMMARY 문구를 그대로 유지한다.
+    """
+    cleaned = _PREVIEW_HTML_TAG_RE.sub(" ", raw_summary or "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return LOW_CONTENT_SUMMARY
+
+    if title and cleaned == re.sub(r"\s+", " ", title).strip():
+        return LOW_CONTENT_SUMMARY
+
+    lowered = cleaned.lower()
+    if any(phrase in lowered for phrase in _PREVIEW_BOILERPLATE_PHRASES):
+        return LOW_CONTENT_SUMMARY
+
+    # URL 조각을 걷어낸 뒤에도 실질적인 문장이 최소 길이 이상 남아야 한다
+    without_urls = re.sub(r"\s+", " ", _PREVIEW_URL_RE.sub(" ", cleaned)).strip()
+    if len(without_urls) < PREVIEW_FALLBACK_MIN_LENGTH:
+        return LOW_CONTENT_SUMMARY
+
+    max_preview_len = PREVIEW_FALLBACK_MAX_LENGTH - len(PARTIAL_PREVIEW_SUFFIX) - 1
+    preview = _trim_preview_text(without_urls, max_preview_len)
+    return f"{preview} {PARTIAL_PREVIEW_SUFFIX}"
+
+
 def summarize_article(
     article: Article,
     client: anthropic.Anthropic,
@@ -128,14 +204,19 @@ def summarize_article(
     # 본문이 없으면 RSS 요약문을 사용
     content = article.summary or article.title
 
-    # 본문이 너무 짧거나(80자 미만), 120자 미만 잘린 미리보기 조각('...', '…')이면
-    # 환각 방지 및 비용 절감을 위해 Sonnet 호출을 스킵한다.
+    # 본문이 너무 짧거나(80자 미만), 120자 미만 잘린 미리보기 조각('...', '…')이거나,
+    # 앞선 단계에서 low_content로 판정된 경우 환각 방지 및 비용 절감을 위해 Sonnet 호출을 스킵한다.
+    is_low_content_flag = bool(getattr(article, "low_content", False))
     is_too_short = len(content) < MIN_CONTENT_LENGTH
     is_truncated = not is_too_short and _is_truncated_preview(content)
-    if is_too_short or is_truncated:
+    if is_low_content_flag or is_too_short or is_truncated:
         article.low_content = True
         is_video = is_video_url(article.url)
-        fallback_summary = VIDEO_CONTENT_SUMMARY if is_video else LOW_CONTENT_SUMMARY
+        fallback_summary = (
+            VIDEO_CONTENT_SUMMARY
+            if is_video
+            else _build_low_content_summary(article.summary, article.title)
+        )
         reason_label = (
             "영상 보도(본문 없음)"
             if is_video

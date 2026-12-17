@@ -15,14 +15,14 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlsplit, urlunsplit
 
 import httpx
 import yaml
 from loguru import logger
 
 from src import MIN_CONTENT_LENGTH
-from src.body_fetch import fetch_body_directly
+from src.body_fetch import fetch_body_directly, fetch_body_directly_with_browser_headers
 from src.collect import (
     Article,
     _legacy_ssl_context,
@@ -36,12 +36,20 @@ from src.collect import (
 # ── 설정 ─────────────────────────────────────
 SCRAPE_CONFIG_PATH = Path(__file__).parent.parent / "config" / "scrape.yaml"
 
-# 브라우저처럼 보이는 User-Agent (봇 차단 우회)
+# 브라우저처럼 보이는 User-Agent 및 기본 요청 헤더 (봇 차단·지자체 포털 연결 안정화)
 BROWSER_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/125.0.0.0 Safari/537.36"
 )
+SCRAPE_BROWSER_HEADERS = {
+    "User-Agent": BROWSER_UA,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+}
+
+# 연합뉴스 모바일/AMP 기사 주소를 일반 데스크톱 기사 주소로 정규화할 호스트 목록
+YNA_HOSTS = frozenset({"www.yna.co.kr", "m.yna.co.kr", "yna.co.kr"})
 
 # HTML 태그 제거용
 TAG_RE = re.compile(r"<[^>]+>")
@@ -208,6 +216,8 @@ JINA_MIN_PLAIN_LINE_CHARS = 20   # 문장 종결 부호가 없는 짧은 줄을 
 
 # Jina IP 차단·요청 한도 감지 시 해당 실행 동안 Jina 보조 호출을 중단 (시간 낭비 방지)
 JINA_BLOCK_STATUS_CODES = {401, 402, 429, 451}
+# Jina가 차단·오류(401/402/403/422/429/451 등)로 실패했을 때 브라우저 헤더 직접 재시도를 허용할 상태 코드
+JINA_RETRY_TRIGGER_STATUS_CODES = JINA_BLOCK_STATUS_CODES | {403, 422}
 JINA_BLOCK_CIRCUIT_THRESHOLD = 3  # 차단 응답이 이 횟수 연속 나오면 남은 기사에서 Jina 보조 생략
 JINA_ERROR_CIRCUIT_THRESHOLD = 5  # 그 외 Jina 오류(403·5xx·시간초과 등)가 이 횟수 연속이면 생략
 # 같은 도메인에서 직접 읽기 시간초과가 이 횟수 연속 발생하면 남은 같은 도메인 기사는 직접 읽기를 건너뛰고 Jina 보조로 넘긴다
@@ -974,7 +984,11 @@ def _fetch_list_via_jina(
         return [], "error"
 
     if not response.is_success:
-        status = "blocked" if response.status_code in JINA_BLOCK_STATUS_CODES else "error"
+        status = (
+            "blocked"
+            if response.status_code in JINA_BLOCK_STATUS_CODES
+            else f"HTTP {response.status_code}"
+        )
         logger.warning(
             f"[{name}] Jina 목록 보조 수집 실패 (HTTP {response.status_code})"
         )
@@ -982,6 +996,22 @@ def _fetch_list_via_jina(
 
     raw_articles = _extract_links_from_jina_markdown(response.text, source_config)
     return raw_articles, "ok"
+
+
+def _build_scrape_request_headers(url: str, attempt: int) -> dict[str, str]:
+    """스크래핑 목록 직접 접속용 브라우저 헤더를 구성한다.
+
+    재시도(attempt > 1)에서는 Referer·Cache-Control·Connection: close를 추가해
+    창원시청 등 지자체 서버의 연결 끊김·지연 가능성을 낮춘다.
+    """
+    headers = dict(SCRAPE_BROWSER_HEADERS)
+    if attempt > 1:
+        parsed = urlparse(url or "")
+        if parsed.scheme and parsed.netloc:
+            headers["Referer"] = f"{parsed.scheme}://{parsed.netloc}/"
+        headers["Cache-Control"] = "no-cache"
+        headers["Connection"] = "close"
+    return headers
 
 
 def _build_scraped_articles(raw_articles: list[dict], name: str) -> list[Article]:
@@ -1028,6 +1058,7 @@ def scrape_source(
     # 타임아웃은 일시적일 수 있으므로 짧은 백오프 후 SCRAPE_MAX_ATTEMPTS회까지 재시도한다.
     # HTTP 오류·파싱 오류 등은 재시도해도 같으므로 즉시 중단한다.
     for attempt in range(1, SCRAPE_MAX_ATTEMPTS + 1):
+        req_headers = _build_scrape_request_headers(url, attempt)
         try:
             if legacy_ssl:
                 # 공용 client는 기본 SSL이라 거부당하므로 전용 컨텍스트로 직접 요청
@@ -1035,17 +1066,17 @@ def scrape_source(
                     url,
                     timeout=timeout,
                     follow_redirects=True,
-                    headers={"User-Agent": BROWSER_UA},
+                    headers=req_headers,
                     verify=_legacy_ssl_context(),
                 )
             elif client:
-                response = client.get(url, timeout=timeout)
+                response = client.get(url, timeout=timeout, headers=req_headers)
             else:
                 response = httpx.get(
                     url,
                     timeout=timeout,
                     follow_redirects=True,
-                    headers={"User-Agent": BROWSER_UA},
+                    headers=req_headers,
                 )
 
             response.raise_for_status()
@@ -1078,7 +1109,7 @@ def scrape_source(
                 f"[{name}] 타임아웃 {SCRAPE_MAX_ATTEMPTS}회 ({timeout}초) — "
                 "Jina 목록 보조 경로 1회 시도"
             )
-            fallback_raw, _status = _fetch_list_via_jina(source_config, client)
+            fallback_raw, jina_status = _fetch_list_via_jina(source_config, client)
             fallback_articles = _build_scraped_articles(fallback_raw, name)
             if fallback_articles:
                 logger.info(
@@ -1086,9 +1117,20 @@ def scrape_source(
                 )
                 return fallback_articles
 
-            logger.warning(
-                f"[{name}] 스크래핑 실패: 타임아웃 {SCRAPE_MAX_ATTEMPTS}회 ({timeout}초) 및 Jina 보조 0건"
-            )
+            if jina_status == "blocked":
+                logger.warning(
+                    f"[{name}] 스크래핑 실패: 타임아웃 {SCRAPE_MAX_ATTEMPTS}회 ({timeout}초), "
+                    "Jina 목록 보조 차단됨 — 추가 재시도 없이 건너뜁니다"
+                )
+            elif jina_status != "ok":
+                logger.warning(
+                    f"[{name}] 스크래핑 실패: 타임아웃 {SCRAPE_MAX_ATTEMPTS}회 ({timeout}초), "
+                    f"Jina 목록 보조 실패({jina_status}) — 건너뜁니다"
+                )
+            else:
+                logger.warning(
+                    f"[{name}] 스크래핑 실패: 타임아웃 {SCRAPE_MAX_ATTEMPTS}회 ({timeout}초) 및 Jina 보조 0건"
+                )
             return []
         except httpx.HTTPStatusError as e:
             logger.warning(f"[{name}] HTTP 오류 {e.response.status_code}: {url}")
@@ -1307,6 +1349,62 @@ def _is_timeout_reason(reason: str) -> bool:
     return (reason or "").startswith("시간초과")
 
 
+def normalize_article_fetch_url(url: str) -> str:
+    """본문 읽기 전 연합뉴스 모바일/AMP 주소를 일반 웹 기사 주소로 정규화한다.
+
+    예:
+    - https://www.yna.co.kr/amp/view/AKR... → https://www.yna.co.kr/view/AKR...
+    - https://m.yna.co.kr/view/AKR... → https://www.yna.co.kr/view/AKR...
+    - https://m.yna.co.kr/amp/view/AKR... → https://www.yna.co.kr/view/AKR...
+    기사 원본 article.url·url_hash는 건드리지 않고 본문 요청용 주소만 안전하게 변환한다.
+    """
+    raw = (url or "").strip()
+    if not raw:
+        return raw
+
+    parts = urlsplit(raw)
+    host = (parts.hostname or "").lower()
+    if host not in YNA_HOSTS:
+        return raw
+
+    path = parts.path or ""
+    new_path = path
+    if path.startswith("/amp/view/"):
+        new_path = "/view/" + path[len("/amp/view/"):]
+    elif host != "m.yna.co.kr" or not path.startswith("/view/"):
+        return raw
+
+    new_scheme = parts.scheme or "https"
+    new_netloc = "www.yna.co.kr"
+    if parts.port:
+        new_netloc = f"{new_netloc}:{parts.port}"
+    return urlunsplit((new_scheme, new_netloc, new_path, parts.query, parts.fragment))
+
+
+def _is_retryable_direct_failure(reason: str) -> bool:
+    """직접 읽기 실패가 브라우저 헤더·HTTP/1.1 1회 재시도 대상(403·일시 연결 오류)인지 판별한다."""
+    if not reason:
+        return False
+    return reason.startswith("HTTP 403") or reason.startswith("연결 오류(")
+
+
+def _is_jina_unavailable_for_retry(
+    used_jina: bool,
+    jina_reason: str,
+    circuit_open: bool,
+) -> bool:
+    """Jina 보조가 차단(401/402/403/422/429/451)·시간초과·중단 상태인지 판별한다."""
+    if not used_jina:
+        return circuit_open
+    if not jina_reason:
+        return False
+    if jina_reason.startswith("HTTP "):
+        parts = jina_reason.split()
+        if len(parts) >= 2 and parts[1].isdigit():
+            return int(parts[1]) in JINA_RETRY_TRIGGER_STATUS_CODES
+    return jina_reason.startswith(("시간초과", "연결 오류("))
+
+
 def is_non_article_body_url(url: str) -> bool:
     """유튜브·SNS 등 기사 본문 직접 읽기가 적절하지 않은 주소인지 판별한다.
 
@@ -1401,6 +1499,13 @@ def enrich_articles_with_body(
         if is_non_article_body_url(fetch_url):
             logger.debug(f"[본문] 영상·SNS URL 스킵: {title_short}")
             continue
+
+        # 연합뉴스 모바일/AMP 주소는 본문 읽기용으로 일반 웹 기사 주소로 정규화한다
+        # (article.url과 url_hash는 원본 그대로 유지해 중복 체크·링크 보존과 충돌하지 않는다)
+        normalized_fetch_url = normalize_article_fetch_url(fetch_url)
+        if normalized_fetch_url != fetch_url:
+            logger.debug(f"[본문] 연합뉴스 주소 정규화: {fetch_url} → {normalized_fetch_url}")
+            fetch_url = normalized_fetch_url
 
         # 직접읽기·Jina 보완 결과는 최소 min_fetched_length(기본 100자) 이상이어야 성공으로 인정한다.
         # (예: 가야일보 87자처럼 실질적 본문 부족이면 실패로 보고 Jina 보조 읽기를 시도한다.)
@@ -1524,20 +1629,57 @@ def enrich_articles_with_body(
                             "남은 기사는 Jina 보조를 생략하고 직접 읽기만 진행합니다"
                         )
 
+        # 2-b단계: 직접 읽기가 403 또는 일시 연결 오류로 실패했고 Jina 보조까지 차단·실패한 경우
+        # 일반 브라우저 헤더(Referer·Accept-Language·Accept 보강) + HTTP/1.1로 1회만 추가 직접 읽기 재시도
+        retry_fail_reason = ""
+        if (
+            not filled
+            and not direct_skipped_timeout
+            and _is_retryable_direct_failure(direct_fail_reason)
+            and _is_jina_unavailable_for_retry(used_jina, jina_fail_reason, circuit_open)
+        ):
+            is_legacy = article.source in legacy_names
+            retry_body, retry_status, retry_reason = fetch_body_directly_with_browser_headers(
+                fetch_url,
+                client,
+                legacy_ssl=is_legacy,
+            )
+            if retry_status == "ok" and is_security_block_page(retry_body):
+                retry_fail_reason = SECURITY_BLOCK_REASON
+            elif retry_status == "ok" and len(retry_body) >= required_len:
+                stats.succeeded += 1
+                stats.direct_succeeded += 1
+                stats.direct_failed = max(0, stats.direct_failed - 1)
+                article.summary = retry_body[:BODY_TRUNCATE_LENGTH]
+                filled = True
+                if domain:
+                    domain_consecutive_timeouts[domain] = 0
+                logger.info(
+                    f"[직접읽기 재시도] ✓ (브라우저 헤더·HTTP/1.1) {article.source} | "
+                    f"{len(retry_body)}자 → {len(article.summary)}자 저장 | {title_short}"
+                )
+            else:
+                retry_fail_reason = (
+                    retry_reason
+                    if retry_status != "ok"
+                    else f"본문 부족({len(retry_body)}자)"
+                )
+
         # 최종 실패 집계 (직접 읽기·Jina 모두 실패 또는 Jina 보조 중단 상태에서 직접 읽기 실패)
         if not filled:
             stats.failed += 1
             stats.reasons[_reason_key(direct_fail_reason)] += 1
             stats.failed_by_source[article.source] += 1
+            retry_note = f", 재시도: {retry_fail_reason}" if retry_fail_reason else ""
             if used_jina:
                 logger.warning(
                     f"[본문] ✗ 직접읽기·Jina 모두 실패 | {article.source} | {title_short} | "
-                    f"이유: {direct_fail_reason} (Jina: {jina_fail_reason})"
+                    f"이유: {direct_fail_reason} (Jina: {jina_fail_reason}{retry_note})"
                 )
             else:
                 logger.warning(
                     f"[직접읽기] ✗ 실패 | {article.source} | {title_short} | "
-                    f"이유: {direct_fail_reason}"
+                    f"이유: {direct_fail_reason}{retry_note}"
                 )
 
         # 마지막 항목 뒤엔 sleep 안 함 (직접 읽기와 Jina를 모두 생략한 경우에도 대기하지 않음)
@@ -1787,8 +1929,9 @@ def scrape_all(
 
     all_articles = []
     with httpx.Client(
-        headers={"User-Agent": BROWSER_UA},
+        headers=SCRAPE_BROWSER_HEADERS,
         follow_redirects=True,
+        http2=False,
     ) as client:
         for source_config in sources:
             if effective_skip_jina:
