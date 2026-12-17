@@ -12,6 +12,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
+from functools import lru_cache
 import re
 
 from loguru import logger
@@ -19,6 +20,7 @@ from loguru import logger
 from src import MIN_CONTENT_LENGTH
 from src.classify import resolve_justice_party_category
 from src.collect import Article, _is_google_redirect_url, is_google_news_article_url, is_video_url
+from src.keyword_boost import DEFAULT_OPINION_TITLE_PATTERNS, is_opinion_title, load_keywords
 
 
 # 같은 사건으로 묶는 제목 유사도 임계값
@@ -462,6 +464,9 @@ DEFAULT_MIN_PER_SECTION = 3
 # 섹션당 최대 (한 섹션이 브리핑을 독식하지 않게, keywords.yaml의 max_per_section)
 DEFAULT_MAX_PER_SECTION = 10
 
+# 회당 의견 기사(사설·칼럼·기고·포토 등) 최대 건수 기본값 (keywords.yaml의 max_opinion_items)
+DEFAULT_MAX_OPINION_ITEMS = 2
+
 # 시군 섹션 안에서 지역(소제목)마다 최소 보장 / 최대 건수 + 시군 섹션 전체 총량 상한
 # (keywords.yaml의 sigun_min_per_region / sigun_max_per_region / sigun_max_total)
 DEFAULT_SIGUN_MIN_PER_REGION = 1
@@ -579,6 +584,8 @@ def build_sections(
     sigun_max_per_region: int = DEFAULT_SIGUN_MAX_PER_REGION,
     sigun_max_total: int | None = DEFAULT_SIGUN_MAX_TOTAL,
     sigun_exclusive_regions: list[str] | None = None,
+    max_opinion_items: int | None = DEFAULT_MAX_OPINION_ITEMS,
+    opinion_config: dict | None = None,
 ) -> list[Section]:
     """기사를 섹션별로 조직하고, 같은 사건은 하나로 묶고, 분량을 제한한다
 
@@ -587,7 +594,7 @@ def build_sections(
     2. 기사마다 시군 섹션 행인지 먼저 판정 (find_sigun_section_region)
     3. 시군 섹션 행이 아닌 기사는 주제 섹션(카테고리 + 지역 범위)으로
     4. 같은 사건을 다룬 여러 언론사 기사를 하나의 묶음으로 합침
-    5. 섹션별 최소 보장 + 섹션당 상한 + 전체 중요도순으로 max_items개만 남김
+    5. 섹션별 최소 보장 + 섹션당 상한 + 회당 의견 기사 상한 + 전체 중요도순으로 max_items개만 남김
        (시군 섹션은 지역마다 따로 최소 보장·상한을 둔다)
 
     한 기사는 시군 섹션과 주제 섹션 중 정확히 한 곳에만 들어간다 (중복·누락 없음).
@@ -603,12 +610,17 @@ def build_sections(
         sigun_min_per_region: 시군 섹션 안 지역마다 최소 보장 건수
         sigun_max_per_region: 시군 섹션 안 지역마다 최대 건수
         sigun_exclusive_regions: 주제와 상관없이 시군 섹션으로만 보낼 지역
+        max_opinion_items: 회당 의견 기사(대표 기사가 사설·기고·칼럼·포토 등) 최대 묶음 수 (None이면 제한 없음)
+        opinion_config: opinion_boost_cap 설정 딕셔너리 (None이면 keywords.yaml 기본값 사용)
 
     Returns:
         기사가 있는 섹션만 반환 (빈 섹션은 생략)
     """
     active = active_sections if active_sections is not None else set(range(1, 11))
     regions = sigun_regions or DEFAULT_SIGUN_REGIONS
+    resolved_opinion_config = (
+        opinion_config if opinion_config is not None else _get_default_opinion_config()
+    )
 
     # 1. 발송 기준 미달 기사 제외
     articles = [a for a in articles if a.importance >= min_importance]
@@ -632,14 +644,20 @@ def build_sections(
             if region is None and _matches_topic_section(a, category, scope_filter)
         ]
         if matched:
-            matched.sort(key=_article_sort_key, reverse=True)
+            matched.sort(
+                key=lambda a: _article_sort_key(a, resolved_opinion_config),
+                reverse=True,
+            )
             per_section[number] = _group_similar(matched)
 
     if sigun_on:
         for region in regions:
             matched = [a for a, r in placed if r == region]
             if matched:
-                matched.sort(key=_article_sort_key, reverse=True)
+                matched.sort(
+                    key=lambda a: _article_sort_key(a, resolved_opinion_config),
+                    reverse=True,
+                )
                 per_section[(SIGUN_SECTION_NUMBER, region)] = _group_similar(matched)
 
     # 4-b. 섹션 간 같은 사건 중복 방지 (분량 제한 전에 병합해야 중복이 자리를 차지하지 않음)
@@ -661,10 +679,16 @@ def build_sections(
             min_overrides={k: sigun_min_per_region for k in region_keys},
             max_overrides={k: sigun_max_per_region for k in region_keys},
             section_total_caps=section_total_caps,
+            max_opinion_items=max_opinion_items,
+            opinion_config=resolved_opinion_config,
         )
     else:
         kept = {
-            k: sorted(gs, key=_group_sort_key, reverse=True)
+            k: sorted(
+                gs,
+                key=lambda g: _group_sort_key(g, resolved_opinion_config),
+                reverse=True,
+            )
             for k, gs in per_section.items()
         }
 
@@ -876,26 +900,35 @@ def _cap_groups(
     min_overrides: dict | None = None,
     max_overrides: dict | None = None,
     section_total_caps: dict[int, int] | None = None,
+    max_opinion_items: int | None = DEFAULT_MAX_OPINION_ITEMS,
+    opinion_config: dict | None = None,
 ) -> dict:
-    """섹션별 최소 보장 + 섹션당 상한 + 상위 섹션 총량 상한 + 나머지는 전체 중요도순
+    """섹션별 최소 보장 + 섹션당 상한 + 상위 섹션 총량 상한 + 회당 의견 기사 상한 + 나머지는 전체 우선순위순
 
-    1단계: 각 섹션에서 중요도 높은 순으로 min_per_section개를 가져간다.
+    1단계: 각 섹션에서 우선순위 높은 순으로 min_per_section개를 가져간다.
            단, 전체 합이 max_items를 넘거나 section_total_caps에 걸리면 멈춘다.
-    2단계: 남은 자리를 전체 잔여에서 중요도순으로 채우되,
+           대표 기사가 의견 기사인 묶음은 전체 회차 합계가 max_opinion_items를 넘지 않도록
+           건너뛰고, 같은 섹션의 다음 일반 취재 보도로 자리를 채운다.
+    2단계: 남은 자리를 전체 잔여에서 우선순위순으로 채우되,
            한 섹션이 max_per_section을 넘지 않고, 시군 소식 등 하위 칸 묶음의 총합이
-           section_total_caps를 절대 넘지 않게 한다.
+           section_total_caps를, 의견 기사 총합이 max_opinion_items를 절대 넘지 않게 한다.
 
     어떤 설정 조합이든 총량은 max_items를 절대 넘지 않는다.
-    전체가 max_items 이하여도 섹션당 상한(max_per_section)과 section_total_caps는 항상 적용된다.
+    전체가 max_items 이하여도 섹션당 상한(max_per_section), section_total_caps,
+    max_opinion_items는 항상 적용된다.
     min_per_section > max_per_section이면 max_per_section으로 내린다.
 
     min_overrides / max_overrides: 특정 키만 최소·최대를 따로 정할 때 쓴다.
     (시군 섹션의 지역별 칸 — 키 (10, "김해") 등 — 에 지역별 최소·최대를 준다)
     section_total_caps: 상위 섹션 번호별 총량 상한 (예: {10: 8} → 시군 소식 전체 최대 8건)
+    max_opinion_items: 회당 의견 기사(대표 기사가 사설·칼럼·기고·포토 등) 최대 건수 (None이면 제한 없음)
     """
     min_overrides = min_overrides or {}
     max_overrides = max_overrides or {}
     total_caps = section_total_caps or {}
+    resolved_opinion_config = (
+        opinion_config if opinion_config is not None else _get_default_opinion_config()
+    )
 
     def _parent_section(n) -> int:
         return n[0] if isinstance(n, tuple) else int(n)
@@ -907,14 +940,21 @@ def _cap_groups(
         # 모순 방지: 최소 보장이 상한보다 크면 상한으로 내림
         return min(min_overrides.get(n, min_per_section), _max_of(n))
 
+    def _is_opinion_group(group: ArticleGroup) -> bool:
+        return _is_opinion_article(group.primary, resolved_opinion_config)
+
     total = sum(len(gs) for gs in per_section.values())
 
     # 로그용: 일반 섹션의 실제 최소 보장
     effective_min = min(min_per_section, max_per_section)
 
-    # 각 섹션을 중요도·본문 유무(본문 없는 영상 기사는 같은 중요도 내 후순위)·관련 기사 수 내림차순 큐로 준비
+    # 각 섹션을 중요도·대응 필요도·본문 유무·일반 취재 우선·경남 우선·관련 기사 수 내림차순 큐로 준비
     queues: dict = {
-        n: sorted(gs, key=_group_sort_key, reverse=True)
+        n: sorted(
+            gs,
+            key=lambda g: _group_sort_key(g, resolved_opinion_config),
+            reverse=True,
+        )
         for n, gs in per_section.items()
     }
 
@@ -924,6 +964,8 @@ def _cap_groups(
     kept: dict = {n: [] for n in queues}
     parent_counts: dict[int, int] = {}
     budget = max_items
+    opinion_count = 0
+    opinion_dropped = 0
 
     def _can_take(n) -> bool:
         if len(kept.get(n, [])) >= _max_of(n):
@@ -933,11 +975,26 @@ def _cap_groups(
             return False
         return True
 
+    def _opinion_capped() -> bool:
+        return max_opinion_items is not None and opinion_count >= max_opinion_items
+
+    def _pop_next_eligible(queue: list[ArticleGroup]) -> ArticleGroup | None:
+        nonlocal opinion_dropped
+        while queue:
+            cand = queue.pop(0)
+            if _is_opinion_group(cand) and _opinion_capped():
+                opinion_dropped += 1
+                continue
+            return cand
+        return None
+
     def _record_take(n, group: ArticleGroup) -> None:
-        nonlocal budget
+        nonlocal budget, opinion_count
         kept.setdefault(n, []).append(group)
         parent = _parent_section(n)
         parent_counts[parent] = parent_counts.get(parent, 0) + 1
+        if _is_opinion_group(group):
+            opinion_count += 1
         budget -= 1
 
     max_rounds = max((_min_of(n) for n in queues), default=0)
@@ -955,22 +1012,30 @@ def _cap_groups(
                 continue  # 이 섹션에 더 줄 게 없음
             if not _can_take(n):
                 continue  # 상위 섹션 총량 상한 도달
-            _record_take(n, queues[n].pop(0))
+            cand = _pop_next_eligible(queues[n])
+            if cand is None:
+                continue  # 남은 기사가 모두 의견 기사 상한에 걸림
+            _record_take(n, cand)
 
-    # 남은 기사를 2단계 풀로 — 중요도별 묶음
-    leftover: list[tuple[int, ArticleGroup]] = [
+    # 남은 기사를 2단계 풀로 — 우선순위별 묶음
+    leftover: list[tuple, ArticleGroup] = [
         (n, g) for n, q in queues.items() for g in q
     ]
-    leftover.sort(key=lambda t: _group_sort_key(t[1]), reverse=True)
+    leftover.sort(
+        key=lambda t: _group_sort_key(t[1], resolved_opinion_config),
+        reverse=True,
+    )
 
-    # 2. 같은 중요도 안에서는 섹션을 돌아가며 하나씩 (순서 편향 방지)
+    # 2. 같은 우선순위 안에서는 섹션을 돌아가며 하나씩 (순서 편향 방지)
     i = 0
     while i < len(leftover) and budget > 0:
-        # 현재 중요도 레벨의 항목들을 섹션별로 분류
-        level_key = _group_sort_key(leftover[i][1])
-        by_sec: dict[int, list[ArticleGroup]] = {}
-        start = i
-        while i < len(leftover) and _group_sort_key(leftover[i][1]) == level_key:
+        # 현재 우선순위 레벨의 항목들을 섹션별로 분류
+        level_key = _group_sort_key(leftover[i][1], resolved_opinion_config)
+        by_sec: dict = {}
+        while (
+            i < len(leftover)
+            and _group_sort_key(leftover[i][1], resolved_opinion_config) == level_key
+        ):
             n, g = leftover[i]
             by_sec.setdefault(n, []).append(g)
             i += 1
@@ -986,16 +1051,24 @@ def _cap_groups(
                 if not _can_take(n):
                     by_sec[n] = []  # 이 섹션(또는 상위 시군 섹션)은 상한 도달
                     continue
-                _record_take(n, by_sec[n].pop(0))
+                cand = _pop_next_eligible(by_sec[n])
+                if cand is None:
+                    continue
+                _record_take(n, cand)
                 took = True
             if not took:
                 break
 
     sent = sum(len(v) for v in kept.values())
     dropped = total - sent
+    opinion_note = (
+        f", 의견 기사 상한({max_opinion_items}건) 초과 {opinion_dropped}건 제외"
+        if opinion_dropped
+        else ""
+    )
     logger.info(
         f"  분량 제한: {sent}건 발송 "
-        f"({dropped}건 제외, 섹션당 최소 {effective_min}/최대 {max_per_section})"
+        f"({dropped}건 제외, 섹션당 최소 {effective_min}/최대 {max_per_section}{opinion_note})"
     )
     return kept
 
@@ -1016,32 +1089,75 @@ def _response_needed_rank(article: Article) -> int:
     return RESPONSE_NEEDED_PRIORITY.get(getattr(article, "response_needed", "none"), 0)
 
 
-def _article_sort_key(article: Article) -> tuple[int, int, int]:
+@lru_cache(maxsize=1)
+def _get_default_opinion_config() -> dict:
+    """keywords.yaml의 opinion_boost_cap 설정을 1회 읽어 캐시한다."""
+    try:
+        return load_keywords().get("opinion_boost_cap", {}) or {}
+    except Exception as e:
+        logger.warning(f"opinion_boost_cap 설정 로드 실패(기본 패턴 사용): {e}")
+        return {"patterns": list(DEFAULT_OPINION_TITLE_PATTERNS)}
+
+
+def _is_opinion_article(
+    article: Article,
+    opinion_config: dict | None = None,
+) -> bool:
+    """기사가 사설·칼럼·기고·포토 등 의견/포토 기사인지 판정한다."""
+    config = opinion_config if opinion_config is not None else _get_default_opinion_config()
+    return is_opinion_title(article.title or "", config)
+
+
+def _is_gyeongnam_scope(article: Article) -> bool:
+    """기사가 경남 지역 범위(gyeongnam 또는 both)인지 판정한다."""
+    return getattr(article, "scope", "national") in ("gyeongnam", "both")
+
+
+def _article_sort_key(
+    article: Article,
+    opinion_config: dict | None = None,
+) -> tuple[int, int, int, int, int]:
     """섹션 내 기사 초기 정렬 키 (높을수록 우선).
 
-    같은 중요도에서는 본문 글자 수 대신 대응 필요도(high > medium > none)를 우선하고,
-    본문은 글자 수 차이가 아니라 본문 확보 여부(영상·본문 없음 후순위)로만 구분한다.
+    1. 중요도
+    2. 대응 필요도 (high=2 > medium=1 > none=0)
+    3. 본문 확보 여부 (영상·본문 없음 후순위)
+    4. 일반 취재 보도 우선 (사설·기고·칼럼·포토 등 의견 기사는 후순위)
+    5. 경남 지역 기사 우선 (gyeongnam·both > national)
     """
     has_body = 0 if _is_no_body_video_article(article) else (1 if _has_sufficient_content(article) else 0)
+    is_regular_news = 0 if _is_opinion_article(article, opinion_config) else 1
+    is_gyeongnam = 1 if _is_gyeongnam_scope(article) else 0
     return (
         article.importance,
         _response_needed_rank(article),
         has_body,
+        is_regular_news,
+        is_gyeongnam,
     )
 
 
-def _group_sort_key(group: ArticleGroup) -> tuple[int, int, int, int]:
+def _group_sort_key(
+    group: ArticleGroup,
+    opinion_config: dict | None = None,
+) -> tuple[int, int, int, int, int, int]:
     """섹션 내·전체 분량 제한 정렬 키 (높을수록 우선).
 
     1. 묶음 내 최고 중요도
     2. 같은 중요도 안에서는 대응 필요도(high=2 > medium=1 > none=0)를 우선한다
     3. 같은 대응 필요도 안에서는 본문 없는 영상 기사를 본문 있는 일반 기사보다 뒤로 보낸다
-    4. 관련 기사 수(여러 매체가 다룬 이슈 우선)
+    4. 일반 취재 보도를 사설·기고·칼럼·포토 등 의견 기사보다 우선한다
+    5. 경남 지역 기사(구성 기사 중 하나라도 gyeongnam·both)를 전국 기사보다 우선한다
+    6. 관련 기사 수(여러 매체가 다룬 이슈 우선)
     """
+    is_regular_news = 0 if _is_opinion_article(group.primary, opinion_config) else 1
+    has_gyeongnam = 1 if any(_is_gyeongnam_scope(a) for a in group.all_articles) else 0
     return (
         max(a.importance for a in group.all_articles),
         max(_response_needed_rank(a) for a in group.all_articles),
         0 if _is_no_body_video_article(group.primary) else 1,
+        is_regular_news,
+        has_gyeongnam,
         len(group.related),
     )
 

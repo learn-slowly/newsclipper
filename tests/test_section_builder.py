@@ -1657,3 +1657,327 @@ def test_정의당_거제시위원회_조례개정_성명_타매체_중복이_�
     assert len(sections[0].groups) == 4
     merged_group = next(g for g in sections[0].groups if len(g.all_articles) == 2)
     assert {a.url for a in merged_group.all_articles} == {geoje_1.url, geoje_2.url}
+
+
+def test_4점_동점_대응높음에서_경남_노동기사가_전국_노동기사보다_우선_정렬되고_생존한다():
+    """같은 4점·대응 높음일 때 경남 사업장 기사(gyeongnam/both)가 전국 기사(national)보다 우선한다."""
+    national_1 = Article(
+        title="서울 모 물류센터 노동자 임금체불 항의 집회",
+        url="https://example.com/labor/nat-1",
+        source="매일노동뉴스",
+        summary="수도권 택배 물류센터 조합원들이 야간 수당 미지급과 휴게시간 보장을 요구하며 본사 앞 집회를 열었다. " * 2,
+        category="labor",
+        importance=4,
+        scope="national",
+        response_needed="high",
+    )
+    national_2 = Article(
+        title="인천 항만 하청노조 안전대책 마련 촉구",
+        url="https://example.com/labor/nat-2",
+        source="한겨레",
+        summary="인천 신항 컨테이너 부두 협력업체 근로자들이 크레인 작업 안전 기준 강화를 촉구하며 공동 성명을 냈다. " * 2,
+        category="labor",
+        importance=4,
+        scope="national",
+        response_needed="high",
+    )
+    gyeongnam_art = Article(
+        title="신화프리텍 노조 1인 시위 돌입…부당노동행위 규탄",
+        url="https://example.com/labor/gn-1",
+        source="경남도민일보",
+        summary="경남 사업장 신화프리텍 노조가 사측의 단체교섭 해태와 조합원 징계 철회를 요구하며 1인 시위에 나섰다. " * 2,
+        category="labor",
+        importance=4,
+        scope="gyeongnam",
+        response_needed="high",
+    )
+    both_art = Article(
+        title="전국 금속노조 경남지부 원하청 교섭 쟁점 공동 대응",
+        url="https://example.com/labor/both-1",
+        source="경향신문",
+        summary="금속노조가 중앙 교섭과 함께 경남지부 소속 사업장의 원청 사용자성 인정 투쟁을 병행하기로 결의했다. " * 2,
+        category="labor",
+        importance=4,
+        scope="both",
+        response_needed="high",
+    )
+
+    uncapped = build_sections(
+        [national_1, national_2, gyeongnam_art, both_art],
+        active_sections={1},
+        min_importance=4,
+        max_items=None,
+    )
+    ordered_urls = [g.primary.url for g in uncapped[0].groups]
+    assert set(ordered_urls[:2]) == {gyeongnam_art.url, both_art.url}
+    assert set(ordered_urls[2:]) == {national_1.url, national_2.url}
+
+    capped = build_sections(
+        [national_1, national_2, gyeongnam_art],
+        active_sections={1},
+        min_importance=4,
+        max_items=1,
+    )
+    assert [g.primary.url for g in capped[0].groups] == [gyeongnam_art.url]
+
+
+def test_4점_동점_대응높음에서_일반취재보도가_사설과_기고보다_우선_정렬된다():
+    """같은 4점·대응 높음일 때 일반 취재 보도가 [사설]·[기고]·[경남시론]보다 앞에 정렬된다."""
+    editorial = Article(
+        title="[사설] 경남 제조업 하청 노동 안전 대책 서둘러야",
+        url="https://example.com/op/editorial",
+        source="경남도민일보",
+        summary="경남 지역 중소 제조업체에서 반복되는 끼임·추락 사고를 막기 위해 원청 책임 강화가 시급하다는 논설이다. " * 2,
+        category="labor",
+        importance=4,
+        scope="gyeongnam",
+        response_needed="high",
+    )
+    column = Article(
+        title="[기고] 조선업 다단계 하도급 구조 개편이 해법이다",
+        url="https://example.com/op/column",
+        source="경남신문",
+        summary="거제·통영 조선소 숙련 인력 이탈 문제를 풀려면 물량팀 위주의 다단계 도급 구조를 개선해야 한다는 기고문이다. " * 2,
+        category="labor",
+        importance=4,
+        scope="gyeongnam",
+        response_needed="high",
+    )
+    regular_nat = Article(
+        title="고용노동부, 전국 건설현장 불법 재하도급 일제 점검 착수",
+        url="https://example.com/op/regular-nat",
+        source="한겨레",
+        summary="고용노동부가 전국 대형 아파트 신축 공사장을 대상으로 불법 재하도급과 안전관리자 미배치 여부를 일제 단속한다. " * 2,
+        category="labor",
+        importance=4,
+        scope="national",
+        response_needed="high",
+    )
+    regular_gn = Article(
+        title="창원산단 부품업체 노조 교섭 결렬…쟁의행위 찬반투표 가결",
+        url="https://example.com/op/regular-gn",
+        source="경남도민일보",
+        summary="창원국가산단 자동차 부품업체 노조가 임단협 결렬 이후 조합원 찬반투표에서 82% 찬성으로 쟁의권을 확보했다. " * 2,
+        category="labor",
+        importance=4,
+        scope="gyeongnam",
+        response_needed="high",
+    )
+
+    sections = build_sections(
+        [editorial, column, regular_nat, regular_gn],
+        active_sections={1},
+        min_importance=4,
+        max_items=None,
+    )
+    assert [g.primary.url for g in sections[0].groups] == [
+        regular_gn.url,
+        regular_nat.url,
+        editorial.url,
+        column.url,
+    ]
+
+
+def test_사설_기고가_여러섹션에_5건이상_들어와도_max_opinion_items로_제한되고_일반보도가_채운다():
+    """사설·기고가 여러 섹션에 걸쳐 5건 이상 들어와도 회당 2건 이내로 제한되고, 빠진 자리에 일반 취재 보도가 들어간다."""
+    from src.keyword_boost import is_opinion_title, load_keywords
+
+    settings = load_keywords()
+    assert settings.get("max_opinion_items") == 2
+    opinion_cfg = settings.get("opinion_boost_cap", {})
+
+    # 6개 섹션에 사설·기고 각 1건(총 6건, response_needed='high')과 일반 취재 보도 각 1건(response_needed='none') 배치
+    articles = [
+        Article(
+            title="[사설] 조선소 안전점검 실효성 높여야",
+            url="https://example.com/cap/op-1",
+            source="경남도민일보",
+            summary="선박 건조 도크 현장의 형식적 안전점검 관행을 고쳐야 한다는 사설이다. 노사 공동 점검 체계가 요구된다. " * 2,
+            category="labor",
+            importance=4,
+            scope="gyeongnam",
+            response_needed="high",
+        ),
+        Article(
+            title="[기고] 기후위기 시대 석탄화력 전환 과제",
+            url="https://example.com/cap/op-2",
+            source="경남신문",
+            summary="삼천포·하동 석탄화력 발전소 단계적 폐쇄에 맞춰 정의로운 전환 기금을 확충해야 한다는 기고 글이다. " * 2,
+            category="climate",
+            importance=4,
+            scope="gyeongnam",
+            response_needed="high",
+        ),
+        Article(
+            title="[칼럼] 성평등 일터 조성 위한 지역 의회 역할",
+            url="https://example.com/cap/op-3",
+            source="한겨레",
+            summary="육아휴직 사용률 격차와 성별 임금 격차를 줄이기 위해 지방의회 조례 정비가 필요하다는 칼럼이다. " * 2,
+            category="gender_minority",
+            importance=4,
+            scope="gyeongnam",
+            response_needed="high",
+        ),
+        Article(
+            title="[경남시론] 청년 주거 안정 대책 전면 재설계 필요",
+            url="https://example.com/cap/op-4",
+            source="경남일보",
+            summary="전세사기 피해 예방과 공공임대주택 공급 확대를 중심으로 청년 주거 정책을 개편해야 한다는 시론이다. " * 2,
+            category="youth",
+            importance=4,
+            scope="gyeongnam",
+            response_needed="high",
+        ),
+        Article(
+            title="[독자투고] 공공돌봄 인력 처우 개선 더 미룰 수 없다",
+            url="https://example.com/cap/op-5",
+            source="경남도민일보",
+            summary="요양보호사와 아이돌보미의 고용 불안이 돌봄 공백으로 이어지고 있어 임금 체계 개편이 시급하다는 투고다. " * 2,
+            category="welfare_care",
+            importance=4,
+            scope="gyeongnam",
+            response_needed="high",
+        ),
+        Article(
+            title="[사설] 지방의회 예산 심사 투명성 확보하라",
+            url="https://example.com/cap/op-6",
+            source="경남신문",
+            summary="예산결산특별위원회 계수조정 회의록 공개와 주민 의견 청취 절차를 제도화해야 한다는 사설이다. " * 2,
+            category="regional_politics",
+            importance=4,
+            scope="gyeongnam",
+            response_needed="high",
+        ),
+        # 일반 취재 보도 6건 (사설·기고가 상한에 걸리면 이 기사들이 자리를 채워야 한다)
+        Article(
+            title="거제 조선소 원하청 노사 공동 안전점검 실시",
+            url="https://example.com/cap/reg-1",
+            source="경남도민일보",
+            summary="거제 지역 대형 조선소 원청과 협력사 노조가 추락 위험 구역을 합동으로 점검하고 개선 명령을 내렸다. " * 2,
+            category="labor",
+            importance=4,
+            scope="gyeongnam",
+            response_needed="none",
+        ),
+        Article(
+            title="하동 화력발전소 폐쇄 대비 재생에너지 단지 조성 착수",
+            url="https://example.com/cap/reg-2",
+            source="경남일보",
+            summary="경남도가 하동군 일대 폐부지를 활용해 태양광·에너지저장장치 복합단지를 구축하는 기본계획을 확정했다. " * 2,
+            category="climate",
+            importance=4,
+            scope="gyeongnam",
+            response_needed="none",
+        ),
+        Article(
+            title="경남 여성노동자 고용유지 지원사업 신청 접수 개시",
+            url="https://example.com/cap/reg-3",
+            source="한겨레",
+            summary="경남여성가족재단이 경력단절 예방과 중소기업 출산휴가 대체인력 인건비 지원 신청을 받기 시작했다. " * 2,
+            category="gender_minority",
+            importance=4,
+            scope="gyeongnam",
+            response_needed="none",
+        ),
+        Article(
+            title="경남도, 대학생·청년 월세 지원 대상 3천 명으로 확대",
+            url="https://example.com/cap/reg-4",
+            source="경남신문",
+            summary="경상남도가 도내 무주택 청년 1인 가구에 월 20만원씩 12개월간 임차료를 지원하는 예산을 증액했다. " * 2,
+            category="youth",
+            importance=4,
+            scope="gyeongnam",
+            response_needed="none",
+        ),
+        Article(
+            title="경남 공공산후조리원 2곳 내년 상반기 추가 개원",
+            url="https://example.com/cap/reg-5",
+            source="경남도민일보",
+            summary="밀양과 거창 권역 산모들의 원정 출산 부담을 줄이기 위한 공공산후조리원이 내년 상반기 문을 연다. " * 2,
+            category="welfare_care",
+            importance=4,
+            scope="gyeongnam",
+            response_needed="none",
+        ),
+        Article(
+            title="경남도의회 본회의, 내년 당초예산안 수정 의결",
+            url="https://example.com/cap/reg-6",
+            source="경남일보",
+            summary="경남도의회가 제420회 정례회 본회의를 열고 14조원 규모의 내년도 도청 당초예산안을 최종 의결했다. " * 2,
+            category="regional_politics",
+            importance=4,
+            scope="gyeongnam",
+            response_needed="none",
+        ),
+    ]
+
+    sections = build_sections(
+        articles,
+        active_sections={1, 2, 3, 4, 5, 6},
+        min_importance=4,
+        max_items=6,
+        min_per_section=1,
+        max_per_section=5,
+        max_opinion_items=2,
+        opinion_config=opinion_cfg,
+    )
+
+    selected_primaries = [g.primary for s in sections for g in s.groups]
+    opinion_selected = [a for a in selected_primaries if is_opinion_title(a.title, opinion_cfg)]
+    regular_selected = [a for a in selected_primaries if not is_opinion_title(a.title, opinion_cfg)]
+
+    assert len(selected_primaries) == 6
+    assert len(opinion_selected) == 2
+    assert len(regular_selected) == 4
+
+
+def test_묶음내_관련기사중_하나라도_경남이면_경남우선_정렬키를_받는다():
+    """대표 기사가 national이라도 같은 묶음의 관련 기사에 gyeongnam이 있으면 경남 우선으로 정렬된다."""
+    from src.section_builder import ArticleGroup, _group_sort_key
+
+    body = "충분한 길이의 기사 본문 내용입니다. 노동 현안 관련 보도가 이어지고 있다. " * 4
+    nat_primary = Article(
+        title="전국 조선업 하청 임금체불 실태 공개",
+        url="https://example.com/grp/nat-p",
+        source="한겨레",
+        summary=body,
+        category="labor",
+        importance=4,
+        scope="national",
+        response_needed="high",
+    )
+    gn_related = Article(
+        title="거제 조선소 하청 임금체불 실태 공개",
+        url="https://example.com/grp/gn-r",
+        source="경남도민일보",
+        summary=body,
+        category="labor",
+        importance=4,
+        scope="gyeongnam",
+        response_needed="high",
+    )
+    pure_nat_primary = Article(
+        title="수도권 물류업체 임금체불 실태 공개",
+        url="https://example.com/grp/nat-only",
+        source="경향신문",
+        summary=body,
+        category="labor",
+        importance=4,
+        scope="national",
+        response_needed="high",
+    )
+    pure_nat_related = Article(
+        title="수도권 물류업체 임금체불 후속 보도",
+        url="https://example.com/grp/nat-only-2",
+        source="오마이뉴스",
+        summary=body,
+        category="labor",
+        importance=4,
+        scope="national",
+        response_needed="high",
+    )
+
+    mixed_group = ArticleGroup(primary=nat_primary, related=[gn_related])
+    pure_nat_group = ArticleGroup(primary=pure_nat_primary, related=[pure_nat_related])
+
+    assert _group_sort_key(mixed_group) > _group_sort_key(pure_nat_group)

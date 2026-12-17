@@ -36,6 +36,7 @@ from src.scrape import (
 from src.dedupe import deduplicate_similar, filter_seen, is_duplicate_of_sent_title
 from src.section_builder import (
     DEFAULT_MAX_ITEMS,
+    DEFAULT_MAX_OPINION_ITEMS,
     DEFAULT_MAX_PER_SECTION,
     DEFAULT_MIN_IMPORTANCE,
     DEFAULT_MIN_PER_SECTION,
@@ -633,9 +634,12 @@ async def run_pipeline():
         max_items = settings.get("max_items", DEFAULT_MAX_ITEMS)
         min_per_section = settings.get("min_per_section", DEFAULT_MIN_PER_SECTION)
         max_per_section = settings.get("max_per_section", DEFAULT_MAX_PER_SECTION)
+        max_opinion_items = settings.get("max_opinion_items", DEFAULT_MAX_OPINION_ITEMS)
+        opinion_config = settings.get("opinion_boost_cap")
         logger.info(
             f"발송 기준: 중요도 {min_importance}점 이상, "
-            f"최대 {max_items}건, 섹션당 {min_per_section}~{max_per_section}건"
+            f"최대 {max_items}건, 섹션당 {min_per_section}~{max_per_section}건, "
+            f"의견 기사 최대 {max_opinion_items}건"
         )
         # 경남 시군 소식(섹션 10) 설정 — 없으면 section_builder의 기본값
         sigun_min = settings.get("sigun_min_per_region", DEFAULT_SIGUN_MIN_PER_REGION)
@@ -656,6 +660,8 @@ async def run_pipeline():
             sigun_max_per_region=sigun_max,
             sigun_max_total=sigun_max_total,
             sigun_exclusive_regions=settings.get("sigun_exclusive_regions"),
+            max_opinion_items=max_opinion_items,
+            opinion_config=opinion_config,
         )
 
         if not sections:
