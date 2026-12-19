@@ -7,6 +7,7 @@ Jina Reader가 IP 차단(HTTP 401)·요청 한도 초과(429)·시간초과 등�
 기존 httpx만 사용한다.
 """
 
+from datetime import datetime
 import html
 from html.parser import HTMLParser
 import json
@@ -21,6 +22,7 @@ from src.collect import (
     _extra_cert_file_for,
     _legacy_ssl_context,
     _ssl_context_with_intermediate,
+    extract_explicit_date_from_text,
     unescape_html_repeatedly,
 )
 
@@ -537,7 +539,103 @@ def build_browser_retry_headers(url: str) -> dict[str, str]:
     }
 
 
-def _extract_body_from_response(response: httpx.Response) -> tuple[str, str, str]:
+# 원문 HTML 메타 태그에서 최초 작성일을 찾을 키 목록 (수정일 modified_time 제외)
+PUBLISHED_DATE_META_KEYS: tuple[str, ...] = (
+    "article:published_time",
+    "og:article:published_time",
+    "pubdate",
+    "publishdate",
+    "publish_date",
+    "dcterms.created",
+    "dcterms.issued",
+    "og:regdate",
+    "regdate",
+)
+_ISO_OR_SLASH_DATE_RE = re.compile(
+    r"(20\d{2})\s*[.\-/년]\s*(\d{1,2})\s*[.\-/월]\s*(\d{1,2})"
+)
+_COMPACT_DATE_RE = re.compile(r"(?<!\d)(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)")
+
+
+def _parse_published_date_value(raw_value: str) -> Optional[datetime]:
+    """메타·JSON-LD 날짜 문자열(ISO-8601, YYYY.MM.DD, YYYYMMDD)을 2000년대 datetime으로 파싱한다."""
+    text = (raw_value or "").strip()
+    if not text:
+        return None
+    for pattern in (_ISO_OR_SLASH_DATE_RE, _COMPACT_DATE_RE):
+        match = pattern.search(text)
+        if not match:
+            continue
+        try:
+            year, month, day = int(match.group(1)), int(match.group(2)), int(match.group(3))
+            if 2000 <= year <= 2100:
+                return datetime(year, month, day)
+        except ValueError:
+            continue
+    return None
+
+
+def extract_published_date_from_html(html_text: str) -> Optional[datetime]:
+    """기사 HTML의 메타 태그·JSON-LD·명시적 작성일 표기에서 최초 작성일을 추출한다.
+
+    - 1순위: <meta property/name="article:published_time" / "pubdate" / "og:regdate" 등>
+    - 2순위: JSON-LD datePublished / dateCreated
+    - 3순위: 본문 내 명시적 '입력 YYYY-MM-DD'·'등록 YYYY.MM.DD' 표기
+    - 1900년대 역사 연도나 본문 속 일반 통계 연도는 추출하지 않는다.
+    """
+    if not html_text:
+        return None
+
+    # 1순위: <meta> 작성일 태그
+    meta_dates: dict[str, datetime] = {}
+    for tag_str in META_TAG_RE.findall(html_text):
+        attrs = {
+            name.lower(): (v1 or v2)
+            for name, v1, v2 in ATTR_RE.findall(tag_str)
+        }
+        key = (attrs.get("property") or attrs.get("name") or "").lower()
+        if key in PUBLISHED_DATE_META_KEYS:
+            parsed_dt = _parse_published_date_value(attrs.get("content", ""))
+            if parsed_dt is not None and key not in meta_dates:
+                meta_dates[key] = parsed_dt
+    for key in PUBLISHED_DATE_META_KEYS:
+        if key in meta_dates:
+            return meta_dates[key]
+
+    # 2순위: JSON-LD datePublished / dateCreated
+    for raw in JSONLD_SCRIPT_RE.findall(html_text):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        queue: list = parsed if isinstance(parsed, list) else [parsed]
+        while queue:
+            item = queue.pop(0)
+            if isinstance(item, list):
+                queue.extend(item)
+                continue
+            if not isinstance(item, dict):
+                continue
+            for field in ("datePublished", "dateCreated"):
+                val = item.get(field)
+                if isinstance(val, str):
+                    parsed_dt = _parse_published_date_value(val)
+                    if parsed_dt is not None:
+                        return parsed_dt
+            graph = item.get("@graph")
+            if isinstance(graph, list):
+                queue.extend(graph)
+
+    # 3순위: 페이지 텍스트 내 명시적 입력/등록/작성일 표기
+    plain_head = re.sub(r"<[^>]+>", " ", html_text[:20000])
+    plain_head = re.sub(r"\s+", " ", plain_head)
+    return extract_explicit_date_from_text(plain_head)
+
+
+def _extract_body_from_response(
+    response: httpx.Response,
+    out_meta: Optional[dict] = None,
+) -> tuple[str, str, str]:
     """HTTP 응답의 상태·Content-Type을 확인하고 HTML에서 본문을 추출한다."""
     if not response.is_success:
         detail = f"HTTP {response.status_code}"
@@ -553,6 +651,10 @@ def _extract_body_from_response(response: httpx.Response) -> tuple[str, str, str
         return "", "error", f"HTML 아님({short_ct})"
 
     html_text = decode_html_bytes(response.content, content_type)
+    if out_meta is not None:
+        pub_dt = extract_published_date_from_html(html_text)
+        if pub_dt is not None:
+            out_meta["published_at"] = pub_dt
     body = extract_body_from_html(html_text)
     return body, "ok", ""
 
@@ -562,6 +664,7 @@ def fetch_body_directly(
     client: httpx.Client,
     legacy_ssl: bool = False,
     legacy_client: Optional[httpx.Client] = None,
+    out_meta: Optional[dict] = None,
 ) -> tuple[str, str, str]:
     """기사 URL에 직접 접속해 HTML에서 본문을 추출한다.
 
@@ -570,6 +673,7 @@ def fetch_body_directly(
         client: 재사용할 httpx 클라이언트
         legacy_ssl: 민중의소리 등 구형 SSL 서버 여부
         legacy_client: 구형 SSL 서버용 재사용 클라이언트 (선택)
+        out_meta: 넘기면 원문 HTML에서 추출한 published_at 등 메타 정보를 채워 돌려준다 (선택)
 
     Returns:
         (본문 텍스트, 상태 라벨, 실패 이유)
@@ -587,7 +691,7 @@ def fetch_body_directly(
     except Exception as e:
         return "", "error", f"알 수 없는 오류({type(e).__name__})"
 
-    return _extract_body_from_response(response)
+    return _extract_body_from_response(response, out_meta=out_meta)
 
 
 def fetch_body_directly_with_browser_headers(
@@ -596,6 +700,7 @@ def fetch_body_directly_with_browser_headers(
     *,
     legacy_ssl: bool = False,
     timeout: float = DIRECT_RETRY_TIMEOUT,
+    out_meta: Optional[dict] = None,
 ) -> tuple[str, str, str]:
     """일반 브라우저 헤더와 HTTP/1.1 설정으로 기사 URL에 1회 직접 읽기 재시도를 수행한다.
 
@@ -654,4 +759,4 @@ def fetch_body_directly_with_browser_headers(
     except Exception as e:
         return "", "error", f"알 수 없는 오류({type(e).__name__})"
 
-    return _extract_body_from_response(response)
+    return _extract_body_from_response(response, out_meta=out_meta)

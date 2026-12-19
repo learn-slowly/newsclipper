@@ -903,3 +903,54 @@ def test_직접읽기_403과_Jina_401시_브라우저헤더_1회_재시도로_�
     assert stats_fail.direct_failed == 1
     assert stats_fail.jina_failed == 1
     assert art_fail.summary == ""
+
+
+def test_원문_HTML_작성일_추출_및_구기사_메타_기록():
+    """원문 HTML의 meta·JSON-LD·명시적 입력일에서 최초 작성일을 추출하고 1900년대·통계 문구는 오탐하지 않는다."""
+    from datetime import datetime
+    from src.body_fetch import extract_published_date_from_html
+    from src.collect import is_stale_origin_article
+
+    # 1. meta article:published_time (2023년 보도자료)
+    meta_html = (
+        "<html><head>"
+        '<meta property="article:published_time" content="2023-02-13T11:20:00+09:00">'
+        f"</head><body><div class='article_body'><p>{SYNTHETIC_PARAGRAPH}</p></div></body></html>"
+    )
+    assert extract_published_date_from_html(meta_html) == datetime(2023, 2, 13)
+
+    # 2. JSON-LD datePublished
+    jsonld_html = (
+        "<html><head>"
+        '<script type="application/ld+json">{"@type":"NewsArticle","datePublished":"2022-11-05"}</script>'
+        f"</head><body><p>{SYNTHETIC_PARAGRAPH}</p></body></html>"
+    )
+    assert extract_published_date_from_html(jsonld_html) == datetime(2022, 11, 5)
+
+    # 3. 본문 명시적 입력일
+    dateline_html = (
+        f"<html><body><div class='article_body'><span>입력 2023.02.13 09:30</span><p>{SYNTHETIC_PARAGRAPH}</p></div></body></html>"
+    )
+    assert extract_published_date_from_html(dateline_html) == datetime(2023, 2, 13)
+
+    # 4. 1900년대 역사 회고·통계 비교 문구만 있는 HTML은 None 반환
+    history_html = (
+        "<html><body><div class='article_body'>"
+        "<p>1980년 5월과 2020년 대비 산재 통계 변화를 비교 분석한 최신 기획 기사입니다.</p>"
+        "</div></body></html>"
+    )
+    assert extract_published_date_from_html(history_html) is None
+
+    # 5. enrich_articles_with_body가 원문 HTML에서 추출한 작성일을 origin_published_at에 기록한다
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=meta_html, headers={"content-type": "text/html; charset=utf-8"})
+
+    old_art = Article(
+        title="김문수 위원장, MZ세대 노조 간담회",
+        url="https://www.example.com/news/old-2023",
+        source="구글알리미-경상남도노동",
+        summary="",
+    )
+    enrich_articles_with_body([old_art], _client(handler))
+    assert old_art.origin_published_at == datetime(2023, 2, 13)
+    assert is_stale_origin_article(old_art, max_age_days=365, now=datetime(2026, 12, 19)) is True
