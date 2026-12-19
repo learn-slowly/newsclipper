@@ -16,6 +16,8 @@ from src.collect import Article
 from src.summarize import (
     LOW_CONTENT_SUMMARY,
     MAX_SUMMARY_TOKENS,
+    PARTIAL_PREVIEW_SUFFIX,
+    PREVIEW_FALLBACK_MAX_LENGTH,
     VIDEO_CONTENT_SUMMARY,
     _get_kst_today,
     _parse_summary_json,
@@ -306,7 +308,8 @@ def test_120자미만_말줄임표로_끝나는_잘린_미리보기는_low_conte
 
         assert not client.messages.create.called
         assert art.low_content is True
-        assert result["summary"] == LOW_CONTENT_SUMMARY
+        assert result["summary"] == f"{snippet} {PARTIAL_PREVIEW_SUFFIX}"
+        assert len(result["summary"]) <= PREVIEW_FALLBACK_MAX_LENGTH
         assert result["comment"] == ""
         assert result["tokens_in"] == 0
         assert result["tokens_out"] == 0
@@ -357,3 +360,85 @@ def test_요약_프롬프트에_기관성격_추측단정_금지_규칙이_있�
         content="울산대병원 노조가 처우 개선을 요구하며 파업에 돌입했다.",
     )
     assert "공공병원" in formatted
+
+
+def test_본문미확보_기사에_실질적_짧은_미리보기가_있으면_미리보기와_부분확인_안내를_채운다():
+    """80자 미만이지만 25자 이상의 유의미한 구글알리미 미리보기가 있으면 빈 요약 대신 미리보기+안내를 반환한다."""
+    client = MagicMock()
+    preview_76 = (
+        "경남 밀양의 한 창고 신축 현장에서 벌목 작업을 하던 40대 노동자가 쓰러진 나무에 맞아 숨져 경찰이 조사 중이다."
+    )
+    assert 25 <= len(preview_76) < 80
+
+    art = Article(
+        title="밀양 창고 신축 현장서 벌목하던 40대 노동자 숨져 - 연합뉴스",
+        url="https://www.yna.co.kr/amp/view/AKR20261216089100051",
+        source="구글알리미-경남노동",
+        summary=preview_76,
+    )
+    art.importance = 4
+    art.category = "labor"
+    art.scope = "gyeongnam"
+
+    result = summarize_article(art, client, prompt_template=_SIMPLE_PROMPT)
+
+    assert not client.messages.create.called
+    assert art.low_content is True
+    assert result["summary"] == f"{preview_76} {PARTIAL_PREVIEW_SUFFIX}"
+    assert len(result["summary"]) <= PREVIEW_FALLBACK_MAX_LENGTH
+    assert result["tokens_in"] == 0
+    assert result["tokens_out"] == 0
+
+
+def test_low_content_긴_미리보기도_150자_한도_이내로_잘라_안내한다():
+    """저작권 준수를 위해 low_content 기사의 미리보기 안내는 전체 150자 이내로 제한된다."""
+    client = MagicMock()
+    long_preview = (
+        "경상남도 창원시 의창구 산업단지 내 협력업체 노동자들이 임금 체불 해결과 원청의 직접 교섭을 요구하며 "
+        "시청 앞에서 기자회견을 열고 노동부의 특별근로감독을 촉구했다. 노조는 다음 주 총파업 찬반투표에 들어갈 계획이다."
+    )
+    art = Article(
+        title="창원산단 협력업체 노조 임금 체불 해결 촉구",
+        url="https://example.com/news/long-low-content",
+        source="구글알리미-경남노동",
+        summary=long_preview,
+        low_content=True,
+    )
+    art.importance = 4
+
+    result = summarize_article(art, client, prompt_template=_SIMPLE_PROMPT)
+
+    assert not client.messages.create.called
+    assert result["summary"].endswith(PARTIAL_PREVIEW_SUFFIX)
+    assert len(result["summary"]) <= PREVIEW_FALLBACK_MAX_LENGTH
+
+
+def test_본문미확보_기사가_빈요약_안내문_URL조각_유튜브구독문구뿐이면_기본문구를_유지한다():
+    """실질적 기사 문장이 없는 빈 요약·25자 미만·URL 조각·유튜브 구독 안내문·보안 안내문은 기존 LOW_CONTENT_SUMMARY를 유지한다."""
+    non_meaningful_summaries = [
+        "",
+        "짧은 스니펫 15자 미만",
+        "https://www.yna.co.kr/view/AKR20261216089100051 원문 보기",
+        "구독과 좋아요, 알림 설정 부탁드립니다! 유튜브 채널에서 더 많은 소식을 만나보세요.",
+        "접근이 차단되었습니다. 로봇이 아닙니다 보안 확인을 완료해 주세요.",
+        "무단전재 및 재배포 금지 저작권자 연합뉴스 뉴스 제공 안내문입니다.",
+        "창원시청 보도자료 제목 그대로 반복하는 경우의 예시 제목입니다",
+    ]
+
+    for idx, bad_summary in enumerate(non_meaningful_summaries):
+        client = MagicMock()
+        art = Article(
+            title="창원시청 보도자료 제목 그대로 반복하는 경우의 예시 제목입니다",
+            url=f"https://example.com/news/bad-{idx}",
+            source="경남신문",
+            summary=bad_summary,
+        )
+        art.importance = 4
+        art.category = "labor"
+        art.scope = "gyeongnam"
+
+        result = summarize_article(art, client, prompt_template=_SIMPLE_PROMPT)
+
+        assert not client.messages.create.called
+        assert art.low_content is True
+        assert result["summary"] == LOW_CONTENT_SUMMARY, f"failed for: {bad_summary!r}"

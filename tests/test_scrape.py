@@ -557,3 +557,48 @@ def test_경남신문_HTML_파싱에서도_vod_링크는_제외하고_일반_기
         "빈 구분값 일반 기사 제목",
     ]
     assert all("gubun=vod" not in a["url"].lower() for a in articles)
+
+
+def test_창원시청_직접접속_브라우저헤더_보강_및_Jina_401_차단시_추가재시도_없이_종료(monkeypatch):
+    """창원시청 스크래핑은 브라우저 헤더를 전송하고, 2회 타임아웃 후 Jina 401/422 실패 시 추가 지연 없이 깔끔히 종료한다."""
+    from loguru import logger
+    from src import scrape
+
+    sleep_calls: list[float] = []
+    captured_requests: list[tuple[str, dict]] = []
+    monkeypatch.setattr(scrape.time, "sleep", lambda sec: sleep_calls.append(sec))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        headers = {k.lower(): v for k, v in request.headers.items()}
+        captured_requests.append((url, headers))
+        if url.startswith(scrape.JINA_BASE_URL):
+            return httpx.Response(401, text="Unauthorized")
+        raise httpx.ReadTimeout("timeout", request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    config = {
+        "name": "창원시청",
+        "url": "https://www.changwon.go.kr/cwportal/10310/10429/10432.web",
+        "base_url": "https://www.changwon.go.kr",
+        "timeout": 30,
+    }
+
+    logs: list[str] = []
+    sink_id = logger.add(lambda m: logs.append(str(m)), level="WARNING")
+    try:
+        articles = scrape_source(config, client=client)
+    finally:
+        logger.remove(sink_id)
+
+    assert articles == []
+    # 직접 2회 + Jina 1회만 시도하고 추가 재시도·지연 없음
+    assert len(captured_requests) == 3
+    assert sleep_calls == [scrape.SCRAPE_RETRY_BACKOFF_SECONDS]
+    # 1차 직접 요청에도 Accept·Accept-Language 브라우저 헤더가 포함되고, 2차 재시도에는 Referer가 추가된다
+    first_headers = captured_requests[0][1]
+    second_headers = captured_requests[1][1]
+    assert "text/html" in first_headers.get("accept", "").lower()
+    assert "ko-kr" in first_headers.get("accept-language", "").lower()
+    assert second_headers.get("referer") == "https://www.changwon.go.kr/"
+    assert any("Jina 목록 보조 차단됨" in m for m in logs)
