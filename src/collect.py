@@ -84,6 +84,8 @@ class Article:
     # RSS에서 가져오는 정보
     summary: str = ""  # RSS 요약문
     published_at: Optional[datetime] = None
+    # 원문 HTML·본문에서 확인된 실제 작성일 (재색인된 수년 전 옛날 기사 차단용)
+    origin_published_at: Optional[datetime] = None
     collected_at: datetime = field(default_factory=datetime.now)
 
     # URL 해시 (중복 체크용)
@@ -560,6 +562,152 @@ _STALE_YEAR_STAT_EXCEPTION_RE = re.compile(
 _CURRENT_COMPARISON_WORDS: tuple[str, ...] = ("올해", "내년", "현재", "지금")
 
 
+# 비신뢰 수집처 원문·미리보기에서 확인된 실제 작성일 기준 최대 허용 경과 일수 (기본 365일 = 1년)
+DEFAULT_MAX_ORIGIN_AGE_DAYS = 365
+
+# 언론사 홈페이지 상단 지역·섹션 내비게이션 메뉴 조각 감지용 토큰 패턴 (2026-12-19 추가)
+# 예: "... 경상남도 전라북도 전남광주 세종 · 정치 · 사회 · 생활경제 · 자치· ..."
+_NAV_OTHER_REGION_TOKENS: tuple[str, ...] = (
+    "서울특별시", "서울시", "서울",
+    "인천광역시", "인천시", "인천",
+    "경기도", "경기",
+    "강원특별자치도", "강원도", "강원",
+    "충청북도", "충북",
+    "충청남도", "충남",
+    "대전광역시", "대전시", "대전",
+    "세종특별자치시", "세종시", "세종",
+    "전북특별자치도", "전라북도", "전북",
+    "전라남도", "전남광주", "광주전남", "전남",
+    "광주광역시", "광주시", "광주",
+    "대구광역시", "대구시", "대구",
+    "경상북도", "경북",
+    "제주특별자치도", "제주도", "제주",
+    "수도권", "충청권", "충청", "호남권", "호남",
+)
+_NAV_ALL_REGION_TOKENS: tuple[str, ...] = (
+    *_NAV_OTHER_REGION_TOKENS,
+    "경상남도", "경남",
+    "부산광역시", "부산시", "부산",
+    "울산광역시", "울산시", "울산",
+    "부울경", "영남권", "영남", "전국",
+)
+_NAV_SECTION_MENU_TOKENS: tuple[str, ...] = (
+    "생활경제", "전체기사", "최신기사", "오피니언", "부동산", "스포츠",
+    "정치", "사회", "경제", "자치", "문화", "연예", "사설", "칼럼",
+    "포토", "영상", "국제", "기획", "종합", "지역", "인물", "생활",
+    "교육", "복지", "산업", "피플", "뉴스", "전체",
+)
+_NAV_OTHER_REGION_SET: frozenset[str] = frozenset(_NAV_OTHER_REGION_TOKENS)
+_NAV_REGION_SET: frozenset[str] = frozenset(_NAV_ALL_REGION_TOKENS)
+_NAV_SECTION_SET: frozenset[str] = frozenset(_NAV_SECTION_MENU_TOKENS)
+
+_NAV_REGION_ALT = "|".join(sorted(_NAV_ALL_REGION_TOKENS, key=len, reverse=True))
+_NAV_SECTION_ALT = "|".join(sorted(_NAV_SECTION_MENU_TOKENS, key=len, reverse=True))
+_NAV_SEP = r"[\s·ㆍ|ㅣ/>•,]+"
+# 조사나 합성어('경상남도와', '경기도의회' 등)가 붙지 않은 맨 지역·섹션 메뉴 토큰 연속 구간
+_NAV_MENU_RUN_RE = re.compile(
+    rf"(?<![가-힣A-Za-z0-9])(?:(?:{_NAV_REGION_ALT}|{_NAV_SECTION_ALT})(?![가-힣]))"
+    rf"(?:{_NAV_SEP}(?:{_NAV_REGION_ALT}|{_NAV_SECTION_ALT})(?![가-힣])){{2,}}"
+    rf"(?:[\s·ㆍ|ㅣ/>•]*)"
+)
+_NAV_TOKEN_EXTRACT_RE = re.compile(
+    rf"(?<![가-힣A-Za-z0-9])({_NAV_REGION_ALT}|{_NAV_SECTION_ALT})(?![가-힣])"
+)
+# 실제 기사 문장 속 다지역 병렬 표현("서울·경기·인천·경남 4개 시도 공동...") 오제거 방지
+_NAV_SENTENCE_FOLLOW_RE = re.compile(
+    r"^\s*(?:등\b|\d+\s*개|공동|광역|지자체|시도|시·도|지역|협의|교류|협력|합동|연대)"
+)
+
+# 원문·미리보기에서 명시적 기사 작성일(2000년대)을 뽑는 패턴 (1900년대 역사·통계 비교 문구 오차단 방지)
+_EXPLICIT_DATELINE_RE = re.compile(
+    r"(?:기사\s*)?(?:입력|등록|작성|게재|발행|게시|승인)(?:일시?|날짜)?\s*[:：]?\s*"
+    r"(20\d{2})\s*[.\-/년]\s*(\d{1,2})\s*[.\-/월]\s*(\d{1,2})"
+)
+_LEADING_SNIPPET_DATE_RE = re.compile(
+    r"^\s*(20\d{2})\s*(?:년\s*|[.\-/]\s*)(\d{1,2})\s*(?:월\s*|[.\-/]\s*)(\d{1,2})\s*(?:일|\.)?\s*(?:[—–\-·|]|$)"
+)
+
+
+def strip_navigation_region_menu(text: str) -> str:
+    """구글 알리미 미리보기·요약에 섞인 언론사 상단 지역·섹션 메뉴 조각을 제거한다.
+
+    예: '... 경상남도 전라북도 전남광주 세종 · 정치 · 사회 · 생활경제 · 자치· ...'
+    - 부울경('부산·울산·경남')이나 '경남·전북, 선택과목...' 같은 정상 기사 문장은 유지한다.
+    - 타 시도(비부울경) 2곳 이상을 포함한 지역 3개 이상 나열, 또는 타 시도 포함 지역 2개 이상 +
+      섹션 메뉴어(정치·사회·경제·자치 등) 2개 이상이 연달아 붙은 내비게이션 조각만 걷어낸다.
+    """
+    if not text:
+        return ""
+
+    def _replace_if_nav(match: re.Match[str]) -> str:
+        span = match.group(0)
+        tokens = _NAV_TOKEN_EXTRACT_RE.findall(span)
+        regions = {t for t in tokens if t in _NAV_REGION_SET}
+        other_regions = {t for t in regions if t in _NAV_OTHER_REGION_SET}
+        sections = {t for t in tokens if t in _NAV_SECTION_SET}
+
+        if not other_regions:
+            return span
+
+        is_nav_with_sections = len(regions) >= 2 and len(sections) >= 2
+        is_pure_region_nav = len(regions) >= 3 and len(other_regions) >= 2
+        if not (is_nav_with_sections or is_pure_region_nav):
+            return span
+
+        # 섹션 메뉴어가 붙지 않은 지역 나열 직후에 '4개 시도'·'공동'·'등'이 나오면 실제 문장으로 보호한다
+        if not is_nav_with_sections:
+            tail = text[match.end() : match.end() + 20]
+            if _NAV_SENTENCE_FOLLOW_RE.match(tail):
+                return span
+
+        return " "
+
+    cleaned = _NAV_MENU_RUN_RE.sub(_replace_if_nav, text)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def extract_explicit_date_from_text(text: str) -> Optional[datetime]:
+    """텍스트에서 명시적 기사 작성일(입력/등록/작성일 또는 미리보기 맨 앞 날짜 표기)을 추출한다.
+
+    1900년대 역사 회고 연도나 통계 비교 문구('2020년 대비', '2023년 기준')는 절대 잡지 않는다.
+    """
+    if not text:
+        return None
+    head = text[:400]
+    for pattern in (_EXPLICIT_DATELINE_RE, _LEADING_SNIPPET_DATE_RE):
+        match = pattern.search(head)
+        if not match:
+            continue
+        try:
+            year, month, day = int(match.group(1)), int(match.group(2)), int(match.group(3))
+            if 2000 <= year <= 2100:
+                return datetime(year, month, day)
+        except ValueError:
+            continue
+    return None
+
+
+def is_stale_origin_article(
+    article: Article,
+    *,
+    max_age_days: int = DEFAULT_MAX_ORIGIN_AGE_DAYS,
+    now: Optional[datetime] = None,
+) -> bool:
+    """원문 HTML·본문에서 확인된 실제 작성일이 기준 일수(기본 365일) 이상 오래된 옛날 기사인지 판정한다."""
+    if max_age_days <= 0:
+        return False
+    origin_dt = getattr(article, "origin_published_at", None)
+    if origin_dt is None:
+        origin_dt = extract_explicit_date_from_text(article.summary or "")
+    if origin_dt is None:
+        return False
+    ref_now = now or datetime.now()
+    origin_naive = origin_dt.replace(tzinfo=None) if origin_dt.tzinfo is not None else origin_dt
+    ref_naive = ref_now.replace(tzinfo=None) if ref_now.tzinfo is not None else ref_now
+    return (ref_naive - origin_naive).days >= max_age_days
+
+
 def _strip_trailing_media_suffix(title: str) -> str:
     """지역명 판정 시 제목 끝의 짧은 매체명 꼬리표(' - 경남포스트' 등)를 제거한다."""
     stripped = _TRAILING_SHORT_MEDIA_RE.sub("", title).strip()
@@ -620,7 +768,8 @@ def has_strong_gyeongnam_evidence(
     """
     if not text:
         return False
-    cleaned = _AMBIGUOUS_YANGSAN_PLACE_RE.sub(" ", text)
+    cleaned = strip_navigation_region_menu(text)
+    cleaned = _AMBIGUOUS_YANGSAN_PLACE_RE.sub(" ", cleaned)
     if _find_keyword_in_text(cleaned, STRONG_YANGSAN_KEYWORDS):
         return True
     strong_gn_kws = [
@@ -716,8 +865,17 @@ def get_collect_exclude_reason(
             if age_days >= max_age_days:
                 return f"오래된 게시물({age_days}일 전)"
 
+        max_origin_age_days = rules.get("max_origin_age_days", DEFAULT_MAX_ORIGIN_AGE_DAYS)
+        if isinstance(max_origin_age_days, int) and max_origin_age_days > 0 and clean_summary:
+            origin_dt = extract_explicit_date_from_text(clean_summary)
+            if origin_dt is not None:
+                ref_naive = ref_now.replace(tzinfo=None) if ref_now.tzinfo is not None else ref_now
+                if (ref_naive - origin_dt).days >= max_origin_age_days:
+                    return f"과거 작성 게시물({origin_dt.strftime('%Y-%m-%d')})"
+
     # 경남 전용 비신뢰 수집처(구글 알리미 등) 필터링
     if scope == "gyeongnam" and is_untrusted:
+        summary_no_nav = strip_navigation_region_menu(clean_summary)
         # 1) 양산(대량 생산, 量産) 동음이의어 차단:
         #    양산 지명 근거가 제목·요약에 전혀 없고 대량생산·산업/IT 맥락이면 수집 제외
         yangsan_cfg = rules.get("yangsan_homonym_exclude") or {}
@@ -726,7 +884,7 @@ def get_collect_exclude_reason(
                 str(s).strip() for s in (yangsan_cfg.get("sources") or []) if str(s).strip()
             }
             if source and source in target_sources:
-                combined_text = f"{clean_title} {clean_summary}".strip()
+                combined_text = f"{clean_title} {summary_no_nav}".strip()
                 place_kws = yangsan_cfg.get("place_keywords") or []
                 mass_kws = yangsan_cfg.get("mass_production_keywords") or []
                 if not _find_keyword_in_text(combined_text, place_kws):
@@ -734,7 +892,7 @@ def get_collect_exclude_reason(
                     if matched_mass:
                         return f"양산 대량생산 동음이의어({matched_mass})"
 
-        # 2) 타 시도 기사 차단 (제목 우선 검사 후, 짧은 미리보기 summary까지 보조 검사)
+        # 2) 타 시도 기사 차단 (제목 우선 검사 후, 메뉴 조각을 정리한 미리보기 summary까지 보조 검사)
         #    제목 끝 매체명("- 경남포스트", "- 투데이충남")은 지역명 오판을 막기 위해 걷어내고 검사한다.
         other_region_kws = rules.get("other_region_exclude_keywords") or []
         gn_region_kws = rules.get("gyeongnam_region_keywords") or DEFAULT_GYEONGNAM_REGION_KEYWORDS
@@ -744,10 +902,10 @@ def get_collect_exclude_reason(
         if matched_other_in_title and not has_strong_gyeongnam_evidence(title_for_region, gn_region_kws):
             return f"타 시도 기사({matched_other_in_title})"
 
-        if clean_summary:
-            matched_other_in_summary = _find_keyword_in_text(clean_summary, other_region_kws)
+        if summary_no_nav:
+            matched_other_in_summary = _find_keyword_in_text(summary_no_nav, other_region_kws)
             if matched_other_in_summary:
-                combined_for_region = f"{title_for_region} {clean_summary}"
+                combined_for_region = f"{title_for_region} {summary_no_nav}"
                 if not has_strong_gyeongnam_evidence(combined_for_region, gn_region_kws):
                     return f"타 시도 기사({matched_other_in_summary})"
 
@@ -1025,7 +1183,8 @@ def collect_from_feed(
                 continue
 
             # 비신뢰 수집처(구글 알리미 등) 또는 google.com/url 리다이렉트 주소는
-            # 커뮤니티·SNS·목록/태그 페이지 여부를 실제 주소 기준으로 걸러낸다.
+            # 커뮤니티·SNS·목록/태그 페이지 여부를 실제 주소 기준으로 걸러내고,
+            # 미리보기에 섞인 사이트 상단 지역 메뉴 조각을 정리한다.
             if is_untrusted or _is_google_redirect_url(link):
                 if rules is None:
                     rules = load_collect_exclude_rules()
@@ -1045,6 +1204,8 @@ def collect_from_feed(
                         f"[{name}] 수집 제외 ({exclude_reason}): {title[:40]}"
                     )
                     continue
+                if summary:
+                    summary = strip_navigation_region_menu(summary)
 
             article = Article(
                 title=title,

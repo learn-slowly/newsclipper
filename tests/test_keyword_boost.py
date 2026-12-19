@@ -520,3 +520,48 @@ def test_제목에_타시도_지자체명이_있고_확실한_경남근거가_�
     assert joint_city.scope == "both"
     assert real_yangsan.importance == 4
     assert real_yangsan.scope == "both"
+
+
+def test_구글알리미_상단지역메뉴_조각과_경남근거없는_경남알리미는_교차가산과_both승격을_막는다():
+    """12/19 실사례: 사이트 상단 지역 메뉴 조각이 섞이거나 경남 근거가 없는 경남 비신뢰 알리미는 가산·both 승격을 막는다."""
+    # 1. 타임뉴스: 상단 메뉴('경상남도 전라북도 전남광주 세종 · 정치 · 사회...')만 있고 실제 경남 근거 없음
+    timenews = Article(
+        title="“나선특구서 '중국산' 둔갑”…CSIS 보고서 “北 강제노동 제품, 글로벌 공급망 유입” | 타임뉴스",
+        url="https://www.google.com/url?url=https://www.timenews.co.kr/news/1",
+        source="구글알리미-경상남도노동",
+        summary="... 경상남도 전라북도 전남광주 세종 · 정치 · 사회 · 생활경제 · 자치· ...",
+    )
+    timenews.category = "labor"
+    timenews.importance = 3
+    timenews.scope = "national"
+
+    # 2. 서울Pn: 경남 비신뢰 알리미 유입이지만 제목·요약에 경남 근거 전혀 없음
+    seoulpn = Article(
+        title="김문수 위원장, “MZ세대 노조, 노동운동의 새로운 변화의 바람” - 서울Pn",
+        url="https://go.seoul.co.kr/news/prnewsView.php?id=301729&section=&page=3571",
+        source="구글알리미-경상남도노동",
+        summary="경제사회노동위원회가 MZ세대 노조와 간담회를 열고 노동운동의 변화를 논의했다.",
+    )
+    seoulpn.category = "labor"
+    seoulpn.importance = 3
+    seoulpn.scope = "national"
+
+    # 3. 같은 경남 비신뢰 알리미라도 제목·요약에 실제 경남 근거가 있으면 정상 교차 가산 및 both 승격 허용
+    real_gn_alert = Article(
+        title="창원 국가산단 하청 노동자 임금체불 해결 촉구",
+        url="https://www.google.com/url?url=https://www.idomin.com/news/99",
+        source="구글알리미-경상남도노동",
+        summary="창원 국가산단 사업장 하청 노동자들이 임금체불 대책 마련을 촉구했다.",
+    )
+    real_gn_alert.category = "labor"
+    real_gn_alert.importance = 3
+    real_gn_alert.scope = "national"
+
+    apply_keyword_boost([timenews, seoulpn, real_gn_alert])
+
+    assert timenews.importance == 3
+    assert timenews.scope == "national"
+    assert seoulpn.importance == 3
+    assert seoulpn.scope == "national"
+    assert real_gn_alert.importance == 4
+    assert real_gn_alert.scope == "both"

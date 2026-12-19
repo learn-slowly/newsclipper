@@ -681,6 +681,8 @@ collect_exclude:
     - /pdf/
     - ".pdf"
     - pdf/php/check.php
+    # 옛날 보도자료 페이지 번호 재색인 아카이브 차단 (2026-12-19 추가 — 서울Pn 등 수년 전 보도자료 재유입 방지)
+    - prnewsView.php
   # 비신뢰 수집처에서 이 글자 수 미만인 비정상 짧은 제목(매체명 단독 목록 페이지 등) 제외
   min_title_length: 5
   # 비신뢰 수집처(trusted: false)에서 매체 소개 문구 등으로 깨진 제목 차단 (2026-12-07 추가)
@@ -730,6 +732,8 @@ collect_exclude:
   stale_title_min_year_gap: 2
   # 비신뢰 수집처에서 RSS 발행일(published_at)이 이 일수보다 오래된 게시물은 제외
   max_published_age_days: 30
+  # 수집 미리보기·원문 HTML에서 확인되는 실제 작성일이 이 일수 이상 오래된 옛날 기사는 제외 (2026-12-19 추가)
+  max_origin_age_days: 365
   # 경남 전용 비신뢰 수집처(scope: gyeongnam, trusted: false)에서 제외할 타 시도 키워드 (2026-12-05 추가, 2026-12-06 보완)
   # 제목·짧은 미리보기(summary)에 아래 타 시도 키워드가 있고 경남 지역명(gyeongnam_region_keywords)이 없을 때 수집 단계에서 제외한다.
   # 주의: 부산·울산은 부울경 권역 정책상 제외 키워드에 넣지 않는다.
