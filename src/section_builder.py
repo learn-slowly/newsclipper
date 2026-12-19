@@ -11,6 +11,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from difflib import SequenceMatcher
 from functools import lru_cache
 import re
@@ -19,8 +20,21 @@ from loguru import logger
 
 from src import MIN_CONTENT_LENGTH
 from src.classify import resolve_justice_party_category
-from src.collect import Article, _is_google_redirect_url, is_google_news_article_url, is_video_url
+from src.collect import (
+    DEFAULT_MAX_ORIGIN_AGE_DAYS,
+    Article,
+    _is_google_redirect_url,
+    is_google_news_article_url,
+    is_stale_origin_article,
+    is_video_url,
+    strip_navigation_region_menu,
+)
 from src.keyword_boost import DEFAULT_OPINION_TITLE_PATTERNS, is_opinion_title, load_keywords
+from src.summarize import (
+    LOW_CONTENT_SUMMARY,
+    _build_low_content_summary,
+    _is_truncated_preview,
+)
 
 
 # 같은 사건으로 묶는 제목 유사도 임계값
@@ -73,7 +87,12 @@ RESPONSE_NEEDED_PRIORITY: dict[str, int] = {
 }
 
 # 비교용 제목 정규화 패턴 (화면 표시용 article.title은 절대 수정하지 않음)
+# 다단 경로·매체 꼬리표(예: " - NEWS > 상세 | MBC경남", " | 뉴스 > 사회 | OO일보") 선제 제거
+_TRAILING_BREADCRUMB_MEDIA_RE = re.compile(
+    r"\s+[-|ㅣ]\s+[^-|ㅣ]*>[^-|ㅣ]*(?:\s+[-|ㅣ]\s+[^-|ㅣ]+)*$"
+)
 _TRAILING_MEDIA_RE = re.compile(r"\s+[-|ㅣ]\s+[^-|ㅣ]+$")
+_TRAILING_PIPE_SEGMENT_RE = re.compile(r"\s+[|ㅣ]\s+[^-|ㅣ]{1,20}$")
 _LEADING_BRACKET_TAG_RE = re.compile(r"^(?:\[[^\]]+\]\s*)+")
 # 언론 제목 한자 약어 비교 전용 변환 규칙 (오치환 없는 대표 약어만 선별, _SHARED_SUFFIX_ABBREV_RE보다 먼저 적용)
 # 예: "부산·경남銀" → "부산·경남은행" → "부산은행 경남은행"
@@ -128,6 +147,10 @@ _CANONICAL_PHRASE_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"파업예고"), "파업 예고"),
     (re.compile(r"예비(?:차량|버스)"), "예비차량"),
     (re.compile(r"소형모듈원전"), "소형모듈원자로"),
+    # 2026-12-19 보강: 주요 한글/영문 약어 표기 통일 (AAV↔미래항공기체, UAM↔도심항공교통, SMR↔소형모듈원자로)
+    (re.compile(r"(?<![A-Za-z0-9])aav(?![A-Za-z0-9])", re.IGNORECASE), "미래항공기체"),
+    (re.compile(r"(?<![A-Za-z0-9])uam(?![A-Za-z0-9])", re.IGNORECASE), "도심항공교통"),
+    (re.compile(r"(?<![A-Za-z0-9])smr(?![A-Za-z0-9])", re.IGNORECASE), "소형모듈원자로"),
 )
 
 # 방송 원고·통신사 바이라인·언론사 저작권 고지 등 본문 정형 잡음 제거 패턴
@@ -164,6 +187,20 @@ _STAGE_RESOLUTION_KEYWORDS = (
 _STAGE_PRE_EVENT_KEYWORDS = (
     "파업예고", "파업 예고", "총파업 예고", "총파업 대비", "비상수송", "비상상황실",
     "심사 돌입", "심의 돌입", "협상결렬", "협상 결렬", "파업 초읽기", "파업 기로",
+)
+# 중대재해·사고 전개 전환 보호 키워드 (진행·구조 중 → 사망 확인·행정조치 전환)
+_STAGE_ACCIDENT_ONGOING_KEYWORDS: tuple[str, ...] = (
+    "고립", "실종", "매몰", "구조 중", "구조중", "구조 작업", "구조작업",
+    "인명 구조", "인명구조", "구조 나서", "구조 총력", "수색 중", "수색중",
+)
+# '구조' 단독 표현 중 비(非)인명구조 문맥(구조조정·구조적·산업구조 등) 오탐 방지용 제외어
+_NON_RESCUE_STRUCTURE_WORDS: tuple[str, ...] = (
+    "구조조정", "구조적", "구조개혁", "구조 개혁", "구조개편", "구조 개편",
+    "구조물", "지배구조", "산업구조", "임금구조", "고용구조", "인구구조",
+    "재정구조", "수익구조", "유통구조", "사회구조", "권력구조", "경제구조", "인력구조",
+)
+_STAGE_ACCIDENT_OUTCOME_KEYWORDS: tuple[str, ...] = (
+    "사망", "숨져", "숨진", "시신", "특별감독", "작업중지", "작업 중지",
 )
 
 # 날짜·순번·비율·순수 금액/수치 토큰 판별 (본문 고유 텍스트 핵심어에서 제외해 숫자 중복 카운트 및 날짜 오탐 방지)
@@ -242,18 +279,25 @@ _BROAD_BODY_WORDS = frozenset({
     "여부", "그대로", "신규", "시는", "도는", "군은", "받고", "활용한", "종합적", "정지",
 })
 
-# 6자 이상 복합어라도 단독 일치만으로 병합하지 않을 기관·단체 접미사 (예: 달빛어린이병원 등 오병합 방지)
+# 6자 이상 복합어라도 단독 일치만으로 병합하지 않을 기관·단체·법안·시설 접미사
+# (예: 달빛어린이병원·초광역특구법·석탄화력발전소 등 단일 단어 오병합·오삭제 방지)
 _ORG_TOKEN_SUFFIXES = (
     "은행", "공사", "공단", "병원", "학교", "협회", "재단", "센터",
     "의회", "교육청", "위원회", "구청", "시청", "도청", "경찰청",
     "조합", "노조", "그룹", "지주", "도당", "시당", "정당", "구단",
+    "법", "특별법", "특구법", "개정안", "조례안", "시행령", "기본법", "지원법",
+    "발전소", "공항", "항만", "산단", "산업단지",
+    "대책위", "협의회", "추진단", "운동본부", "연대회의", "체계", "시스템",
 )
+
+# 48시간 회차 간 저유사도 중복 삭제에서도 단독 일치로 인정하는 명시적 단일 현안 복합어
+_UNIQUE_CROSS_RUN_COMPOUNDS = frozenset({"돌려막기예산", "지방노동감독"})
 
 # 경남도 단일 고유 자산·현안 명사 (양쪽 제목 모두 경남/경남도 맥락일 때 같은 사안으로 인정)
 _UNIQUE_PROVINCIAL_ISSUE_TOKENS = frozenset({"병원선"})
 
-# 사건 고유 핵심어 추출 시 추가 제외할 상임위·예산·연도·타시도·상투어
-# (서로 다른 상임위 심사나 일반 기관 보도 오병합 방지)
+# 사건 고유 핵심어 추출 시 추가 제외할 상임위·예산·연도·타시도·상투어·반복 일반 주제어
+# (서로 다른 상임위 심사·기관 보도·일반 주제어 2개 조합 오병합·오삭제 방지)
 _EXTRA_GENERIC_EVENT_WORDS = frozenset({
     "교육", "학교", "학생", "국비", "사업", "추경", "본예산", "예산", "예산안",
     "위원회", "교육위", "교육위원회", "문화복지위", "문화복지위원회",
@@ -273,6 +317,12 @@ _EXTRA_GENERIC_EVENT_WORDS = frozenset({
     "기자", "언론", "매체", "보도", "속보", "단독", "사설", "칼럼",
     "서울", "경기", "인천", "대전", "대구", "광주", "세종", "강원",
     "충북", "충남", "전북", "전남", "경북", "제주", "전남광주",
+    # 2026-12-19 보강: 여러 별개 사건에 반복 등장하는 일반 주제어(단독·2개 조합 오탐 차단)
+    "노동", "노동자", "근로자", "작업자", "사망", "사망사고", "숨져", "창고", "현장", "사고", "산재",
+    "기후", "위기", "기후위기", "환경", "탄소", "탄소중립", "폐지", "전환", "대응체계",
+    "탄핵", "책임", "정치", "정치적", "법안", "특검",
+    "직장", "직장내", "괴롭힘", "직장내괴롭힘",
+    "ai", "인공지능", "데이터센터", "플랫폼", "체계", "시스템",
 })
 _YEAR_TOKEN_RE = re.compile(r"^\d{4}년?도?$")
 _PURE_NUMBER_RE = re.compile(r"^\d+$")
@@ -293,6 +343,9 @@ _GENERIC_TITLE_WORDS = frozenset({
     "진주", "진주시", "진주시의회", "진주시장", "진주시청",
     "거제", "거제시", "거제시의회", "거제시장", "거제시청",
     "통영", "통영시", "밀양", "밀양시", "사천", "사천시", "마산", "진해",
+    "의령", "의령군", "함안", "함안군", "창녕", "창녕군", "고성", "고성군",
+    "남해", "남해군", "하동", "하동군", "산청", "산청군", "함양", "함양군",
+    "거창", "거창군", "합천", "합천군", "군수", "군청",
     "부산", "울산", "전국", "지역", "도내", "시민", "도민",
     "내년", "올해", "오늘", "내일", "지난", "최근", "내년부터", "앞으로", "역대", "최대",
     "촉구", "발표", "추진", "개최", "운영", "지원", "강화", "대책", "방안",
@@ -819,6 +872,136 @@ def replace_failed_primary_articles(
     return replaced_count
 
 
+def is_unreadable_untrusted_google_article(
+    article: Article,
+    trusted_sources: set[str] | None = None,
+) -> bool:
+    """Step 5-b 이후에도 본문 확보가 완전 실패해 빈 요약만 남는 비신뢰 구글 알리미·구글 뉴스 일반 기사인지 판정한다.
+
+    - 유튜브 등 영상 보도(is_video_url)는 2026-12-04 결정에 따라 제외 대상이 아니다.
+    - 신뢰 매체(trusted_sources) 기사나 본문 보완 성공 기사(body_fetched=True)는 제외하지 않는다.
+    - 미해석 구글 뉴스 중계 주소 또는 요약 직전 보완 실패로 '본문을 가져오지 못했습니다' 빈 요약만
+      남게 되는 비신뢰 구글 알리미·구글 뉴스 기사만 True를 반환한다.
+    """
+    if is_video_url(article.url):
+        return False
+    if trusted_sources is not None and article.source in trusted_sources:
+        return False
+
+    source = article.source or ""
+    is_google_source = (
+        source.startswith(("구글알리미", "구글뉴스"))
+        or _is_google_redirect_url(article.url)
+        or is_google_news_article_url(article.url)
+    )
+    if not is_google_source:
+        return False
+
+    if is_google_news_article_url(article.url) and not getattr(article, "body_fetched", False):
+        return True
+    if getattr(article, "body_fetched", False):
+        return False
+
+    cleaned_summary = strip_navigation_region_menu((article.summary or "").strip())
+    is_low = (
+        bool(getattr(article, "low_content", False))
+        or len(cleaned_summary) < MIN_CONTENT_LENGTH
+        or _is_truncated_preview(cleaned_summary)
+    )
+    if not is_low:
+        return False
+    return _build_low_content_summary(cleaned_summary, article.title) == LOW_CONTENT_SUMMARY
+
+
+def filter_unusable_groups(
+    sections: list[Section],
+    *,
+    trusted_sources: set[str] | None = None,
+    max_origin_age_days: int = DEFAULT_MAX_ORIGIN_AGE_DAYS,
+    now: datetime | None = None,
+) -> tuple[list[Section], list[Article]]:
+    """Step 5-b 직후 발송 불가 묶음(빈 요약 비신뢰 구글 기사·수년 전 옛날 원문 기사)을 정리한다.
+
+    1. 대표 기사가 옛날 원문 기사(origin_published_at 기준)이거나 빈 요약 비신뢰 구글 기사인 경우,
+       같은 묶음(group.related)에 정상 대체 기사가 있으면 대표 기사를 교체한다.
+    2. 대체할 묶음 기사가 없는 단독 기사는 발송 목록에서 제외하고 dropped 목록으로 돌려준다.
+    3. 시군 소식(subsections)과 일반 섹션(groups·articles)을 동기화하고 빈 섹션을 제거한다.
+
+    Returns:
+        (정리된 섹션 리스트, 제외된 기사 리스트)
+    """
+    if not sections:
+        return [], []
+
+    def _is_unusable(art: Article) -> bool:
+        if is_stale_origin_article(art, max_age_days=max_origin_age_days, now=now):
+            return True
+        return is_unreadable_untrusted_google_article(art, trusted_sources=trusted_sources)
+
+    def _keep_or_swap_group(group: ArticleGroup) -> bool:
+        if not _is_unusable(group.primary):
+            return True
+        usable_related = [a for a in group.related if not _is_unusable(a)]
+        if usable_related:
+            old_primary = group.primary
+            best = max(usable_related, key=_primary_sort_key)
+            group.primary = best
+            group.related = [a for a in usable_related if a is not best]
+            logger.info(
+                f"  대표 기사 교체(발송 불가 대표 정리): "
+                f"[{old_primary.source}] → [{best.source}] {best.title[:40]}"
+            )
+            return True
+        return False
+
+    updated_sections: list[Section] = []
+    dropped_articles: list[Article] = []
+    dropped_group_count = 0
+
+    for section in sections:
+        if section.subsections:
+            new_subsections: list[tuple[str, list[ArticleGroup]]] = []
+            for region, region_groups in section.subsections:
+                kept_region_groups: list[ArticleGroup] = []
+                for group in region_groups:
+                    if _keep_or_swap_group(group):
+                        kept_region_groups.append(group)
+                    else:
+                        dropped_group_count += 1
+                        dropped_articles.extend(group.all_articles)
+                        logger.info(
+                            f"  발송 제외(본문 미확보·구기사): [{group.primary.source}] {group.primary.title[:45]}"
+                        )
+                if kept_region_groups:
+                    new_subsections.append((region, kept_region_groups))
+            new_groups = [g for _r, gs in new_subsections for g in gs]
+            if new_groups:
+                section.subsections = new_subsections
+                section.groups = new_groups
+                section.articles = [a for g in new_groups for a in g.all_articles]
+                updated_sections.append(section)
+        else:
+            kept_groups: list[ArticleGroup] = []
+            for group in section.groups:
+                if _keep_or_swap_group(group):
+                    kept_groups.append(group)
+                else:
+                    dropped_group_count += 1
+                    dropped_articles.extend(group.all_articles)
+                    logger.info(
+                        f"  발송 제외(본문 미확보·구기사): [{group.primary.source}] {group.primary.title[:45]}"
+                    )
+            if kept_groups:
+                section.groups = kept_groups
+                section.articles = [a for g in kept_groups for a in g.all_articles]
+                updated_sections.append(section)
+
+    if dropped_group_count:
+        logger.info(f"  발송 불가 묶음 제외 완료: {dropped_group_count}건")
+
+    return updated_sections, dropped_articles
+
+
 def revalidate_justice_party_sections(sections: list[Section]) -> list[Section]:
     """Step 5-b 원문 보완 직후 정의당(섹션 7·8) 묶음을 재검증해 오분류를 재배치·제외한다.
 
@@ -1252,7 +1435,13 @@ def normalize_title_for_comparison(title: str) -> str:
     - 따옴표·가운뎃점·별표(`*`)·말줄임표 등 기호를 공백으로 정리
     """
     text = (title or "").strip()
+    text = _TRAILING_BREADCRUMB_MEDIA_RE.sub("", text).strip()
     text = _TRAILING_MEDIA_RE.sub("", text).strip()
+    while _TRAILING_PIPE_SEGMENT_RE.search(text):
+        stripped = _TRAILING_PIPE_SEGMENT_RE.sub("", text).strip()
+        if not stripped:
+            break
+        text = stripped
     text = _LEADING_BRACKET_TAG_RE.sub("", text).strip()
     for pattern, replacement in _MEDIA_HANJA_RULES:
         text = pattern.sub(replacement, text)
@@ -1308,12 +1497,13 @@ def _extract_specific_tokens(normalized_title: str) -> set[str]:
 
 
 def extract_event_tokens(canonical_title: str) -> set[str]:
-    """동의어 통일 제목에서 상임위·예산·연도·타시도·정당 조직명·상투어를 제외한 사건 고유 핵심어를 뽑는다."""
+    """동의어 통일 제목에서 상임위·예산·연도·타시도·정당 조직명·상투어·일반 주제어를 제외한 사건 고유 핵심어를 뽑는다."""
     tokens = _extract_specific_tokens(canonical_title)
     return {
         token
         for token in tokens
         if token not in _EXTRA_GENERIC_EVENT_WORDS
+        and token.lower() not in _EXTRA_GENERIC_EVENT_WORDS
         and not _YEAR_TOKEN_RE.match(token)
         and not _PURE_NUMBER_RE.match(token)
         and not _PARTY_CHAPTER_TOKEN_RE.match(token)
@@ -1370,13 +1560,17 @@ def _matches_by_event_tokens(
     exact_shared: set[str],
     matched_shared: set[str],
     best_sim: float,
+    *,
+    strict: bool = False,
 ) -> bool:
     """글자 순서 유사도가 낮아도(0.15+) 고유 사건 핵심어가 충분히 겹치는 같은 사안인지 판정한다.
 
-    오병합 방지 조건:
+    오병합·오삭제 방지 조건:
     - 사설·칼럼·기고와 스트레이트 보도 간 저유사도 오병합 방지
     - 시군 단독 기사와 전국 일반 기사 간 범위 불일치(예: 김해 달빛어린이병원 vs 전국 달빛어린이병원) 방지
-    - 단순 기관명 1개 일치(예: 경남은행 캠페인 vs 경남은행 합병)는 절대 통과시키지 않는다
+    - 단순 기관명·법안명·시설명 1개 일치(예: 경남은행 캠페인, 초광역특구법, 석탄화력발전소)는 절대 통과시키지 않는다
+    - strict=True(48시간 회차 간 사전 삭제)는 같은 회차 묶기보다 보수적으로 판정해
+      임의의 6자 복합어 1개나 짧은 2자 핵심어 조합만으로 사전 삭제하지 않는다.
     """
     if best_sim < EVENT_TOKEN_MIN_SIMILARITY:
         return False
@@ -1390,19 +1584,28 @@ def _matches_by_event_tokens(
         return False
 
     # 1. 사건 고유 핵심어 2개 이상 정확 일치 (예: 의무경비+미편성, 사천공항+국제공항, 나동연+사법리스크, 경남은행+통합, 경남FC+개혁)
+    #    strict(48시간 삭제)에서는 짧은 2자 단어 2개만 겹치는 우연 일치를 막기 위해 합산 5자 이상을 요구한다.
     if len(exact_shared) >= 2:
-        return True
+        if not strict or sum(len(token) for token in exact_shared) >= EVENT_TOKEN_MATCHED_MIN_CHARS:
+            return True
 
     # 2. 정확 일치 1개 + 복합어 포함 일치 1개 이상 & 합산 길이 5자 이상 (예: 병원선 + 의료/의료기관)
+    #    strict(48시간 삭제)에서는 정확 일치 핵심어가 3자 이상 고유어일 때만 허용해 일반 2자 단어 오삭제를 막는다.
     if (
         len(exact_shared) >= 1
         and len(matched_shared) >= 2
         and sum(len(token) for token in matched_shared) >= EVENT_TOKEN_MATCHED_MIN_CHARS
     ):
-        return True
+        if not strict or any(len(token) >= 3 for token in exact_shared):
+            return True
 
-    # 3. 6자 이상 고유 정책·사건 복합명사 정확 일치 (예: 지방노동감독, 돌려막기예산, 아동급식카드)
-    if any(_is_specific_event_compound(token) for token in exact_shared):
+    # 3. 6자 이상 고유 정책·사건 복합명사 정확 일치
+    #    - strict=False(같은 회차 묶기): 기관·법안·시설 접미사를 제외한 고유 복합명사 허용
+    #    - strict=True(48시간 삭제): 임의의 6자 복합어 1개만으로 삭제하지 않고 명시된 단일 현안 복합어만 허용
+    if strict:
+        if bool(exact_shared & _UNIQUE_CROSS_RUN_COMPOUNDS):
+            return True
+    elif any(_is_specific_event_compound(token) for token in exact_shared):
         return True
 
     # 4. 광역 경남 고유 단일 자산·현안 명사 일치 (예: 경남도 병원선)
@@ -1410,6 +1613,24 @@ def _matches_by_event_tokens(
         return True
 
     return False
+
+
+def has_accident_ongoing_keyword(text: str) -> bool:
+    """제목에 중대재해·사고의 진행·구조 단계 표현(고립·실종·매몰·구조 등)이 있는지 확인한다."""
+    raw = text or ""
+    if any(kw in raw for kw in _STAGE_ACCIDENT_ONGOING_KEYWORDS):
+        return True
+    # '구조조정'·'구조적'·'산업구조' 등 비(非)인명구조 문맥을 걷어낸 뒤 '구조'가 남아 있으면 구조 단계로 본다
+    masked = raw
+    for non_rescue in _NON_RESCUE_STRUCTURE_WORDS:
+        masked = masked.replace(non_rescue, " ")
+    return "구조" in masked
+
+
+def has_accident_outcome_keyword(text: str) -> bool:
+    """제목에 중대재해·사고의 사망 확인·행정조치 전환 표현(사망·숨져·시신·특별감독·작업중지)이 있는지 확인한다."""
+    raw = text or ""
+    return any(kw in raw for kw in _STAGE_ACCIDENT_OUTCOME_KEYWORDS)
 
 
 def _extract_local_conflict_regions(normalized_title: str) -> set[str]:
