@@ -2,7 +2,7 @@
 주간 요약 보고서 생성 모듈
 
 지난 7일간 DB에 저장된 기사 데이터를 집계하여
-Sonnet 4.6으로 주간 뉴스 트렌드 및 핵심 이슈 요약 보고서를 생성한다.
+Sonnet 5.5로 주간 뉴스 트렌드 및 핵심 이슈 요약 보고서를 생성한다.
 """
 
 import json
@@ -12,11 +12,16 @@ from pathlib import Path
 import anthropic
 from loguru import logger
 
+from src.claude_api import SUMMARY_MODEL, extract_text
 from src.storage import Storage
 
 # 주간 요약 프롬프트 파일 경로
 PROMPT_PATH = Path(__file__).parent / "prompts" / "weekly_summary.txt"
-SONNET_MODEL = "claude-sonnet-4-6"
+# 주간 보고서 최대 토큰 수 (모델 내부 사고 토큰 포함)
+MAX_WEEKLY_TOKENS = 8000
+
+# 사고 깊이 — 일주일에 한 번이라 깊게 생각하게 둔다
+WEEKLY_EFFORT = "high"
 
 
 def _load_prompt() -> str:
@@ -91,14 +96,15 @@ def generate_weekly_summary(
 
     try:
         response = client.messages.create(
-            model=SONNET_MODEL,
-            max_tokens=1500,
+            model=SUMMARY_MODEL,
+            max_tokens=MAX_WEEKLY_TOKENS,
+            output_config={"effort": WEEKLY_EFFORT},
             messages=[{"role": "user", "content": prompt}],
         )
 
         tokens_in = response.usage.input_tokens
         tokens_out = response.usage.output_tokens
-        summary_text = response.content[0].text.strip()
+        summary_text = extract_text(response)
 
         logger.info(
             f"주간 요약 생성 완료 (기사 {len(recent_articles)}건, 토큰 In: {tokens_in}, Out: {tokens_out})"

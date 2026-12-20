@@ -29,7 +29,7 @@ def test_generate_weekly_summary(mock_anthropic_class):
     mock_anthropic_class.return_value = mock_client
 
     mock_response = MagicMock()
-    mock_response.content = [MagicMock(text="요약 본문 테스트")]
+    mock_response.content = [MagicMock(type="text", text="요약 본문 테스트")]
     mock_response.usage.input_tokens = 100
     mock_response.usage.output_tokens = 50
     mock_client.messages.create.return_value = mock_response
@@ -49,7 +49,7 @@ def test_generate_weekly_summary(mock_anthropic_class):
     assert tokens_out == 50
     create_kwargs = mock_client.messages.create.call_args.kwargs
     assert "temperature" not in create_kwargs
-    assert create_kwargs["max_tokens"] == 1500
+    assert create_kwargs["max_tokens"] == 8000
     assert "messages" in create_kwargs
 
 
@@ -62,9 +62,9 @@ def test_generate_weekly_summary_calls_messages_create_without_temperature(
     mock_anthropic_class.return_value = mock_client
 
     # 실제 SDK에서 temperature 인자가 들어오면 TypeError가 나는 상황을 재현
-    def _strict_create(*, model, max_tokens, messages):
+    def _strict_create(*, model, max_tokens, output_config, messages):
         resp = MagicMock()
-        resp.content = [MagicMock(text="주간 요약 완료")]
+        resp.content = [MagicMock(type="text", text="주간 요약 완료")]
         resp.usage.input_tokens = 200
         resp.usage.output_tokens = 80
         return resp

@@ -1,7 +1,7 @@
 """요약 모듈 테스트
 
-1. 비용 안전장치: 월 $30 한도 초과 시 요약 기준이 4→5점으로 올라가는 장치 검증.
-2. 응답 파싱·토큰 한도: max_tokens=1400 적용, 앞뒤 문구가 섞인 JSON 추출,
+1. 비용 안전장치: 월 $60 한도 초과 시 요약 기준이 4→5점으로 올라가는 장치 검증.
+2. 응답 파싱·토큰 한도: max_tokens=6000 적용, 앞뒤 문구가 섞인 JSON 추출,
    중간 잘림(stop_reason == "max_tokens") 및 파싱 실패 시 한국어 경고 로그 검증.
 실제 Claude API는 호출하지 않고 모킹한다.
 """
@@ -48,7 +48,10 @@ def _make_mock_client(
 ) -> MagicMock:
     """가짜 Anthropic 클라이언트 생성"""
     response = SimpleNamespace(
-        content=[SimpleNamespace(text=text)],
+        content=[
+            SimpleNamespace(type="thinking", thinking="", signature="sig"),
+            SimpleNamespace(type="text", text=text),
+        ],
         usage=SimpleNamespace(input_tokens=input_tokens, output_tokens=output_tokens),
         stop_reason=stop_reason,
     )
@@ -70,37 +73,37 @@ _MOCK_RESULT = {
 
 @patch("src.summarize.summarize_article", return_value=_MOCK_RESULT)
 def test_한도_미만이면_4점_기사_요약(mock_summarize):
-    """월 비용이 $30 미만이면 4점 기사도 요약한다"""
+    """월 비용이 $60 미만이면 4점 기사도 요약한다"""
     art = _make_article(importance=4)
-    summarize_articles([art], "fake-key", monthly_cost=29.99)
+    summarize_articles([art], "fake-key", monthly_cost=59.99)
     assert mock_summarize.called
 
 
 @patch("src.summarize.summarize_article", return_value=_MOCK_RESULT)
 def test_한도_도달하면_4점_기사_건너뜀(mock_summarize):
-    """월 비용이 $30 이상이면 4점 기사는 요약하지 않는다"""
+    """월 비용이 $60 이상이면 4점 기사는 요약하지 않는다"""
     art = _make_article(importance=4)
-    summarize_articles([art], "fake-key", monthly_cost=30.00)
+    summarize_articles([art], "fake-key", monthly_cost=60.00)
     assert not mock_summarize.called
 
 
 @patch("src.summarize.summarize_article", return_value=_MOCK_RESULT)
 def test_한도_도달해도_5점_기사는_요약(mock_summarize):
-    """월 비용이 $30 이상이어도 5점 기사는 요약한다"""
+    """월 비용이 $60 이상이어도 5점 기사는 요약한다"""
     art = _make_article(importance=5)
-    summarize_articles([art], "fake-key", monthly_cost=30.00)
+    summarize_articles([art], "fake-key", monthly_cost=60.00)
     assert mock_summarize.called
 
 
-def test_요약_호출시_max_tokens_1400_전달():
-    """Claude 호출 시 MAX_SUMMARY_TOKENS(1400)를 전달한다"""
-    assert MAX_SUMMARY_TOKENS == 1400
+def test_요약_호출시_max_tokens_6000_전달():
+    """Claude 호출 시 MAX_SUMMARY_TOKENS(6000)를 전달한다"""
+    assert MAX_SUMMARY_TOKENS == 6000
     client = _make_mock_client('{"summary": "핵심 요약입니다.", "comment": "도당 관점입니다."}')
     art = _make_article(importance=5)
 
     result = summarize_article(art, client, prompt_template=_SIMPLE_PROMPT)
 
-    assert client.messages.create.call_args.kwargs["max_tokens"] == 1400
+    assert client.messages.create.call_args.kwargs["max_tokens"] == 6000
     assert result["summary"] == "핵심 요약입니다."
     assert result["comment"] == "도당 관점입니다."
     assert result["tokens_in"] == 300

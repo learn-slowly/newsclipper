@@ -15,6 +15,7 @@ import anthropic
 from loguru import logger
 
 from src import MIN_CONTENT_LENGTH
+from src.claude_api import SUMMARY_MODEL, extract_text
 from src.collect import Article, is_video_url
 
 
@@ -66,10 +67,11 @@ TRUNCATED_ELLIPSIS_SUFFIXES: tuple[str, ...] = ("...", "…")
 
 
 # ── 상수 ────────────────────────────────────
-SONNET_MODEL = "claude-sonnet-4-6"
+# 요약 응답 최대 토큰 수 (모델 내부 사고 토큰도 포함되므로, JSON이 중간에 잘리지 않도록 여유 확보)
+MAX_SUMMARY_TOKENS = 6000
 
-# 요약 응답 최대 토큰 수 (5점 핵심 기사의 한국어 요약+코멘트가 JSON 중간에 잘리지 않도록 여유 확보)
-MAX_SUMMARY_TOKENS = 1400
+# 사고 깊이 — 짧은 요약이라 중간이면 충분하다
+SUMMARY_EFFORT = "medium"
 
 # 요약 프롬프트 파일 경로
 PROMPT_PATH = Path(__file__).parent / "prompts" / "summarize.txt"
@@ -81,7 +83,7 @@ IMPORTANCE_THRESHOLD = 4
 IMPORTANCE_THRESHOLD_HIGH = 5
 
 # 월 비용 한도 (달러)
-MONTHLY_COST_LIMIT = 30.0
+MONTHLY_COST_LIMIT = 60.0
 
 
 def _load_prompt() -> str:
@@ -251,8 +253,9 @@ def summarize_article(
 
     try:
         response = client.messages.create(
-            model=SONNET_MODEL,
+            model=SUMMARY_MODEL,
             max_tokens=MAX_SUMMARY_TOKENS,
+            output_config={"effort": SUMMARY_EFFORT},
             messages=[{"role": "user", "content": prompt}],
         )
 
@@ -260,7 +263,7 @@ def summarize_article(
         tokens_out = response.usage.output_tokens
         stop_reason = getattr(response, "stop_reason", None)
 
-        raw_text = response.content[0].text if response.content else ""
+        raw_text = extract_text(response)
         result = _parse_summary_json(raw_text)
 
         if stop_reason == "max_tokens":

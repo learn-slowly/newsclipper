@@ -2,17 +2,19 @@
 
 분류 성공/실패에 따라 classified_ok 플래그가 올바르게 세팅되는지 검증한다.
 이 플래그는 수집 단계 seen 기록(재수집 방지 + 장애 기사 복구)의 기준이 되므로 중요하다.
-OpenAI API 호출은 모두 모킹한다 — 실제 호출 금지(CLAUDE.md 규칙).
+Claude API 호출은 모두 모킹한다 — 실제 호출 금지(CLAUDE.md 규칙).
 """
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import anthropic
 import httpx
 
 from src.classify import (
     LOW_CONTENT_GUARD,
     PROMPT_PATH,
-    build_classify_messages,
+    build_classify_request,
     classify_article,
     normalize_source_for_classify,
     resolve_justice_party_category,
@@ -21,21 +23,29 @@ from src.classify import (
 from src.collect import Article
 
 
-def _make_client(text: str = None, raise_exc: Exception = None) -> MagicMock:
-    """OpenAI용 httpx 클라이언트 모킹 헬퍼"""
+def _make_client(text: str = "", raise_exc: Exception | None = None) -> MagicMock:
+    """Anthropic 클라이언트 모킹 헬퍼 (답 앞에 사고 블록이 먼저 오는 실제 응답 모양)"""
     client = MagicMock()
     if raise_exc is not None:
-        client.post.side_effect = raise_exc
+        client.messages.create.side_effect = raise_exc
     else:
-        resp = MagicMock()
-        resp.status_code = 200
-        resp.raise_for_status.return_value = None
-        resp.json.return_value = {
-            "choices": [{"message": {"content": text}}],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
-        }
-        client.post.return_value = resp
+        client.messages.create.return_value = SimpleNamespace(
+            content=[
+                SimpleNamespace(type="thinking", thinking="", signature="sig"),
+                SimpleNamespace(type="text", text=text),
+            ],
+            usage=SimpleNamespace(
+                input_tokens=10,
+                output_tokens=5,
+                cache_creation_input_tokens=0,
+                cache_read_input_tokens=1000,
+            ),
+        )
     return client
+
+
+def _connection_error() -> anthropic.APIConnectionError:
+    return anthropic.APIConnectionError(request=httpx.Request("POST", "https://api.anthropic.com"))
 
 
 # 본문 길이 가드를 넘기 위한 충분히 긴 요약
@@ -66,7 +76,7 @@ def test_분류_성공시_classified_ok_True():
 
 def test_API_오류시_classified_ok_False():
     """크레딧 소진 등 API 오류면 classified_ok=False (재시도 대상)"""
-    client = _make_client(raise_exc=httpx.ConnectError("connection failed"))
+    client = _make_client(raise_exc=_connection_error())
     result = classify_article(_make_article(), client, _TEMPLATE)
 
     assert result["classified_ok"] is False
@@ -75,13 +85,10 @@ def test_API_오류시_classified_ok_False():
 
 def test_HTTP_오류시_classified_ok_False():
     """서버가 오류 코드를 돌려주면 classified_ok=False"""
-    client = MagicMock()
-    resp = MagicMock()
-    resp.status_code = 429
-    resp.raise_for_status.side_effect = httpx.HTTPStatusError(
-        "rate limited", request=MagicMock(), response=MagicMock(status_code=429)
-    )
-    client.post.return_value = resp
+    request = httpx.Request("POST", "https://api.anthropic.com")
+    client = _make_client(raise_exc=anthropic.RateLimitError(
+        "rate limited", response=httpx.Response(429, request=request), body=None
+    ))
     result = classify_article(_make_article(), client, _TEMPLATE)
 
     assert result["classified_ok"] is False
@@ -135,7 +142,7 @@ def test_response_needed_잘못된_값_none으로():
 
 def test_분류_실패시_response_needed_none():
     """분류 실패(API 오류)면 response_needed도 기본값 none"""
-    client = _make_client(raise_exc=httpx.ConnectError("fail"))
+    client = _make_client(raise_exc=_connection_error())
     result = classify_article(_make_article(), client, _TEMPLATE)
     assert result["classified_ok"] is False
     assert result["response_needed"] == "none"
@@ -155,12 +162,12 @@ def test_분류_프롬프트에_정의당_핵심발언_논평_4점_기준이_있
     assert "정당 노선·진로·연대 논의" in prompt
     assert "주요 정책·예산 논평" in prompt
     assert "4점으로 분류한다" in prompt
-    messages = build_classify_messages(
+    messages = build_classify_request(
         Article(title="정의당 당대표 인터뷰", url="http://x/1", source="테스트", summary="요약"),
         prompt,
     )
-    assert [m["role"] for m in messages] == ["system", "user"]
-    assert "정의당 당대표 인터뷰" in messages[1]["content"]
+    assert messages["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert "정의당 당대표 인터뷰" in messages["messages"][0]["content"]
 
 
 def test_분류_프롬프트에_양산_대량생산_구분_규칙이_있다():
@@ -168,11 +175,11 @@ def test_분류_프롬프트에_양산_대량생산_구분_규칙이_있다():
     prompt = PROMPT_PATH.read_text(encoding="utf-8")
     assert "대량 생산(量産" in prompt
     assert "scope=gyeongnam으로 분류하지 말고 national로 처리한다" in prompt
-    messages = build_classify_messages(
+    messages = build_classify_request(
         Article(title="HBM4 양산 돌입", url="http://x/2", source="테스트", summary="반도체 양산"),
         prompt,
     )
-    assert "HBM4 양산 돌입" in messages[1]["content"]
+    assert "HBM4 양산 돌입" in messages["messages"][0]["content"]
 
 
 def test_분류_프롬프트에_일반_채용공고_1_2점_기준이_있다():
@@ -193,11 +200,11 @@ def test_분류_프롬프트에_부산울산단독_의전포토_사설상한_짧
     assert "최대 4점" in prompt
     assert "5점 금지" in prompt
     assert "100자 미만" in prompt
-    messages = build_classify_messages(
+    messages = build_classify_request(
         Article(title="부산시의회 청년예산 삭감", url="http://x/3", source="가야일보", summary="짧은 요약"),
         prompt,
     )
-    assert "부산시의회 청년예산 삭감" in messages[1]["content"]
+    assert "부산시의회 청년예산 삭감" in messages["messages"][0]["content"]
 
 
 def test_기본_분류_요청은_system과_user를_분리해_캐싱_접두사를_고정한다():
@@ -226,25 +233,26 @@ def test_기본_분류_요청은_system과_user를_분리해_캐싱_접두사를
     )
 
     classify_article(art1, client)
-    body1 = client.post.call_args.kwargs["json"]
+    body1 = client.messages.create.call_args.kwargs
     classify_article(art2, client)
-    body2 = client.post.call_args.kwargs["json"]
+    body2 = client.messages.create.call_args.kwargs
 
-    # 두 요청 모두 system + user 2개 메시지로 전송되며, system 접두사가 완전히 동일하다
-    assert [m["role"] for m in body1["messages"]] == ["system", "user"]
-    assert [m["role"] for m in body2["messages"]] == ["system", "user"]
-    assert body1["messages"][0]["content"] == body2["messages"][0]["content"]
-    assert "창원 공장 노동자 파업 돌입" not in body1["messages"][0]["content"]
-    assert "제목: 창원 공장 노동자 파업 돌입" in body1["messages"][1]["content"]
-    assert "출처: 경남도민일보" in body1["messages"][1]["content"]
-    assert LOW_CONTENT_GUARD not in body1["messages"][1]["content"]
+    # 두 요청 모두 system과 user로 나뉘어 전송되며, system 접두사가 완전히 동일하다
+    assert [m["role"] for m in body1["messages"]] == ["user"]
+    assert [m["role"] for m in body2["messages"]] == ["user"]
+    assert body1["system"] == body2["system"]
+    assert body1["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert "창원 공장 노동자 파업 돌입" not in body1["system"][0]["text"]
+    assert "제목: 창원 공장 노동자 파업 돌입" in body1["messages"][0]["content"]
+    assert "출처: 경남도민일보" in body1["messages"][0]["content"]
+    assert LOW_CONTENT_GUARD not in body1["messages"][0]["content"]
 
     # 본문 미확인 기사는 LOW_CONTENT_GUARD가 system이 아닌 user 메시지에만 붙는다
     assert art2.low_content is True
-    assert LOW_CONTENT_GUARD not in body2["messages"][0]["content"]
-    assert body2["messages"][1]["content"].startswith(LOW_CONTENT_GUARD)
-    assert "제목: 짧은 제목" in body2["messages"][1]["content"]
-    assert "요약: (요약 없음)" in body2["messages"][1]["content"]
+    assert LOW_CONTENT_GUARD not in body2["system"][0]["text"]
+    assert body2["messages"][0]["content"].startswith(LOW_CONTENT_GUARD)
+    assert "제목: 짧은 제목" in body2["messages"][0]["content"]
+    assert "요약: (요약 없음)" in body2["messages"][0]["content"]
 
 
 def test_커스텀_템플릿_호환성_유지():
@@ -256,7 +264,7 @@ def test_커스텀_템플릿_호환성_유지():
     result = classify_article(short_article, client, _TEMPLATE)
 
     assert result["classified_ok"] is True
-    sent_messages = client.post.call_args.kwargs["json"]["messages"]
+    sent_messages = client.messages.create.call_args.kwargs["messages"]
     assert len(sent_messages) == 1
     assert sent_messages[0]["role"] == "user"
     assert sent_messages[0]["content"].startswith(LOW_CONTENT_GUARD)
@@ -278,15 +286,15 @@ def test_구글알리미_출처는_키워드_꼬리표를_떼고_AI에_전달하
     )
 
     # 기본 system/user 분리 경로
-    messages = build_classify_messages(alert_article, prompt)
-    assert "출처: 구글알리미" in messages[1]["content"]
-    assert "구글알리미-정의당" not in messages[1]["content"]
+    messages = build_classify_request(alert_article, prompt)
+    assert "출처: 구글알리미" in messages["messages"][0]["content"]
+    assert "구글알리미-정의당" not in messages["messages"][0]["content"]
     assert alert_article.source == "구글알리미-정의당"
 
     # 커스텀 템플릿 경로
-    custom_messages = build_classify_messages(alert_article, _TEMPLATE)
-    assert "매체:구글알리미" in custom_messages[0]["content"]
-    assert "구글알리미-정의당" not in custom_messages[0]["content"]
+    custom_messages = build_classify_request(alert_article, _TEMPLATE)
+    assert "매체:구글알리미" in custom_messages["messages"][0]["content"]
+    assert "구글알리미-정의당" not in custom_messages["messages"][0]["content"]
     assert alert_article.source == "구글알리미-정의당"
 
 
@@ -361,7 +369,7 @@ def test_분류_프롬프트에_경남_핵심산업_지역경제_민생_분류_�
     assert "경남 가구 부채 급증" in prompt
     assert "regional_politics" in prompt
     assert "고용·노조·노동자" in prompt
-    messages = build_classify_messages(
+    messages = build_classify_request(
         Article(
             title="케이조선 매각 난항…지역 조선업 위기감 고조",
             url="http://example.com/kship",
@@ -370,5 +378,21 @@ def test_분류_프롬프트에_경남_핵심산업_지역경제_민생_분류_�
         ),
         prompt,
     )
-    assert [m["role"] for m in messages] == ["system", "user"]
-    assert "케이조선 매각 난항" in messages[1]["content"]
+    assert messages["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert "케이조선 매각 난항" in messages["messages"][0]["content"]
+
+
+def test_분류는_Haiku_5_5로_허용된_값만_받고_캐시_할인을_비용에_반영한다():
+    """모델·출력 형식 지정과, 캐시 읽기 토큰의 0.1배 환산을 확인한다."""
+    client = _make_client(
+        text='{"category":"labor","importance":4,"scope":"gyeongnam","response_needed":"none"}'
+    )
+    result = classify_article(_make_article(), client)
+
+    kwargs = client.messages.create.call_args.kwargs
+    assert kwargs["model"] == "claude-haiku-5-5"
+    schema = kwargs["output_config"]["format"]["schema"]
+    assert schema["properties"]["importance"]["enum"] == [1, 2, 3, 4, 5]
+    assert "temperature" not in kwargs
+    assert result["tokens_in"] == 110  # 새 토큰 10 + 캐시 읽기 1000 × 0.1
+    assert result["tokens_out"] == 5

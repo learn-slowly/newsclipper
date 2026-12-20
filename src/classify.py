@@ -1,19 +1,20 @@
 """
-1차 분류 모듈 (OpenAI GPT-5.6 Luna)
+1차 분류 모듈 (Claude Haiku 5.5)
 
-기사 제목+요약을 Luna에 넘겨서 카테고리·중요도·스코프를 분류한다.
-2026-08-08: Claude Haiku → GPT-5.6 Luna로 교체 (비교 시험 후 결정, 분류비 약 1/4).
-프롬프트와 검증 규칙은 Haiku 시절 그대로 유지한다.
+기사 제목+요약을 Haiku에 넘겨서 카테고리·중요도·스코프를 분류한다.
+2026-08-08: Claude Haiku → GPT-5.6 Luna로 교체.
+2026-12-20: GPT-5.6 Luna → Claude Haiku 5.5로 교체 (AI 호출을 Claude로 통일).
 """
 
 import json
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
-import httpx
+import anthropic
 from loguru import logger
 
 from src import MIN_CONTENT_LENGTH
+from src.claude_api import CLASSIFY_MODEL, billable_input_tokens, extract_text
 from src.collect import Article
 
 
@@ -26,13 +27,13 @@ LOW_CONTENT_GUARD = (
 
 
 # ── 상수 ────────────────────────────────────
-LUNA_MODEL = "gpt-5.6-luna"
-OPENAI_BASE_URL = "https://api.openai.com"
+# 응답은 JSON 한 줄이지만 모델 내부 사고 토큰도 이 한도에 포함되므로 넉넉히 잡는다
+MAX_CLASSIFY_TOKENS = 2000
 
-# 응답은 JSON 한 줄이지만 모델 내부 추론 토큰 여유분을 포함해 넉넉히 잡는다
-MAX_COMPLETION_TOKENS = 2000
+# 기사 수가 많고 답이 짧은 작업이라 사고는 적게 (속도·비용 절약)
+CLASSIFY_EFFORT = "low"
 
-# 기사별 user 메시지 형식 (고정 지침은 system 메시지로 분리해 OpenAI 자동 프롬프트 캐싱 활용)
+# 기사별 user 메시지 형식 (고정 지침은 system으로 분리해 프롬프트 캐싱 활용)
 USER_PROMPT_TEMPLATE = "제목: {title}\n요약: {summary}\n출처: {source}"
 
 # 분류 프롬프트 파일 경로
@@ -63,6 +64,19 @@ FALLBACK_CATEGORY = "other"
 FALLBACK_IMPORTANCE = 1
 FALLBACK_SCOPE = "national"
 FALLBACK_RESPONSE_NEEDED = "none"
+
+# 응답 형식 — 허용된 값만 나오도록 API에 지정한다
+CLASSIFY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "category": {"type": "string", "enum": sorted(VALID_CATEGORIES)},
+        "importance": {"type": "integer", "enum": [1, 2, 3, 4, 5]},
+        "scope": {"type": "string", "enum": sorted(VALID_SCOPES)},
+        "response_needed": {"type": "string", "enum": sorted(VALID_RESPONSE_NEEDED)},
+    },
+    "required": ["category", "importance", "scope", "response_needed"],
+    "additionalProperties": False,
+}
 
 _FALLBACK_RESULT = {
     "category": FALLBACK_CATEGORY,
@@ -143,17 +157,17 @@ def validate_justice_party_category(article: Article) -> bool:
     return False
 
 
-def build_classify_messages(
+def build_classify_request(
     article: Article,
     prompt_template: str,
     *,
     is_low_content: bool = False,
-) -> list[dict[str, str]]:
-    """OpenAI 분류 요청용 messages 목록을 구성한다.
+) -> dict[str, Any]:
+    """Claude 분류 요청의 system·messages 부분을 구성한다.
 
     - 기본 분류 지침(`classify.txt`처럼 `{title}` 자리표시자가 없는 고정 지침)은
-      `system` 메시지로 두고, 기사마다 달라지는 제목·요약·출처(+ 본문 미확인 가드)를
-      `user` 메시지로 분리해 OpenAI 자동 프롬프트 캐싱(동일 접두사 할인)이 작동하게 한다.
+      `system`에 두고 캐시 표시를 붙인다. 기사마다 달라지는 제목·요약·출처(+ 본문 미확인 가드)는
+      `user` 메시지로 분리해, 긴 지침을 기사마다 새로 계산하지 않게 한다.
     - 출처가 '구글알리미-'로 시작하면 AI에게는 키워드 꼬리표를 뗀 '구글알리미'만 전달한다.
     - 테스트 등에서 `{title}` 자리표시자가 포함된 커스텀 템플릿을 넘긴 경우에는
       기존과 호환되도록 단일 `user` 메시지로 포맷팅한다.
@@ -169,7 +183,7 @@ def build_classify_messages(
         )
         if is_low_content:
             prompt = LOW_CONTENT_GUARD + prompt
-        return [{"role": "user", "content": prompt}]
+        return {"messages": [{"role": "user", "content": prompt}]}
 
     user_content = USER_PROMPT_TEMPLATE.format(
         title=article.title,
@@ -179,27 +193,32 @@ def build_classify_messages(
     if is_low_content:
         user_content = LOW_CONTENT_GUARD + user_content
 
-    return [
-        {"role": "system", "content": prompt_template.strip()},
-        {"role": "user", "content": user_content},
-    ]
+    return {
+        "system": [{
+            "type": "text",
+            "text": prompt_template.strip(),
+            "cache_control": {"type": "ephemeral"},
+        }],
+        "messages": [{"role": "user", "content": user_content}],
+    }
 
 
 def classify_article(
     article: Article,
-    client: httpx.Client,
+    client: anthropic.Anthropic,
     prompt_template: Optional[str] = None,
 ) -> dict:
     """단일 기사 분류
 
     Args:
         article: 분류할 기사
-        client: OpenAI용 httpx 클라이언트 (base_url·인증 헤더 설정 완료 상태)
+        client: Anthropic 클라이언트
         prompt_template: 프롬프트 템플릿 (테스트용, 없으면 파일에서 로드)
 
     Returns:
         {"category": str, "importance": int, "scope": str,
          "tokens_in": int, "tokens_out": int, "classified_ok": bool}
+        tokens_in은 캐시 할인까지 반영한 환산 토큰 수다.
     """
     template = prompt_template or _load_prompt()
 
@@ -209,39 +228,34 @@ def classify_article(
     if is_low_content:
         article.low_content = True
 
-    messages = build_classify_messages(
+    request = build_classify_request(
         article,
         template,
         is_low_content=is_low_content,
     )
 
-    body = {
-        "model": LUNA_MODEL,
-        "messages": messages,
-        "max_completion_tokens": MAX_COMPLETION_TOKENS,
-        # 분류엔 깊은 추론이 필요 없어 최소로 (속도·비용 절약)
-        "reasoning_effort": "minimal",
-    }
-
     try:
-        response = client.post("/v1/chat/completions", json=body)
-        if response.status_code == 400 and "reasoning_effort" in body:
-            # 파라미터 미지원 모델로 바뀌었을 때를 대비한 안전장치
-            body.pop("reasoning_effort")
-            response = client.post("/v1/chat/completions", json=body)
-        response.raise_for_status()
-        data = response.json()
+        response = client.messages.create(
+            model=CLASSIFY_MODEL,
+            max_tokens=MAX_CLASSIFY_TOKENS,
+            output_config={
+                "effort": CLASSIFY_EFFORT,
+                "format": {"type": "json_schema", "schema": CLASSIFY_SCHEMA},
+            },
+            **request,
+        )
 
         # 토큰 사용량
-        usage = data.get("usage", {})
-        tokens_in = usage.get("prompt_tokens", 0)
-        tokens_out = usage.get("completion_tokens", 0)
+        tokens_in = billable_input_tokens(response.usage)
+        tokens_out = response.usage.output_tokens
 
         # JSON 파싱 (```json 코드 블록 제거)
-        text = data["choices"][0]["message"]["content"].strip()
+        text = extract_text(response)
         if text.startswith("```"):
             text = text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
         result = json.loads(text)
+        if not isinstance(result, dict):
+            raise json.JSONDecodeError("JSON 객체가 아닙니다", text, 0)
 
         # 값 검증
         category = result.get("category", FALLBACK_CATEGORY)
@@ -272,11 +286,11 @@ def classify_article(
             "classified_ok": True,
         }
 
-    except (json.JSONDecodeError, KeyError, IndexError) as e:
+    except json.JSONDecodeError as e:
         logger.warning(f"분류 응답 파싱 실패 [{article.title[:30]}]: {e}")
         return dict(_FALLBACK_RESULT)
-    except httpx.HTTPError as e:
-        logger.error(f"OpenAI API 오류 [{article.title[:30]}]: {e}")
+    except anthropic.APIError as e:
+        logger.error(f"분류 API 오류 [{article.title[:30]}]: {e}")
         return dict(_FALLBACK_RESULT)
 
 
@@ -288,7 +302,7 @@ def classify_articles(
 
     Args:
         articles: 분류할 기사 리스트
-        api_key: OpenAI API 키
+        api_key: Anthropic API 키
 
     Returns:
         (분류된 기사 리스트, 총 입력 토큰, 총 출력 토큰)
@@ -298,21 +312,17 @@ def classify_articles(
     total_tokens_in = 0
     total_tokens_out = 0
 
-    with httpx.Client(
-        base_url=OPENAI_BASE_URL,
-        headers={"Authorization": f"Bearer {api_key}"},
-        timeout=60,
-    ) as client:
-        for article in articles:
-            result = classify_article(article, client, prompt_template)
+    client = anthropic.Anthropic(api_key=api_key)
+    for article in articles:
+        result = classify_article(article, client, prompt_template)
 
-            article.category = result["category"]
-            article.importance = result["importance"]
-            article.scope = result["scope"]
-            article.response_needed = result["response_needed"]
-            article.classified_ok = result["classified_ok"]
-            total_tokens_in += result["tokens_in"]
-            total_tokens_out += result["tokens_out"]
+        article.category = result["category"]
+        article.importance = result["importance"]
+        article.scope = result["scope"]
+        article.response_needed = result["response_needed"]
+        article.classified_ok = result["classified_ok"]
+        total_tokens_in += result["tokens_in"]
+        total_tokens_out += result["tokens_out"]
 
     # 통계 로그
     category_counts = {}
