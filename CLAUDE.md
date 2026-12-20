@@ -17,8 +17,8 @@
 - **언어**: Python 3.11
 - **패키지 관리**: uv (선호) 또는 poetry
 - **AI**: 2단계 구조 (싼 모델로 거르고, 좋은 모델로 요약)
-  - **GPT-5.6 Luna** (OpenAI) — 1차 분류 (카테고리·중요도·스코프)
-  - **Sonnet 4.6** (Anthropic) — 2차 요약·코멘트 생성 (발송 대상 기사만)
+  - **Haiku 5.5** (Anthropic) — 1차 분류 (카테고리·중요도·스코프)
+  - **Sonnet 5.5** (Anthropic) — 2차 요약·코멘트 생성 (발송 대상 기사만)
 - **저장소**: SQLite (`state/seen.db` — 원격에 매 실행마다 커밋됨)
 - **발송**: httpx로 Telegram Bot API 직접 호출 (텔레그램 전용)
 - **스케줄링**: 정기 브리핑(`daily-briefing.yml`)은 cron-job.org 트리거, 속보(`alert-check.yml`, 3시간)·주간 요약(`weekly-summary.yml`, 월 08:00 KST)은 GitHub Actions 자체 시간표 사용
@@ -38,10 +38,10 @@
 - 스크래핑 시 `robots.txt`를 확인하고 준수한다
 
 ### 3. 비용 관리 (중요)
-- 분류(Luna)와 요약(Sonnet) 호출 시 **토큰 사용량을 반드시 로그로 남긴다**
-- `briefings` 테이블의 `haiku_tokens_in/out`(컬럼명은 초기 스키마 유지 — 내용물은 분류 모델 토큰), `sonnet_tokens_in/out`, `estimated_cost_usd`에 기록
+- 분류(Haiku)와 요약(Sonnet) 호출 시 **토큰 사용량을 반드시 로그로 남긴다**
+- `briefings` 테이블의 `haiku_tokens_in/out`(컬럼명은 초기 스키마 유지 — 내용물은 분류 모델 토큰, 입력은 캐시 할인을 반영한 환산값), `sonnet_tokens_in/out`, `estimated_cost_usd`에 기록
 - 일일 비용이 $1.5 초과하면 경고 로그 출력
-- 월 누적 비용 $30 이상 시: Sonnet 요약 기준을 4점 → 5점으로 자동 상향 (`src/summarize.py`)
+- 월 누적 비용 $60 이상 시: Sonnet 요약 기준을 4점 → 5점으로 자동 상향 (`src/summarize.py`)
 
 ### 4. 보안
 - API 키·토큰은 **절대 코드에 하드코딩하지 않는다**
@@ -80,7 +80,8 @@ clipboard055/
 │   ├── scrape.py          # 웹 스크래핑·본문 보완(직접 읽기 + Jina 보조)
 │   ├── body_fetch.py      # 기사 웹페이지 직접 읽기·HTML 본문 추출
 │   ├── dedupe.py          # 중복 제거 (DB 30일 + 최근 48시간 회차 간)
-│   ├── classify.py        # Luna 1차 분류 (9 카테고리·중요도·스코프·대응필요도)
+│   ├── classify.py        # Haiku 1차 분류 (9 카테고리·중요도·스코프·대응필요도)
+│   ├── claude_api.py      # Claude 모델 이름·응답 해석 공용 도우미
 │   ├── summarize.py       # Sonnet 2차 요약·코멘트
 │   ├── section_builder.py # 10개 섹션 구성·묶기·분량 제한
 │   ├── keyword_boost.py   # 사전 필터·키워드/의회 가산·상한
@@ -113,12 +114,12 @@ clipboard055/
 ## 개발 원칙
 
 - **코드 품질**: 단일 책임 원칙, 타입 힌트 적극 사용, 상수는 모듈 상단 `UPPER_SNAKE_CASE`, 매직 넘버 금지 (예: `IMPORTANCE_THRESHOLD = 4`)
-- **테스트**: 기능 추가·수정 시 해당 모듈의 단위 테스트를 함께 작성·갱신. OpenAI·Anthropic·외부 네트워크 호출은 모킹(실제 호출 금지), 샘플 데이터는 `tests/fixtures/`에 저장
+- **테스트**: 기능 추가·수정 시 해당 모듈의 단위 테스트를 함께 작성·갱신. Anthropic·외부 네트워크 호출은 모킹(실제 호출 금지), 샘플 데이터는 `tests/fixtures/`에 저장
 - **의존성 최소화**: 새 라이브러리 추가 전 표준 라이브러리로 해결 가능한지 먼저 검토
 
 ## AI 프롬프트 규칙
 
-### 분류 프롬프트 (Luna)
+### 분류 프롬프트 (Haiku)
 - `src/prompts/classify.txt`에 고정 지침을 저장 (`system` 메시지로 전달해 프롬프트 캐싱 활용 — 파일 안에 `{title}` 자리표시자를 넣지 않음)
 - 기사 내용(`제목·요약·출처`)은 `user` 메시지로 분리하고, `구글알리미-` 출처명은 `구글알리미`로 중립화해 전달
 - 응답은 **반드시 JSON만** 요청 (`category`, `importance`, `scope`, `response_needed`), 파싱 실패 시 `other`/1점으로 처리
@@ -145,8 +146,7 @@ docs: 개발 문서 최신화
 
 `.env.example` 참조. 실제 값은 `.env`에 저장 (gitignore):
 
-- `ANTHROPIC_API_KEY` — Sonnet 요약·주간 보고서용
-- `OPENAI_API_KEY` — Luna 분류용
+- `ANTHROPIC_API_KEY` — 분류·요약·주간 보고서용
 - `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHANNEL_ID`, `TELEGRAM_ADMIN_USER_ID` — 텔레그램 발송·오류 알림
 - `JARCHIVE_API_URL` — jarchive 논평 검색 주소 (1순위)
 - `JPNEWS_SHEETS_CREDENTIALS`, `JPNEWS_SHEET_ID` — 중앙당 논평 구글시트 (2순위 대체)

@@ -187,7 +187,7 @@ async def test_브리핑_파이프라인이_본문보완후_정의당_오분류�
     from src.main import run_pipeline
 
     monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-anthropic")
-    monkeypatch.setenv("OPENAI_API_KEY", "fake-openai")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-openai")
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake-bot")
     monkeypatch.setenv("TELEGRAM_CHANNEL_ID", "fake-chan")
     monkeypatch.setenv("TELEGRAM_ADMIN_USER_ID", "fake-admin")
@@ -293,7 +293,7 @@ async def test_브리핑_파이프라인이_Step5b_대표기사_본문실패시_
     from src.main import run_pipeline
 
     monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-anthropic")
-    monkeypatch.setenv("OPENAI_API_KEY", "fake-openai")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-openai")
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake-bot")
     monkeypatch.setenv("TELEGRAM_CHANNEL_ID", "fake-chan")
     monkeypatch.setenv("TELEGRAM_ADMIN_USER_ID", "fake-admin")

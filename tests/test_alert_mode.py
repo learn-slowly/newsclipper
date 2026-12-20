@@ -234,7 +234,7 @@ def _patch_pipeline(monkeypatch, tmp_path, articles, send_fn):
     storage = Storage(db_path)
     monkeypatch.setattr(main_module, "Storage", lambda: Storage(db_path))
 
-    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test")
     monkeypatch.setenv("TELEGRAM_CHANNEL_ID", "test")
 
