@@ -46,7 +46,7 @@ SHORT_SNS_CROSS_BOOST_MIN_LENGTH = 200
 
 # 변형 사설·칼럼·기고·포토 말머리 기본 정규식 (keywords.yaml의 opinion_boost_cap.patterns 미지정 시 fallback)
 DEFAULT_OPINION_TITLE_PATTERNS: tuple[str, ...] = (
-    r"\[[^\]\n]{0,20}(?:칼럼|시론|사설|기고|포토|포토뉴스|포토누스|발언대|5분\s*(?:자유)?\s*발언|오피니언|독자투고)[^\]\n]{0,10}\]",
+    r"\[[^\]\n]{0,20}(?:칼럼|시론|사설|기고|포토|포토뉴스|포토누스|발언대|기자의?\s*시각|5분\s*(?:자유)?\s*발언|오피니언|독자투고)[^\]\n]{0,10}\]",
 )
 
 

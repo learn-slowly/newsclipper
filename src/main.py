@@ -699,11 +699,12 @@ async def run_pipeline():
         for s in sections:
             logger.info(f"  {s.emoji} {s.name}: {len(s.groups)}건 (기사 {len(s.articles)}건)")
 
-        # 5-b. 요약 직전 짧은 소개글(주로 구글알리미) 대표 기사 본문 보완 + 빈 요약·구기사 제외 및 보충
-        # 최종 발송 묶음의 대표 기사 중 요약문이 짧고(200자 미만) 유튜브·SNS가 아닌 기사만
+        # 5-b. 요약 직전 짧은 소개글·잘린 RSS(400자 미만) 대표 기사 본문 보완 + 본문 실패·구기사 제외 및 보충
+        # 최종 발송 묶음의 대표 기사 중 요약문이 짧거나 잘린(400자 미만) 기사(유튜브·SNS 제외)는
         # 원문 앞부분(최대 500자)을 직접 읽어 Sonnet 요약 품질을 높인다.
-        # 보완 후에도 본문 확보가 완전 실패해 빈 요약만 남는 비신뢰 구글 기사·옛날 원문 기사는
-        # 묶음 내 정상 기사로 교체하거나 제외하고, 가능하면 같은 회차의 다음 순위 정상 기사로 보충한다.
+        # 보완 후에도 본문 확보가 최종 실패해 본문이 100자 미만만 남은 비신뢰 구글 기사·옛날 원문 기사는
+        # 묶음 내 정상 본문 기사로 대표를 교체하거나 반쪽 요약 발송 대신 제외하고,
+        # 가능하면 같은 회차의 다음 순위 정상 기사로 보충한다.
         # 새로 채운 본문은 body_fetched=True로 표시해 seen.db에 저장하지 않는다 (저작권).
         max_origin_age_days = int(
             (settings.get("collect_exclude") or {}).get(
@@ -718,16 +719,32 @@ async def run_pipeline():
         for backfill_round in range(MAX_UNUSABLE_BACKFILL_ROUNDS + 1):
             to_summarize = [g.primary for s in sections for g in s.groups]
             if backfill_round == 0:
-                logger.info("📥 Step 5-b: 발송 대표 기사 짧은 본문 보완")
+                logger.info("📥 Step 5-b: 발송 대표 기사 짧은·잘린 본문 보완 (400자 미만)")
             else:
                 logger.info(f"📥 Step 5-b 보충({backfill_round}차): 다음 순위 대표 기사 본문 보완")
             enrich_fn(to_summarize)
-            replace_failed_primary_articles(sections, enrich_fn=enrich_fn)
+            enriched_primary_ids = {id(a) for a in to_summarize}
+            replace_failed_primary_articles(
+                sections,
+                enrich_fn=enrich_fn,
+                opinion_config=opinion_config,
+            )
             sections, newly_dropped = filter_unusable_groups(
                 sections,
                 trusted_sources=trusted_sources,
                 max_origin_age_days=max_origin_age_days,
+                opinion_config=opinion_config,
             )
+            # 대표 교체로 새로 올라온 기사(예: 300자 RSS 관련 기사)도 400자 미만이면 본문을 보완한다
+            promoted = [
+                g.primary
+                for s in sections
+                for g in s.groups
+                if id(g.primary) not in enriched_primary_ids
+                and not getattr(g.primary, "body_fetched", False)
+            ]
+            if promoted:
+                enrich_fn(promoted)
             if not newly_dropped:
                 break
             dropped_ids.update(id(a) for a in newly_dropped)

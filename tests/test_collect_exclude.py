@@ -1035,3 +1035,37 @@ def test_navigation_region_menu_stripped_and_old_press_release_blocked_1219():
         )
         is None
     )
+
+
+def test_embedVideo_경로는_차단하고_유튜브와_SNS_도메인은_차단하지_않는다_1221():
+    """12/21 실사례: 채널A 옛날 임베드 영상(embedVideo.do)은 경로로 차단하고 유튜브·SNS는 통째 차단하지 않는다."""
+    rules = load_collect_exclude_rules()
+    assert "embedVideo.do" in rules.get("url_path_patterns", [])
+
+    # 1. 채널A 2019년 embedVideo.do 구글알리미 유입 차단 (대소문자 무관)
+    channel_a_url = _google_redirect(
+        "https://www.ichannela.com/news/main/embedVideo.do?cateCode=0004&articleId=201901010001"
+    )
+    reason = get_collect_exclude_reason(
+        channel_a_url,
+        "정의당 심상정 대표 관련 뉴스 영상 - 채널A",
+        rules,
+        scope="national",
+        is_untrusted=True,
+    )
+    assert reason is not None and "embedVideo.do" in reason
+
+    # 2. 유튜브·인스타그램·페이스북 도메인은 통째 차단하지 않음
+    domains = set(rules.get("domains", []))
+    for kept in ("youtube.com", "youtu.be", "instagram.com", "facebook.com"):
+        assert kept not in domains
+    assert (
+        get_collect_exclude_reason(
+            _google_redirect("https://www.youtube.com/watch?v=validNews123"),
+            "경남도의회 본회의 노동 조례안 통과 현장 - YouTube",
+            rules,
+            scope="gyeongnam",
+            is_untrusted=True,
+        )
+        is None
+    )
