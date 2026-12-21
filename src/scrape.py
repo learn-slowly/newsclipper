@@ -175,7 +175,7 @@ JINA_RATE_LIMIT_SLEEP = 0.5      # Jina 보조 호출 뒤 sleep (초)
 DIRECT_FETCH_SLEEP = 0.2         # 직접 읽기 호출 사이 sleep (초)
 BODY_TRUNCATE_LENGTH = 500       # Article.summary에 저장할 최대 길이
 MIN_DIRECT_CONTENT_LENGTH = 100  # 직접읽기·보완 결과를 실질적 본문으로 인정할 최소 길이 (100자 미만이면 Jina 보조 시도)
-SHORT_SUMMARY_ENRICH_THRESHOLD = 200  # 요약 직전 대표 기사 본문 보완 기준 길이 (이 미만이면 원문 앞부분 읽기)
+SHORT_SUMMARY_ENRICH_THRESHOLD = 400  # 요약 직전 대표 기사 본문 보완 기준 길이 (300자 잘린 RSS 포함 400자 미만이면 원문 앞부분 읽기)
 JINA_ERROR_SNIPPET_LENGTH = 120  # 실패 시 로그에 남길 Jina 오류 응답의 최대 길이
 
 # 본문 웹페이지 직접 읽기를 건너뛸 영상·SNS 도메인 (하위 도메인 포함)
@@ -1796,9 +1796,9 @@ def select_short_summary_targets(
 ) -> list[Article]:
     """요약 직전 본문 앞부분 보완이 필요한 대표 기사를 선별한다.
 
-    세 조건을 모두 만족하는 기사(주로 구글알리미 짧은 미리보기)만 고른다:
+    세 조건을 모두 만족하는 기사(구글알리미 짧은 미리보기 및 300자 잘린 RSS 등)만 고른다:
     1. 아직 본문을 직접 가져오지 않음 (body_fetched=False)
-    2. 요약문(summary)이 짧음 (min_summary_length 미만, 기본 200자)
+    2. 요약문(summary)이 짧음 (min_summary_length 미만, 기본 400자)
     3. 유튜브·SNS 영상/게시물 주소가 아님 (구글 리다이렉트 해제 후 도메인 판별)
     """
     return [
@@ -1818,7 +1818,7 @@ def enrich_primary_articles_for_summary(
 ) -> JinaFetchStats:
     """Step 6(Sonnet 요약) 직전, 요약문이 짧은 발송 대표 기사의 본문 앞부분을 보완한다.
 
-    - 구글알리미 등 80~110자짜리 짧은 검색 미리보기(200자 미만)만 대상으로 삼아
+    - 구글알리미 짧은 미리보기 및 300자 잘린 RSS 요약문(400자 미만)을 대상으로 삼아
       실제 기사 원문 URL에서 본문 앞부분(최대 500자)을 직접 읽어 채운다.
     - 실패·시간초과 시 기존 소개글을 그대로 유지해 정상 진행한다 (graceful degradation).
     - 저작권 준수: 새로 본문을 채운 기사는 body_fetched=True로 표시해

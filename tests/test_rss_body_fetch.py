@@ -397,7 +397,8 @@ def test_유튜브_SNS_주소_판별은_구글리다이렉트까지_풀어서_�
     )
 
 
-def test_요약직전_본문보완_대상은_200자미만_비SNS_대표기사만_선별():
+def test_요약직전_본문보완_대상은_400자미만_비SNS_대표기사만_선별():
+    assert SHORT_SUMMARY_ENRICH_THRESHOLD == 400
     short_alert = Article(
         title="경남교육청, 이주배경 학생 진학 상담 - 전국매일신문",
         url="https://www.google.com/url?rct=j&sa=t&url=https://www.jeonmae.co.kr/news/1318819&ct=ga",
@@ -406,11 +407,18 @@ def test_요약직전_본문보완_대상은_200자미만_비SNS_대표기사만
     )
     assert len(short_alert.summary) < SHORT_SUMMARY_ENRICH_THRESHOLD
 
-    long_article = Article(
-        title="경남도민일보 일반 기사",
+    # 경남도민일보·경남일보·양산신문·매일노동뉴스 등 300자 잘린 RSS도 400자 미만 보완 대상에 포함된다
+    truncated_rss_300 = Article(
+        title="경남도민일보 300자 RSS 기사",
         url="https://www.idomin.com/news/1",
         source="경남도민일보",
-        summary="가" * 250,
+        summary="가" * 300,
+    )
+    long_article = Article(
+        title="충분한 본문 일반 기사",
+        url="https://www.idomin.com/news/2",
+        source="경남도민일보",
+        summary="가" * 420,
     )
     already_fetched = Article(
         title="한겨레 이미 본문 읽은 기사",
@@ -433,9 +441,46 @@ def test_요약직전_본문보완_대상은_200자미만_비SNS_대표기사만
     )
 
     targets = select_short_summary_targets(
-        [short_alert, long_article, already_fetched, yt_alert, insta_alert]
+        [short_alert, truncated_rss_300, long_article, already_fetched, yt_alert, insta_alert]
     )
-    assert targets == [short_alert]
+    assert targets == [short_alert, truncated_rss_300]
+
+
+def test_요약직전_300자_잘린_RSS_기사는_원문으로_보완하고_DB에_저장하지_않는다(monkeypatch, tmp_path):
+    """300자 RSS 기사를 요약 직전 500자로 보완하되 body_fetched=True로 표시해 DB에 원문을 남기지 않는다."""
+    monkeypatch.setattr("src.scrape.time.sleep", lambda s: None)
+    article = Article(
+        title="경남도의회, 도정질문서 지역 노동현안 점검",
+        url="https://www.idomin.com/news/articleView.html?idxno=999888",
+        source="경남도민일보",
+        summary="가" * 300,
+    )
+    full_body = "경남도의회 본회의에서 도내 조선·제조업 하청 노동자 임금체불과 안전대책이 집중 점검됐다. " * 12
+    ok_html = f"<html><body><article><p>{full_body}</p></article></body></html>"
+
+    stats = enrich_primary_articles_for_summary(
+        [article],
+        client=_client(
+            lambda req: httpx.Response(
+                200,
+                content=ok_html.encode("utf-8"),
+                headers={"content-type": "text/html; charset=utf-8"},
+            )
+        ),
+    )
+
+    assert stats.attempted == 1
+    assert stats.succeeded == 1
+    assert len(article.summary) == 500
+    assert article.summary.startswith("경남도의회 본회의에서")
+    assert article.body_fetched is True
+
+    db_path = tmp_path / "seen.db"
+    storage = Storage(db_path)
+    storage.save_articles([article], briefing_date="2026-12-21")
+    with sqlite3.connect(db_path) as conn:
+        saved_summary = conn.execute("SELECT summary FROM articles").fetchone()[0]
+    assert saved_summary == ""
 
 
 def test_요약직전_구글알리미_원문URL_추출후_직접읽기_및_DB미저장(monkeypatch, tmp_path):

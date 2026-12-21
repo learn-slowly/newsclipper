@@ -445,3 +445,22 @@ def test_본문미확보_기사가_빈요약_안내문_URL조각_유튜브구독
         assert not client.messages.create.called
         assert art.low_content is True
         assert result["summary"] == LOW_CONTENT_SUMMARY, f"failed for: {bad_summary!r}"
+
+
+def test_요약_프롬프트에_충분한_본문시_원문확인필요_단서_반복금지_규칙이_있다():
+    """summarize.txt에 충분한 본문이 있을 때 불필요한 원문 확인 필요 단서를 반복하지 않고 추측 금지 규칙을 유지한다."""
+    from src.summarize import PROMPT_PATH
+
+    prompt = PROMPT_PATH.read_text(encoding="utf-8")
+    assert "원문 확인 필요" in prompt
+    assert "덧붙이지 말고" in prompt
+    assert "추측하지 말고" in prompt
+    formatted = prompt.format(
+        today="2026년 12월 21일",
+        title="경남도민일보 500자 보완 기사",
+        source="경남도민일보",
+        category="labor",
+        scope="gyeongnam",
+        content="충분한 길이의 본문 내용 " * 25,
+    )
+    assert "2026년 12월 21일" in formatted
