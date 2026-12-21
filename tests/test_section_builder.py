@@ -1981,3 +1981,182 @@ def test_묶음내_관련기사중_하나라도_경남이면_경남우선_정렬
     pure_nat_group = ArticleGroup(primary=pure_nat_primary, related=[pure_nat_related])
 
     assert _group_sort_key(mixed_group) > _group_sort_key(pure_nat_group)
+
+
+def test_12월19일_오병합_방지_다단꼬리표_정규화_및_AAV_약어_병합():
+    """12/18~12/19 실사례: 일반 주제어·법안명·다단 꼬리표 오병합을 막고 미래항공기체↔AAV 약어 중복은 묶는다."""
+    from src.section_builder import _is_same_issue, normalize_title_for_comparison
+
+    # 1. 다단 경로·매체 꼬리표('- NEWS > 상세 | MBC경남') 제거 확인
+    norm_mbc_1 = normalize_title_for_comparison(
+        "더불어민주당 경남도당, 이해충돌 논란 정순욱 시의원 제명 - NEWS > 상세 | MBC경남"
+    )
+    norm_mbc_2 = normalize_title_for_comparison(
+        "진주 상설 예결위 성과와 과제 - NEWS > 상세 | MBC경남"
+    )
+    assert "NEWS" not in norm_mbc_1 and "상세" not in norm_mbc_1
+    assert "NEWS" not in norm_mbc_2 and "상세" not in norm_mbc_2
+
+    # 2. 별개 사건 9쌍은 같은 회차에서도 절대 오병합되지 않는다
+    distinct_pairs = [
+        (
+            "평택 창고 선반 붕괴로 노동자 2명 사망, 노동부 특별감독",
+            "노동자 사망사고로 중처법 위반 기소된 건설사 대표 항소심서 집행유예",
+        ),
+        (
+            "밀양 창고 신축 현장서 벌목하던 40대 노동자 나무에 맞아 숨져",
+            "평택 위험물 보관 창고서 높이 20m 선반이 ‘쿵’ 노동자 2명 고립",
+        ),
+        (
+            "손미영 의원, 기후 위기 대응 ‘장례식장 다회용기 전환’ 촉구",
+            "[포토] 빙하 녹아 홍수 위기…페루 주민들, 독일 석탄발전 기업에 기후 소송",
+        ),
+        (
+            "손미영 의원, 기후 위기 대응 ‘장례식장 다회용기 전환’ 촉구",
+            "남동발전, 기후위기 대응체계 강화",
+        ),
+        (
+            "15번 마주 앉았지만 양보 없는 경영계…초광역특구법 사회적 대화 해 넘길 듯",
+            "[멈춰라 3대 메가] 초광역특구법에 맞서는 ‘초강력희망버스’…전국 노동·농민·시민, 1월 16일 국회로",
+        ),
+        (
+            "새벽 1시 성사된 고려대 학생총회, '조희대 탄핵 규탄' 찬성률 98%로 가결",
+            "진보당 손솔, 정의당 장혜영에 “탄핵 아니라면 조희대 책임 어떻게 묻겠나”",
+        ),
+        (
+            "석탄발전 줄이는 당진에 AI 데이터센터 착공…환경단체 우려",
+            "데이터센터·AI로 중소사업장 위험 요소 감지 체계 제안돼",
+        ),
+        (
+            "하동*삼천포 석탄화력 폐지 2030년으로 늦춰져",
+            "하동군, 석탄화력발전소 폐지 대응 정부 지원 촉구",
+        ),
+        (
+            "“김해체육회장 직장내 괴롭힘 과태료”…“이의 제기”",
+            "직장내 괴롭힘 신고 결과 알려주지 않아도 된다?",
+        ),
+        (
+            "더불어민주당 경남도당, 이해충돌 논란 정순욱 시의원 제명 - NEWS > 상세 | MBC경남",
+            "진주 상설 예결위 성과와 과제 - NEWS > 상세 | MBC경남",
+        ),
+    ]
+    for title_a, title_b in distinct_pairs:
+        art_a = Article(title=title_a, url="https://example.com/a", source="매체A")
+        art_b = Article(title=title_b, url="https://example.com/b", source="매체B")
+        assert not _is_same_issue(art_a, art_b), f"오병합 발생: {title_a!r} vs {title_b!r}"
+
+    # 3. 미래항공기체 ↔ AAV 약어 표기 통일로 같은 회차 1묶음 병합
+    aav_kor = Article(
+        title="경남, 미래항공기체 실증센터 개소…기술 개발부터 실증까지 지원",
+        url="https://example.com/aav-1",
+        source="경남신문",
+        summary="경상남도가 진주에 미래항공기체 실증센터를 개소하고 기업 기술 개발과 실증을 지원한다. " * 3,
+        category="regional_politics",
+        importance=4,
+        scope="gyeongnam",
+    )
+    aav_eng = Article(
+        title="고가 시험장비 공동 활용···진주 AAV 실증센터, 내년 1월 기업 지원",
+        url="https://example.com/aav-2",
+        source="단디뉴스",
+        summary="진주 AAV 실증센터가 내년 1월부터 고가 시험장비 공동 활용을 지원한다. " * 3,
+        category="regional_politics",
+        importance=4,
+        scope="gyeongnam",
+    )
+    assert _is_same_issue(aav_kor, aav_eng)
+    sections = build_sections([aav_kor, aav_eng], active_sections={6, 10})
+    all_groups = [g for s in sections for g in s.groups]
+    assert len(all_groups) == 1
+    assert len(all_groups[0].all_articles) == 2
+
+
+def test_Step5b_빈요약_비신뢰구글기사와_구기사는_교체또는_제외하고_유튜브는_보호한다():
+    """빈 요약 비신뢰 구글 기사와 옛날 원문 기사는 묶음 교체→단독 제외하고, 유튜브·신뢰 매체는 보호한다."""
+    from datetime import datetime
+    from src.section_builder import (
+        ArticleGroup,
+        Section,
+        filter_unusable_groups,
+        is_unreadable_untrusted_google_article,
+    )
+
+    # 1. 타임뉴스(구글알리미, 메뉴 조각뿐인 빈 요약, 본문 실패) → 단독 제외 대상
+    timenews_fail = Article(
+        title="“나선특구서 '중국산' 둔갑”…CSIS 보고서 “北 강제노동 제품” | 타임뉴스",
+        url="https://www.google.com/url?url=https://www.timenews.co.kr/1",
+        source="구글알리미-경상남도노동",
+        summary="... 경상남도 전라북도 전남광주 세종 · 정치 · 사회 · 생활경제 · 자치· ...",
+        category="labor",
+        importance=4,
+        scope="national",
+    )
+    assert is_unreadable_untrusted_google_article(timenews_fail, trusted_sources={"경남신문"}) is True
+
+    # 2. 유튜브 영상(구글알리미, 빈 요약) → 2026-12-04 결정에 따라 보호
+    yt_video = Article(
+        title="창원 산단 노동자 집회 현장 - YouTube",
+        url="https://www.google.com/url?url=https://www.youtube.com/watch?v=abc123",
+        source="구글알리미-창원",
+        summary="",
+        category="labor",
+        importance=4,
+        scope="gyeongnam",
+    )
+    assert is_unreadable_untrusted_google_article(yt_video, trusted_sources={"경남신문"}) is False
+
+    # 3. 2023년 옛날 원문 기사(단독) → 제외 대상
+    stale_pr = Article(
+        title="김문수 위원장, “MZ세대 노조, 노동운동의 새로운 변화의 바람”",
+        url="https://example.com/old-pr",
+        source="구글알리미-경상남도노동",
+        summary="경사노위 김문수 위원장이 MZ세대 노조 관련 간담회를 열었다. " * 5,
+        origin_published_at=datetime(2023, 2, 13),
+        category="labor",
+        importance=4,
+        scope="national",
+    )
+
+    # 4. 실패한 구글뉴스 대표 + 정상 본문 관련 기사 → 관련 기사로 대표 교체 유지
+    gnews_fail = Article(
+        title="경남도 산업안전감독 실시",
+        url="https://news.google.com/rss/articles/CBMiFailOnly",
+        source="구글뉴스-경남도",
+        summary="경남도 산업안전감독 실시 - 경남신문",
+        category="labor",
+        importance=4,
+        scope="gyeongnam",
+    )
+    knnews_ok = Article(
+        title="경남도 산업안전감독 실시",
+        url="https://www.knnews.co.kr/news/articleView.php?idxno=99",
+        source="경남신문",
+        summary="경상남도가 도내 사업장 산업안전감독을 본격적으로 실시하고 위반 사항을 점검했다. " * 5,
+        category="labor",
+        importance=4,
+        scope="gyeongnam",
+    )
+
+    sec = Section(
+        number=1,
+        name="노동·파업·산재",
+        emoji="💼",
+        articles=[timenews_fail, yt_video, stale_pr, gnews_fail, knnews_ok],
+        groups=[
+            ArticleGroup(primary=timenews_fail),
+            ArticleGroup(primary=yt_video),
+            ArticleGroup(primary=stale_pr),
+            ArticleGroup(primary=gnews_fail, related=[knnews_ok]),
+        ],
+    )
+
+    updated, dropped = filter_unusable_groups(
+        [sec],
+        trusted_sources={"경남신문"},
+        max_origin_age_days=365,
+        now=datetime(2026, 12, 19),
+    )
+    assert len(updated) == 1
+    kept_urls = [g.primary.url for g in updated[0].groups]
+    assert kept_urls == [yt_video.url, knnews_ok.url]
+    assert {a.url for a in dropped} == {timenews_fail.url, stale_pr.url}

@@ -378,3 +378,106 @@ async def test_브리핑_파이프라인이_Step5b_대표기사_본문실패시_
     assert summarized_urls == [fallback_idomin.url]
     assert captured_sections[0].groups[0].primary.url == fallback_idomin.url
     assert [a.url for a in captured_sections[0].groups[0].related] == [blocked_kuki.url]
+
+
+@pytest.mark.asyncio
+async def test_브리핑_파이프라인이_Step5b_단독_빈요약_비신뢰구글기사를_제외하고_다음순위_정상기사로_보충한다(monkeypatch):
+    """Step 5-b 이후에도 본문 확보에 실패한 단독 구글알리미 기사는 빈 요약으로 보내지 않고 다음 순위 4점 정상 기사로 보충한다."""
+    from contextlib import ExitStack
+    from src.collect import Article
+    from src.main import run_pipeline
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-anthropic")
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-openai")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake-bot")
+    monkeypatch.setenv("TELEGRAM_CHANNEL_ID", "fake-chan")
+    monkeypatch.setenv("TELEGRAM_ADMIN_USER_ID", "fake-admin")
+
+    # max_items=1 상황에서 5점 단독 구글알리미(본문 실패·메뉴 조각뿐)가 1순위로 뽑히고,
+    # 4점 정상 지역지 기사가 대기 중일 때, 빈 요약 기사는 제외되고 4점 정상 기사가 보충돼 요약·발송된다.
+    failed_alert = Article(
+        title="“나선특구서 '중국산' 둔갑”…CSIS 보고서 “北 강제노동 제품” | 타임뉴스",
+        url="https://www.google.com/url?url=https://www.timenews.co.kr/news/1",
+        source="구글알리미-경상남도노동",
+        summary="... 경상남도 전라북도 전남광주 세종 · 정치 · 사회 · 생활경제 · 자치· ...",
+    )
+    backup_normal = Article(
+        title="경남도, 지방노동감독제 시행 이후 첫 산업안전감독 착수",
+        url="https://www.knnews.co.kr/news/articleView.php?idxno=20261219",
+        source="경남신문",
+        summary="경상남도가 지방노동감독제 시행 이후 도내 제조업 사업장을 대상으로 첫 산업안전감독을 실시했다. " * 6,
+    )
+
+    mock_storage = MagicMock()
+    mock_storage.get_seen_hashes.return_value = set()
+    mock_storage.get_recent_sent_articles.return_value = []
+    mock_storage.get_monthly_cost.return_value = 0.0
+
+    def fake_classify(arts, _key):
+        for a in arts:
+            a.category = "labor"
+            a.scope = "gyeongnam"
+            a.importance = 5 if a is failed_alert else 4
+            a.classified_ok = True
+        return arts, 10, 5
+
+    def fake_enrich(_arts, skip_jina=False):
+        # failed_alert는 연결 오류로 보완 실패(summary 그대로, body_fetched=False)
+        return None
+
+    summarized_urls: list[str] = []
+
+    def fake_summarize(arts, _key, _monthly):
+        summarized_urls.extend(a.url for a in arts)
+        for a in arts:
+            a.ai_summary = "정상 요약"
+        return arts, 20, 10
+
+    captured_sections: list = []
+
+    def fake_format(sections, _total, _stmt_map):
+        captured_sections.extend(sections)
+        return "브리핑 본문"
+
+    tiny_settings = {
+        "min_importance": 4,
+        "max_items": 1,
+        "min_per_section": 1,
+        "max_per_section": 1,
+        "max_opinion_items": 2,
+        "collect_exclude": {"max_origin_age_days": 365},
+    }
+
+    patches = [
+        patch("src.main.setup_logger"),
+        patch("src.main.load_dotenv"),
+        patch("src.main.Storage", return_value=mock_storage),
+        patch("src.main.load_feeds", return_value=[{"name": "경남신문", "url": "https://knnews.co.kr/rss", "trusted": True}]),
+        patch("src.scrape.load_scrape_config", return_value=[]),
+        patch("src.main.collect_all", return_value=[failed_alert, backup_normal]),
+        patch("src.main.scrape_all", return_value=[]),
+        patch("src.main.filter_seen", side_effect=lambda arts, _s: arts),
+        patch("src.main.deduplicate_similar", side_effect=lambda arts, **kwargs: arts),
+        patch("src.main.prefilter_articles", side_effect=lambda arts, _t: (arts, 0)),
+        patch("src.main.enrich_rss_articles_with_body", return_value=MagicMock(attempts=0, failures=0, reasons={})),
+        patch("src.main.notify_jina_failures", AsyncMock()),
+        patch("src.main.classify_articles", side_effect=fake_classify),
+        patch("src.main.apply_keyword_boost", side_effect=lambda arts: arts),
+        patch("src.main.apply_trusted_boost", side_effect=lambda arts, _t: arts),
+        patch("src.main.attach_issue_context", side_effect=lambda arts, _s: arts),
+        patch("src.main.load_keywords", return_value=tiny_settings),
+        patch("src.main.enrich_primary_articles_for_summary", side_effect=fake_enrich),
+        patch("src.main.summarize_articles", side_effect=fake_summarize),
+        patch("src.main.format_briefing", side_effect=fake_format),
+        patch("src.main.send_telegram", AsyncMock(return_value=True)),
+        patch("src.main.send_error_alert", AsyncMock(return_value=True)),
+    ]
+    with ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        await run_pipeline()
+
+    # 빈 요약 타임뉴스는 제외되고 대기하던 4점 경남신문 기사가 보충돼 요약·발송된다
+    assert summarized_urls == [backup_normal.url]
+    assert len(captured_sections) == 1
+    assert [g.primary.url for g in captured_sections[0].groups] == [backup_normal.url]

@@ -26,6 +26,7 @@ from src.body_fetch import fetch_body_directly, fetch_body_directly_with_browser
 from src.collect import (
     Article,
     _legacy_ssl_context,
+    extract_explicit_date_from_text,
     extract_real_url,
     is_google_news_article_url,
     resolve_google_news_url,
@@ -1527,12 +1528,16 @@ def enrich_articles_with_body(
             direct_fail_reason = DIRECT_TIMEOUT_SKIP_REASON
         else:
             is_legacy = article.source in legacy_names
+            direct_meta: dict = {}
             direct_body, direct_status, direct_reason = fetch_body_directly(
                 fetch_url,
                 client,
                 legacy_ssl=is_legacy,
                 legacy_client=legacy_client,
+                out_meta=direct_meta,
             )
+            if direct_meta.get("published_at") is not None:
+                article.origin_published_at = direct_meta["published_at"]
 
             if direct_status == "ok" and is_security_block_page(direct_body):
                 stats.direct_failed += 1
@@ -1587,6 +1592,10 @@ def enrich_articles_with_body(
                 stats.succeeded += 1
                 stats.jina_succeeded += 1
                 article.summary = jina_body[:BODY_TRUNCATE_LENGTH]
+                if article.origin_published_at is None:
+                    origin_dt = extract_explicit_date_from_text(jina_body)
+                    if origin_dt is not None:
+                        article.origin_published_at = origin_dt
                 filled = True
                 logger.info(
                     f"[Jina] ✓ (직접읽기 보조) {article.source} | {len(jina_body)}자 → "
@@ -1639,11 +1648,15 @@ def enrich_articles_with_body(
             and _is_jina_unavailable_for_retry(used_jina, jina_fail_reason, circuit_open)
         ):
             is_legacy = article.source in legacy_names
+            retry_meta: dict = {}
             retry_body, retry_status, retry_reason = fetch_body_directly_with_browser_headers(
                 fetch_url,
                 client,
                 legacy_ssl=is_legacy,
+                out_meta=retry_meta,
             )
+            if retry_meta.get("published_at") is not None:
+                article.origin_published_at = retry_meta["published_at"]
             if retry_status == "ok" and is_security_block_page(retry_body):
                 retry_fail_reason = SECURITY_BLOCK_REASON
             elif retry_status == "ok" and len(retry_body) >= required_len:

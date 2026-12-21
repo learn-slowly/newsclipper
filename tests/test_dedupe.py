@@ -537,3 +537,137 @@ def test_stale_pre_event_article_blocked_after_resolution_while_forward_transiti
         recent_articles=[(resolved_title, resolved_ai)],
     )
     assert [a.url for a in kept] == ["https://example.com/1210/school-strike"]
+
+
+def test_cross_run_duplicate_blocks_loose_word_overdeletion_1219_cases():
+    """12/18~12/19 실사례: 일반 주제어 2개·6자 법안명 1개·다단 꼬리표 등 느슨한 단어 일치 오삭제를 모두 막는다."""
+    non_duplicate_pairs = [
+        # 1. 노동자 + 사망 2단어 오탐
+        (
+            "평택 창고 선반 붕괴로 노동자 2명 사망, 노동부 특별감독",
+            "노동자 사망사고로 중처법 위반 기소된 건설사 대표 항소심서 집행유예",
+        ),
+        # 2. 창고 + 노동자 오병합
+        (
+            "밀양 창고 신축 현장서 벌목하던 40대 노동자 나무에 맞아 숨져",
+            "평택 위험물 보관 창고서 높이 20m 선반이 ‘쿵’ 노동자 2명 고립",
+        ),
+        # 4a. 기후 + 위기 일반어 2개 오탐
+        (
+            "손미영 의원, 기후 위기 대응 ‘장례식장 다회용기 전환’ 촉구",
+            "[포토] 빙하 녹아 홍수 위기…페루 주민들, 독일 석탄발전 기업에 기후 소송",
+        ),
+        # 4b. 기후 + 위기 띄어쓰기 결합('기후위기') 오탐
+        (
+            "손미영 의원, 기후 위기 대응 ‘장례식장 다회용기 전환’ 촉구",
+            "남동발전, 기후위기 대응체계 강화",
+        ),
+        # 5. 6자 법안 복합어('초광역특구법') 1개만으로 48시간 중복 삭제
+        (
+            "15번 마주 앉았지만 양보 없는 경영계…초광역특구법 사회적 대화 해 넘길 듯",
+            "[멈춰라 3대 메가] 초광역특구법에 맞서는 ‘초강력희망버스’…전국 노동·농민·시민, 1월 16일 국회로",
+        ),
+        # 6a~c. 조희대 + 탄핵 / 탄핵 + 책임 2단어 오탐
+        (
+            "새벽 1시 성사된 고려대 학생총회, '조희대 탄핵 규탄' 찬성률 98%로 가결",
+            "진보당 손솔, 정의당 장혜영에 “탄핵 아니라면 조희대 책임 어떻게 묻겠나”",
+        ),
+        (
+            "李대통령 국정지지도 31%…'조희대 탄핵 반대' 54%",
+            "진보당 손솔, 정의당 장혜영에 “탄핵 아니라면 조희대 책임 어떻게 묻겠나”",
+        ),
+        (
+            '정성호 "탄핵 기각시 정치적 책임 져야"',
+            "진보당 손솔, 정의당 장혜영에 “탄핵 아니라면 조희대 책임 어떻게 묻겠나”",
+        ),
+        # 7. AI + 데이터센터 일반어 2개 오탐
+        (
+            "석탄발전 줄이는 당진에 AI 데이터센터 착공…환경단체 우려",
+            "데이터센터·AI로 중소사업장 위험 요소 감지 체계 제안돼",
+        ),
+        # 8. 하동 + 석탄화력 + 폐지 (2030년 연기 결정 vs 일반 지원 촉구)
+        (
+            "하동*삼천포 석탄화력 폐지 2030년으로 늦춰져",
+            "하동군, 석탄화력발전소 폐지 대응 정부 지원 촉구",
+        ),
+        # 9. 직장내 + 괴롭힘 일반어 2개 오탐
+        (
+            "“김해체육회장 직장내 괴롭힘 과태료”…“이의 제기”",
+            "직장내 괴롭힘 신고 결과 알려주지 않아도 된다?",
+        ),
+        # 10. 다단 꼬리표('- NEWS > 상세 | MBC경남') 미제거 오탐
+        (
+            "더불어민주당 경남도당, 이해충돌 논란 정순욱 시의원 제명 - NEWS > 상세 | MBC경남",
+            "진주 상설 예결위 성과와 과제 - NEWS > 상세 | MBC경남",
+        ),
+    ]
+
+    for a, b in non_duplicate_pairs:
+        assert not is_duplicate_of_sent_title(a, b), f"오삭제 발생(정방향): {a!r} vs {b!r}"
+        assert not is_duplicate_of_sent_title(b, a), f"오삭제 발생(역방향): {b!r} vs {a!r}"
+
+    # 진짜 같은 사건 재발송은 계속 정확히 차단한다
+    assert is_duplicate_of_sent_title(
+        "고려대 학생총회, 조희대 탄핵 규탄안 찬성 98%로 통과",
+        "새벽 1시 성사된 고려대 학생총회, '조희대 탄핵 규탄' 찬성률 98%로 가결",
+    )
+    assert is_duplicate_of_sent_title(
+        "평택 창고 선반 붕괴 노동자 2명 사망…고용노동부 특별감독 착수",
+        "평택 창고 선반 붕괴로 노동자 2명 사망, 노동부 특별감독",
+    )
+
+
+def test_cross_run_duplicate_protects_accident_forward_progression():
+    """12/19 실사례: 중대재해·사고의 진행/구조 단계(고립·실종·매몰·구조) → 사망·특별감독·작업중지 전환은 보호한다."""
+    ongoing = "평택 위험물 보관 창고서 높이 20m 선반이 ‘쿵’ 노동자 2명 고립···소방 당국, 대응 1단계 발령"
+    fatal = "평택 창고 선반 붕괴로 노동자 2명 사망, 노동부 특별감독"
+
+    # 고립 기발송 → 사망·특별감독 신규: 전개 전환 보호로 통과(중복 아님)
+    assert not is_duplicate_of_sent_title(fatal, ongoing)
+    assert not is_duplicate_of_sent_title(
+        "창원 공장 매몰 노동자 결국 숨져…노동부 작업중지 명령",
+        "창원 공장 붕괴로 작업자 1명 매몰…소방 구조 중",
+    )
+    assert not is_duplicate_of_sent_title(
+        "거제 조선소 실종 작업자 시신 발견",
+        "거제 조선소 작업자 1명 실종…수색 중",
+    )
+
+    # 이미 사망·특별감독이 발송된 뒤 뒤늦게 들어온 같은 사고의 고립·사망 중복 기사는 정상 차단
+    assert is_duplicate_of_sent_title(ongoing, fatal)
+    assert is_duplicate_of_sent_title(
+        "평택 창고 선반 붕괴로 2명 숨져…특별감독 착수",
+        fatal,
+    )
+
+
+def test_same_batch_deduplicate_similar_prefers_trusted_regional_with_rich_body():
+    """12/18 실사례: 같은 회차 중복 시 먼저 온 구글뉴스(35자)보다 본문 확보된 경남신문(500자)을 우선 보존한다."""
+    gnews_stub = Article(
+        title="경남도, 지방노동감독제 시행 이후 첫 산업안전감독",
+        url="https://news.google.com/rss/articles/CBMiTestToken12345",
+        source="구글뉴스-경남도",
+        summary="경남도, 지방노동감독제 시행 이후 첫 산업안전감독 - 경남신문",
+    )
+    knnews_full = Article(
+        title="경남도, 지방노동감독제 시행 이후 첫 산업안전감독",
+        url="https://www.knnews.co.kr/news/articleView.php?idxno=1456789",
+        source="경남신문",
+        summary="경상남도가 지방노동감독제 시행 이후 도내 제조업 사업장을 대상으로 첫 산업안전감독에 착수했다. " * 10,
+    )
+
+    # 구글뉴스가 먼저 들어와도 본문 500자 경남신문으로 교체 보존된다
+    kept = deduplicate_similar([gnews_stub, knnews_full], trusted_sources={"경남신문"})
+    assert len(kept) == 1
+    assert kept[0].source == "경남신문"
+    assert len(kept[0].summary) >= 400
+
+    # trusted_sources 인자를 생략해도 설정 파일 기준·본문 길이 비교로 경남신문이 보존된다
+    kept_default = deduplicate_similar([gnews_stub, knnews_full])
+    assert len(kept_default) == 1
+    assert kept_default[0].source == "경남신문"
+
+    # 반대 순서(경남신문 먼저)여도 경남신문이 그대로 유지된다
+    kept_rev = deduplicate_similar([knnews_full, gnews_stub], trusted_sources={"경남신문"})
+    assert len(kept_rev) == 1
+    assert kept_rev[0].source == "경남신문"

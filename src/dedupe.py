@@ -5,21 +5,30 @@ URL 해시 기반 DB 중복 체크 + 제목 유사도 기반 중복 제거(동�
 """
 
 from difflib import SequenceMatcher
+from functools import lru_cache
 from typing import Optional
 
 from loguru import logger
 
-from src.collect import Article
+from src.collect import (
+    Article,
+    _is_google_redirect_url,
+    is_google_news_article_url,
+    load_feeds,
+)
 from src.section_builder import (
     _DATE_OR_NUM_TOKEN_RE,
     _STAGE_PRE_EVENT_KEYWORDS,
     _STAGE_RESOLUTION_KEYWORDS,
+    _content_quality_tier,
     _extract_local_conflict_regions,
     _has_stage_conflict,
     _matches_by_event_tokens,
     canonicalize_title_for_matching,
     extract_event_tokens,
     find_spacing_matched_compounds,
+    has_accident_ongoing_keyword,
+    has_accident_outcome_keyword,
     match_event_tokens,
     matches_by_body_facts,
     normalize_title_for_comparison,
@@ -149,13 +158,23 @@ def _has_region_conflict(norm_a: str, norm_b: str) -> bool:
 
 
 def _is_forward_stage_progression(new_title: str, sent_title: str) -> bool:
-    """이미 발송된 기사가 예고·대비 단계이고 새 기사가 잠정합의·타결·파업유보 등 전개 반전인지 확인한다."""
+    """이미 발송된 기사에서 새 기사로 핵심 전개 반전이 일어났는지 확인한다.
+
+    1. 파업·심사 예고/대비 → 잠정합의·타결·파업유보·수정의결 전환
+    2. 중대재해·사고 진행/구조 단계(고립·실종·매몰·구조) → 사망 확인·행정조치(사망·숨져·시신·특별감독·작업중지) 전환
+    """
     new_text = new_title or ""
     sent_text = sent_title or ""
     new_is_res = any(kw in new_text for kw in _STAGE_RESOLUTION_KEYWORDS)
     sent_is_res = any(kw in sent_text for kw in _STAGE_RESOLUTION_KEYWORDS)
     sent_is_pre = any(kw in sent_text for kw in _STAGE_PRE_EVENT_KEYWORDS)
-    return new_is_res and sent_is_pre and not sent_is_res
+    if new_is_res and sent_is_pre and not sent_is_res:
+        return True
+
+    new_is_accident_outcome = has_accident_outcome_keyword(new_text)
+    sent_is_accident_outcome = has_accident_outcome_keyword(sent_text)
+    sent_is_accident_ongoing = has_accident_ongoing_keyword(sent_text)
+    return new_is_accident_outcome and sent_is_accident_ongoing and not sent_is_accident_outcome
 
 
 def _extract_stale_subject_tokens(canonical_text: str) -> set[str]:
@@ -350,6 +369,7 @@ def is_duplicate_of_sent_title(
         return True
 
     # 5. 저유사도(0.15+)에서도 지역 충돌·범위 불일치·사설 혼동 없이 고유 사건 핵심어가 충분히 일치할 때
+    #    48시간 사전 삭제는 같은 회차 묶기보다 보수적(strict=True)으로 판정해 과다 삭제를 막는다.
     if _matches_by_event_tokens(
         title,
         sent_title,
@@ -360,6 +380,7 @@ def is_duplicate_of_sent_title(
         exact_shared,
         matched_shared,
         best_sim,
+        strict=True,
     ):
         return True
 
@@ -370,21 +391,99 @@ def is_duplicate_of_sent_title(
     return False
 
 
+@lru_cache(maxsize=1)
+def _get_default_source_sets() -> tuple[frozenset[str], frozenset[str]]:
+    """feeds.yaml·scrape.yaml에서 기본 신뢰 매체 집합과 경남 지역 신뢰 매체 집합을 1회 로드한다."""
+    trusted: set[str] = set()
+    gn_sources: set[str] = set()
+    national_sources: set[str] = set()
+    try:
+        for feed in load_feeds():
+            name = feed.get("name")
+            if not name or feed.get("trusted", True) is False:
+                continue
+            trusted.add(str(name))
+            if feed.get("scope") == "gyeongnam":
+                gn_sources.add(str(name))
+            elif feed.get("scope") == "national":
+                national_sources.add(str(name))
+    except Exception as e:
+        logger.warning(f"기본 신뢰 피드 목록 로드 실패: {e}")
+
+    try:
+        from src.scrape import load_scrape_config
+
+        for src_cfg in load_scrape_config():
+            name = src_cfg.get("name")
+            if not name:
+                continue
+            trusted.add(str(name))
+            if src_cfg.get("scope") == "gyeongnam":
+                gn_sources.add(str(name))
+            elif src_cfg.get("scope") == "national":
+                national_sources.add(str(name))
+    except Exception as e:
+        logger.warning(f"스크래핑 매체 목록 로드 실패: {e}")
+
+    return frozenset(trusted), frozenset(gn_sources - national_sources)
+
+
+def _is_google_aggregator_article(article: Article) -> bool:
+    """구글 뉴스·구글 알리미 중계 기사인지 확인한다."""
+    source = article.source or ""
+    return (
+        source.startswith(("구글알리미", "구글뉴스"))
+        or _is_google_redirect_url(article.url)
+        or is_google_news_article_url(article.url)
+    )
+
+
+def _same_batch_keep_priority(
+    article: Article,
+    trusted_sources: Optional[set[str]] = None,
+) -> tuple[int, int, int, int, int]:
+    """동일 회차 유사 제목 중복 시 보존할 기사 우선순위 키 (높을수록 우선).
+
+    1. 본문 충실도 등급: 충분한 일반 매체 본문(2) > 짧은 구글알리미(1) > 본문 부족·미해석 구글뉴스(0)
+    2. 신뢰 매체 여부 (trusted_sources 포함)
+    3. 경남 지역 신뢰 매체 여부 (경남신문·경남도민일보·경남일보·시군 지역지 등)
+    4. 직접 원매체 여부 (구글뉴스·구글알리미 중계 제외)
+    5. 실제 확보된 요약/본문 길이
+    """
+    default_trusted, gyeongnam_trusted = _get_default_source_sets()
+    effective_trusted = trusted_sources if trusted_sources is not None else default_trusted
+    is_direct = 0 if _is_google_aggregator_article(article) else 1
+    is_trusted = 1 if article.source in effective_trusted else 0
+    is_gyeongnam_regional = 1 if article.source in gyeongnam_trusted else 0
+    summary_len = len((article.summary or "").strip())
+    return (
+        _content_quality_tier(article),
+        is_trusted,
+        is_gyeongnam_regional,
+        is_direct,
+        summary_len,
+    )
+
+
 def deduplicate_similar(
     articles: list[Article],
     recent_titles: Optional[list[str]] = None,
     recent_articles: Optional[list[tuple[str, str]]] = None,
+    trusted_sources: Optional[set[str]] = None,
 ) -> list[Article]:
     """제목 유사도·본문 핵심어 기반 중복 제거 (최근 발송 기사 대비 + 동일 회차 내)
 
     1. recent_articles(또는 recent_titles)가 전달되면 최근 48시간 이내 이미 발송된 기사와
        명백히 같은 사건의 재발송 후보를 먼저 제외한다.
-    2. 남은 기사들 중 동일 회차 안에서 제목이 매우 유사한 기사가 있으면 먼저 나온 기사만 남긴다.
+    2. 남은 기사들 중 동일 회차 안에서 제목이 매우 유사한 중복 쌍이 나오면
+       무조건 먼저 나온 기사만 남기지 않고, 본문 충실도·신뢰 매체·경남 지역지 여부·본문 길이를
+       비교해 더 나은 기사를 우선 보존한다.
 
     Args:
         articles: 기사 리스트
         recent_titles: 최근 발송 완료된 기사 제목 목록 (선택, 하위 호환)
         recent_articles: 최근 발송 완료된 기사의 (제목, AI 요약) 튜플 목록 (선택)
+        trusted_sources: 신뢰 매체 이름 집합 (선택, 미지정 시 설정 파일 기본값 사용)
 
     Returns:
         유사 중복 제거된 리스트
@@ -420,28 +519,39 @@ def deduplicate_similar(
         candidates = filtered
 
     unique: list[Article] = []
-    kept_norms: list[tuple[str, str]] = []
+    kept_norms: list[tuple[str, str, str]] = []
 
     for article in candidates:
         norm_title = normalize_title_for_comparison(article.title)
         canon_title = canonicalize_title_for_matching(norm_title)
-        is_duplicate = False
-        for kept_norm, kept_canon in kept_norms:
+        matched_idx: Optional[int] = None
+        for idx, (kept_norm, kept_canon, kept_raw_title) in enumerate(kept_norms):
             if _has_region_conflict(norm_title, kept_norm):
                 continue
-            if _has_stage_conflict(article.title, kept_norm):
+            if _has_stage_conflict(article.title, kept_raw_title):
                 continue
             sim = max(
                 _title_similarity(norm_title, kept_norm),
                 _title_similarity(canon_title.replace(" ", ""), kept_canon.replace(" ", "")),
             )
             if sim >= TITLE_SIMILARITY_THRESHOLD:
-                is_duplicate = True
+                matched_idx = idx
                 break
 
-        if not is_duplicate:
+        if matched_idx is None:
             unique.append(article)
-            kept_norms.append((norm_title, canon_title))
+            kept_norms.append((norm_title, canon_title, article.title))
+        else:
+            existing = unique[matched_idx]
+            if _same_batch_keep_priority(article, trusted_sources) > _same_batch_keep_priority(
+                existing, trusted_sources
+            ):
+                logger.debug(
+                    f"동일 회차 중복 우선 보존 교체: [{existing.source}({len((existing.summary or '').strip())}자)] "
+                    f"→ [{article.source}({len((article.summary or '').strip())}자)] {article.title[:40]}"
+                )
+                unique[matched_idx] = article
+                kept_norms[matched_idx] = (norm_title, canon_title, article.title)
 
     removed = len(candidates) - len(unique)
     if removed > 0:

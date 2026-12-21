@@ -13,6 +13,7 @@
    제목에 정책·예산·노동 쟁점이 없으면 3·4의 가산을 주지 않는다.
 """
 
+from functools import lru_cache
 from pathlib import Path
 import re
 
@@ -25,6 +26,8 @@ from src.collect import (
     _find_keyword_in_text,
     _strip_trailing_media_suffix,
     has_strong_gyeongnam_evidence,
+    load_feeds,
+    strip_navigation_region_menu,
 )
 from src.scrape import is_non_article_body_url
 
@@ -195,6 +198,37 @@ def is_short_sns_article(
     return len((article.summary or "").strip()) < min_length
 
 
+@lru_cache(maxsize=1)
+def _get_untrusted_gyeongnam_sources() -> frozenset[str]:
+    """feeds.yaml에서 경남 전용 비신뢰 피드(scope=gyeongnam, trusted=false) 이름 집합을 1회 로드한다."""
+    try:
+        return frozenset(
+            str(feed["name"])
+            for feed in load_feeds()
+            if feed.get("scope") == "gyeongnam" and feed.get("trusted", True) is False and feed.get("name")
+        )
+    except Exception as e:
+        logger.warning(f"경남 비신뢰 피드 목록 로드 실패(빈 집합 사용): {e}")
+        return frozenset()
+
+
+def has_real_gyeongnam_evidence(
+    title: str,
+    summary: str,
+    gn_region_kws: list[str] | tuple[str, ...] = DEFAULT_GYEONGNAM_REGION_KEYWORDS,
+    other_region_kws: list[str] | tuple[str, ...] = (),
+) -> bool:
+    """제목 끝 매체명과 요약 속 사이트 지역 메뉴 조각을 걷어낸 뒤 실제 경남 근거가 있는지 판정한다."""
+    title_clean = _strip_trailing_media_suffix((title or "").strip())
+    summary_clean = strip_navigation_region_menu((summary or "").strip())
+    combined = f"{title_clean} {summary_clean}".strip()
+    if not combined:
+        return False
+    if other_region_kws and _find_keyword_in_text(combined, other_region_kws):
+        return has_strong_gyeongnam_evidence(combined, gn_region_kws)
+    return _find_keyword_in_text(combined, gn_region_kws) is not None
+
+
 def is_other_region_title_without_gyeongnam(
     title: str,
     other_region_kws: list[str],
@@ -350,6 +384,7 @@ def apply_keyword_boost(articles: list[Article], keywords_path: Path = KEYWORDS_
         int(opinion_config.get("max_importance", MAX_IMPORTANCE)),
     ) if opinion_config else MAX_IMPORTANCE
 
+    untrusted_gn_sources = _get_untrusted_gyeongnam_sources()
     boosted_count = 0
     excluded_count = 0
     opinion_capped_count = 0
@@ -359,25 +394,37 @@ def apply_keyword_boost(articles: list[Article], keywords_path: Path = KEYWORDS_
         is_other_region = is_other_region_title_without_gyeongnam(
             article.title, other_region_kws, gn_region_kws
         )
+        title_clean = _strip_trailing_media_suffix((article.title or "").strip())
+        summary_clean = strip_navigation_region_menu((article.summary or "").strip())
+        is_untrusted_gn = article.source in untrusted_gn_sources
+        lacks_gn_evidence_in_untrusted_gn = is_untrusted_gn and not has_real_gyeongnam_evidence(
+            article.title, article.summary or "", gn_region_kws, other_region_kws
+        )
         skip_cross_boost = (
             article.category == "other"
             or is_short_sns_article(article)
             or is_other_region
+            or lacks_gn_evidence_in_untrusted_gn
         )
 
-        # 제목 + 요약을 합쳐서 검색
+        # 제목(끝 매체명 제거) + 요약(사이트 상단 지역 메뉴 조각 제거)을 합쳐서 검색
         # AI가 other로 분류했거나, 본문이 짧은(200자 미만) 유튜브·SNS 주소 기사거나,
-        # 제목에 타 시도 지자체명이 명시되고 확실한 경남 근거가 없는 기사는
+        # 제목에 타 시도 지자체명이 명시되고 확실한 경남 근거가 없는 기사,
+        # 경남 전용 비신뢰 알리미인데 제목·정리된 미리보기에 실제 경남 근거가 전혀 없는 기사는
         # 지역×주제어 교차 가산(+1)과 scope both 승격을 적용하지 않는다.
         matches = []
         if not skip_cross_boost:
-            text = f"{article.title} {article.summary}"
+            text = f"{title_clean} {summary_clean}".strip()
             matches = find_cross_matches(text, regions, category_keywords)
 
         # 의회 핵심 일정은 경남 기사로 판정된 것만, 제목에서만 찾는다
         # (요약까지 보면 의회가 곁가지로 언급된 기사까지 걸린다)
         council_match = None
-        if not is_other_region and article.scope in ("gyeongnam", "both"):
+        if (
+            not is_other_region
+            and not lacks_gn_evidence_in_untrusted_gn
+            and article.scope in ("gyeongnam", "both")
+        ):
             council_match = find_council_agenda_match(article.title, council_config)
 
         if matches or council_match is not None:

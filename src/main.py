@@ -22,7 +22,15 @@ import argparse
 from dotenv import load_dotenv
 from loguru import logger
 
-from src.collect import Article, collect_all, deduplicate_by_url_hash, load_feeds
+from src.collect import (
+    DEFAULT_MAX_ORIGIN_AGE_DAYS,
+    Article,
+    collect_all,
+    deduplicate_by_url_hash,
+    is_stale_origin_article,
+    load_collect_exclude_rules,
+    load_feeds,
+)
 from src.classify import classify_articles
 from src.keyword_boost import apply_keyword_boost, apply_trusted_boost, load_keywords, prefilter_articles
 from src.scrape import (
@@ -46,6 +54,7 @@ from src.section_builder import (
     PHASE1_ACTIVE,
     _is_same_issue,
     build_sections,
+    filter_unusable_groups,
     replace_failed_primary_articles,
     revalidate_justice_party_sections,
 )
@@ -108,6 +117,9 @@ SONNET_OUTPUT_COST_PER_TOKEN = 10.00 / 1_000_000
 
 # 일일 비용 경고 임계값
 DAILY_COST_WARNING = 1.5
+
+# Step 5-b에서 빈 요약·구기사 제외 후 다음 순위 정상 기사로 보충하는 최대 반복 횟수
+MAX_UNUSABLE_BACKFILL_ROUNDS = 2
 
 # 한국 표준시 (KST = UTC+9)
 KST = timezone(timedelta(hours=9))
@@ -547,7 +559,11 @@ async def run_pipeline():
             # 3. 제목 유사도 중복 제거
             logger.info("🔗 Step 3: 유사 제목 중복 제��")
             recent_sent_articles = storage.get_recent_sent_articles()
-            articles = deduplicate_similar(articles, recent_articles=recent_sent_articles)
+            articles = deduplicate_similar(
+                articles,
+                recent_articles=recent_sent_articles,
+                trusted_sources=trusted_sources,
+            )
 
             if not articles:
                 logger.info("유사 중복 제거 후 기사가 없습니다")
@@ -574,6 +590,22 @@ async def run_pipeline():
                     skip_jina=jina_stats.circuit_opened,
                 )
             )
+            # 원문 HTML에서 수년 전 과거 작성일이 확인된 재색인 옛날 기사는 AI 분류 전에 제외한다
+            exclude_cfg = load_collect_exclude_rules()
+            max_origin_age_days = int(
+                exclude_cfg.get("max_origin_age_days", DEFAULT_MAX_ORIGIN_AGE_DAYS)
+            )
+            fresh_articles = [
+                a for a in articles
+                if not is_stale_origin_article(a, max_age_days=max_origin_age_days)
+            ]
+            stale_dropped = len(articles) - len(fresh_articles)
+            if stale_dropped > 0:
+                logger.info(f"🕰️ 과거 작성 원문 기사 {stale_dropped}건 제외")
+                articles = fresh_articles
+                if not articles:
+                    logger.info("과거 기사 제외 후 남은 기사가 없습니다")
+                    return
         finally:
             await notify_jina_failures(jina_stats, bot_token, admin_id)
 
@@ -644,8 +676,7 @@ async def run_pipeline():
         logger.info(
             f"시군 소식: 지역마다 {sigun_min}~{sigun_max}건 (전체 최대 {sigun_max_total}건)"
         )
-        sections = build_sections(
-            articles,
+        build_kwargs = dict(
             active_sections=PHASE1_ACTIVE,
             min_importance=min_importance,
             max_items=max_items,
@@ -659,6 +690,7 @@ async def run_pipeline():
             max_opinion_items=max_opinion_items,
             opinion_config=opinion_config,
         )
+        sections = build_sections(articles, **build_kwargs)
 
         if not sections:
             logger.info("활성 섹션에 배치된 기사가 없습니다")
@@ -667,23 +699,51 @@ async def run_pipeline():
         for s in sections:
             logger.info(f"  {s.emoji} {s.name}: {len(s.groups)}건 (기사 {len(s.articles)}건)")
 
-        # 5-b. 요약 직전 짧은 소개글(주로 구글알리미) 대표 기사 본문 보완
+        # 5-b. 요약 직전 짧은 소개글(주로 구글알리미) 대표 기사 본문 보완 + 빈 요약·구기사 제외 및 보충
         # 최종 발송 묶음의 대표 기사 중 요약문이 짧고(200자 미만) 유튜브·SNS가 아닌 기사만
         # 원문 앞부분(최대 500자)을 직접 읽어 Sonnet 요약 품질을 높인다.
+        # 보완 후에도 본문 확보가 완전 실패해 빈 요약만 남는 비신뢰 구글 기사·옛날 원문 기사는
+        # 묶음 내 정상 기사로 교체하거나 제외하고, 가능하면 같은 회차의 다음 순위 정상 기사로 보충한다.
         # 새로 채운 본문은 body_fetched=True로 표시해 seen.db에 저장하지 않는다 (저작권).
-        to_summarize = [g.primary for s in sections for g in s.groups]
-        logger.info("📥 Step 5-b: 발송 대표 기사 짧은 본문 보완")
-        enrich_primary_articles_for_summary(
-            to_summarize,
+        max_origin_age_days = int(
+            (settings.get("collect_exclude") or {}).get(
+                "max_origin_age_days", DEFAULT_MAX_ORIGIN_AGE_DAYS
+            )
+        )
+        enrich_fn = lambda cands: enrich_primary_articles_for_summary(
+            cands,
             skip_jina=jina_stats.circuit_opened,
         )
-        replace_failed_primary_articles(
-            sections,
-            enrich_fn=lambda cands: enrich_primary_articles_for_summary(
-                cands,
-                skip_jina=jina_stats.circuit_opened,
-            ),
-        )
+        dropped_ids: set[int] = set()
+        for backfill_round in range(MAX_UNUSABLE_BACKFILL_ROUNDS + 1):
+            to_summarize = [g.primary for s in sections for g in s.groups]
+            if backfill_round == 0:
+                logger.info("📥 Step 5-b: 발송 대표 기사 짧은 본문 보완")
+            else:
+                logger.info(f"📥 Step 5-b 보충({backfill_round}차): 다음 순위 대표 기사 본문 보완")
+            enrich_fn(to_summarize)
+            replace_failed_primary_articles(sections, enrich_fn=enrich_fn)
+            sections, newly_dropped = filter_unusable_groups(
+                sections,
+                trusted_sources=trusted_sources,
+                max_origin_age_days=max_origin_age_days,
+            )
+            if not newly_dropped:
+                break
+            dropped_ids.update(id(a) for a in newly_dropped)
+            if backfill_round >= MAX_UNUSABLE_BACKFILL_ROUNDS:
+                break
+            remaining_pool = [a for a in articles if id(a) not in dropped_ids]
+            if not remaining_pool:
+                sections = []
+                break
+            sections = build_sections(remaining_pool, **build_kwargs)
+            if not sections:
+                break
+
+        if not sections:
+            logger.info("본문 미확보·구기사 제외 후 발송할 기사가 없습니다")
+            return
 
         # 5-c. 본문 보완 직후 정의당(justice_party) 오분류 재검증·섹션 재배치
         # 짧은 구글알리미 단계에서는 정당명이 가려져 있었으나 원문 확인 결과

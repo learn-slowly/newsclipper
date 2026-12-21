@@ -953,3 +953,85 @@ def test_osan_yangsan1cho_and_homonym_places_are_excluded_without_affecting_real
             source="구글알리미-양산",
         )
         assert reason is None, f"정상 경남 기사가 오차단됨: {title} ({reason})"
+
+
+def test_navigation_region_menu_stripped_and_old_press_release_blocked_1219():
+    """12/19 실사례: 사이트 상단 지역 메뉴 조각 오판을 막고 prnewsView.php·과거 작성일 기사를 차단한다."""
+    from src.collect import (
+        extract_explicit_date_from_text,
+        has_strong_gyeongnam_evidence,
+        strip_navigation_region_menu,
+    )
+
+    # 1. 타임뉴스 상단 지역·섹션 메뉴 조각 제거 및 경남 근거 오판 차단
+    nav_summary = "... 경상남도 전라북도 전남광주 세종 · 정치 · 사회 · 생활경제 · 자치· ..."
+    cleaned = strip_navigation_region_menu(nav_summary)
+    assert "경상남도" not in cleaned
+    assert has_strong_gyeongnam_evidence(nav_summary) is False
+
+    # 다른 시도 기사에 상단 지역 메뉴('경상남도 ...')가 함께 붙어 있어도 타 시도 기사로 정상 차단
+    rules = load_collect_exclude_rules()
+    mixed_other_reason = get_collect_exclude_reason(
+        _google_redirect("https://www.timenews.co.kr/news/12345"),
+        "경기도의회 노동위원회, 도내 사업장 점검 촉구 - 타임뉴스",
+        rules,
+        scope="gyeongnam",
+        is_untrusted=True,
+        summary=f"경기도의회가 점검을 촉구했다. {nav_summary}",
+        source="구글알리미-경상남도노동",
+    )
+    assert mixed_other_reason is not None and "타 시도 기사" in mixed_other_reason
+
+    # 정상 다지역 기사 문장은 훼손하지 않는다
+    assert strip_navigation_region_menu("부산·울산·경남 행정통합 추진") == "부산·울산·경남 행정통합 추진"
+    assert strip_navigation_region_menu("경남·전북, 선택과목 강사비 지원") == "경남·전북, 선택과목 강사비 지원"
+    assert (
+        strip_navigation_region_menu("경남도 병원선 운영, 전남광주·충남과 협의체 구성")
+        == "경남도 병원선 운영, 전남광주·충남과 협의체 구성"
+    )
+    assert (
+        strip_navigation_region_menu("서울·경기·인천·경남 4개 시도 공동 건의")
+        == "서울·경기·인천·경남 4개 시도 공동 건의"
+    )
+
+    # 2. 서울Pn 2023년 보도자료 재색인 주소(prnewsView.php) 차단
+    prnews_url = _google_redirect(
+        "https://go.seoul.co.kr/news/prnewsView.php?id=301729&section=&page=3571"
+    )
+    pr_reason = get_collect_exclude_reason(
+        prnews_url,
+        "김문수 위원장, “MZ세대 노조, 노동운동의 새로운 변화의 바람” - 서울Pn",
+        rules,
+        scope="gyeongnam",
+        is_untrusted=True,
+        now=datetime(2026, 12, 19),
+    )
+    assert pr_reason is not None and "prnewsView.php" in pr_reason
+
+    # 3. 미리보기에 명시적 과거 작성일(2023년)이 확인되는 비신뢰 게시물 차단
+    stale_snippet_reason = get_collect_exclude_reason(
+        _google_redirect("https://www.example-news.co.kr/article/999"),
+        "김문수 위원장, MZ세대 노조 간담회 개최",
+        rules,
+        scope="gyeongnam",
+        is_untrusted=True,
+        summary="2023. 2. 13. — 경제사회노동위원회가 MZ세대 노조와 간담회를 열었다.",
+        now=datetime(2026, 12, 19),
+    )
+    assert stale_snippet_reason == "과거 작성 게시물(2023-02-13)"
+
+    # 1900년대 역사 회고 기사나 통계 비교 문구('2020년 대비', '2023년 기준')는 오차단하지 않는다
+    assert extract_explicit_date_from_text("1980. 5. 18. — 광주민주화운동 역사 회고") is None
+    assert extract_explicit_date_from_text("2020년 대비 산재 사망이 2023년 기준 15% 줄었다.") is None
+    assert (
+        get_collect_exclude_reason(
+            _google_redirect("https://www.example-news.co.kr/article/1000"),
+            "경남도, 2020년 대비 청년 고용률 변화 발표",
+            rules,
+            scope="gyeongnam",
+            is_untrusted=True,
+            summary="2020년 대비 2026년 경남 청년 고용률이 3.2%p 상승했다.",
+            now=datetime(2026, 12, 19),
+        )
+        is None
+    )
