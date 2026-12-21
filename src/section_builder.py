@@ -79,6 +79,10 @@ _STANCE_OPPOSE_KEYWORDS: tuple[str, ...] = ("반대", "부결", "철회", "규�
 # 대표 기사 선정 시 "본문이 넉넉한 일반 기사"로 보는 기준 길이 (80~110자 구글알리미 미리보기와 구분)
 RICH_CONTENT_LENGTH = 200
 
+# 요약 직전 본문 보완이 최종 실패한 비신뢰 구글알리미·구글뉴스 기사에 요구하는 최소 본문 길이
+# (이 미만이면 코멘트 없는 반쪽 요약으로 발송하지 않고 묶음 내 정상 기사로 교체하거나 제외한다)
+UNTRUSTED_MIN_BODY_LENGTH = 100
+
 # 대응 필요도 정렬 가중치 (같은 중요도 내 우선순위: high=2 > medium=1 > none=0)
 RESPONSE_NEEDED_PRIORITY: dict[str, int] = {
     "high": 2,
@@ -119,7 +123,7 @@ _TITLE_PUNCT_RE = re.compile(r"['\"‘’“”`·ㆍ….,!?/()\[\]<>~:;–—\-
 
 # 사설·칼럼·기고 등 의견 기사 말머리 판별 (스트레이트 보도와 저유사도 오병합 방지)
 _EDITORIAL_PREFIX_RE = re.compile(
-    r"^(?:\[(?:사설|칼럼|기고|시론|촉석루|세상을\s*보며|독자투고|오피니언|데스크칼럼)[^\]]*\]|사설\])"
+    r"^(?:\[(?:사설|칼럼|기고|시론|천왕봉|촉석루|정정당담|열린시론|경남시론|경제인칼럼|의원칼럼|기자의?\s*시각|세상을\s*보며|독자투고|오피니언|데스크칼럼)[^\]]*\]|사설\])"
 )
 # 전국 다수 지역 나열 표현(예: "서울 등 5개 지역")은 특정 단일 지역 충돌로 보지 않는다
 _MULTI_REGION_LIST_RE = re.compile(r"[가-힣]{2,4}\s+등\s+\d+개\s*(?:지역|시도|시군|곳)")
@@ -701,7 +705,9 @@ def build_sections(
                 key=lambda a: _article_sort_key(a, resolved_opinion_config),
                 reverse=True,
             )
-            per_section[number] = _group_similar(matched)
+            per_section[number] = _group_similar(
+                matched, opinion_config=resolved_opinion_config
+            )
 
     if sigun_on:
         for region in regions:
@@ -711,10 +717,14 @@ def build_sections(
                     key=lambda a: _article_sort_key(a, resolved_opinion_config),
                     reverse=True,
                 )
-                per_section[(SIGUN_SECTION_NUMBER, region)] = _group_similar(matched)
+                per_section[(SIGUN_SECTION_NUMBER, region)] = _group_similar(
+                    matched, opinion_config=resolved_opinion_config
+                )
 
     # 4-b. 섹션 간 같은 사건 중복 방지 (분량 제한 전에 병합해야 중복이 자리를 차지하지 않음)
-    per_section = _merge_groups_across_sections(per_section)
+    per_section = _merge_groups_across_sections(
+        per_section, opinion_config=resolved_opinion_config
+    )
 
     # 5. 분량 제한 (제한이 없어도 섹션 내 정렬 기준은 동일하게 적용)
     if max_items is not None:
@@ -795,6 +805,7 @@ def replace_failed_primary_articles(
     enrich_fn: Callable[[list[Article]], object] | None = None,
     *,
     min_summary_length: int = RICH_CONTENT_LENGTH,
+    opinion_config: dict | None = None,
 ) -> int:
     """Step 5-b에서 본문 확보에 실패한 대표 기사를 같은 묶음의 정상 본문 기사로 교체한다.
 
@@ -809,6 +820,7 @@ def replace_failed_primary_articles(
         sections: build_sections()가 반환한 섹션 목록 (in-place 수정)
         enrich_fn: 짧은 관련 기사 본문 보완을 시도할 콜백 (선택)
         min_summary_length: 대표 기사에 충분한 본문으로 인정할 기준 길이 (기본 200자)
+        opinion_config: opinion_boost_cap 설정 딕셔너리 (None이면 keywords.yaml 기본값 사용)
 
     Returns:
         대표 기사가 교체된 묶음 건수
@@ -817,6 +829,7 @@ def replace_failed_primary_articles(
         return 0
 
     replaced_count = 0
+    sort_key = lambda a: _primary_sort_key(a, opinion_config)
 
     for section in sections:
         section_changed = False
@@ -835,11 +848,11 @@ def replace_failed_primary_articles(
                 if _has_enriched_or_rich_body(a, min_summary_length=min_summary_length)
             ]
             if ready:
-                replacement = max(ready, key=_primary_sort_key)
+                replacement = max(ready, key=sort_key)
 
             # 2순위: 관련 기사 중 본문 보완(직접읽기/Jina)에 성공하는 기사 탐색
             if replacement is None and enrich_fn is not None:
-                candidates = sorted(group.related, key=_primary_sort_key, reverse=True)
+                candidates = sorted(group.related, key=sort_key, reverse=True)
                 for cand in candidates:
                     enrich_fn([cand])
                     if _has_enriched_or_rich_body(cand, min_summary_length=min_summary_length):
@@ -850,7 +863,7 @@ def replace_failed_primary_articles(
             if replacement is None and not _has_sufficient_content(group.primary):
                 sufficient = [a for a in group.related if _has_sufficient_content(a)]
                 if sufficient:
-                    replacement = max(sufficient, key=_primary_sort_key)
+                    replacement = max(sufficient, key=sort_key)
 
             if replacement is not None:
                 old_primary = group.primary
@@ -876,12 +889,12 @@ def is_unreadable_untrusted_google_article(
     article: Article,
     trusted_sources: set[str] | None = None,
 ) -> bool:
-    """Step 5-b 이후에도 본문 확보가 완전 실패해 빈 요약만 남는 비신뢰 구글 알리미·구글 뉴스 일반 기사인지 판정한다.
+    """Step 5-b 이후에도 본문 보완이 최종 실패해 본문이 100자 미만만 남은 비신뢰 구글 기사인지 판정한다.
 
     - 유튜브 등 영상 보도(is_video_url)는 2026-12-04 결정에 따라 제외 대상이 아니다.
     - 신뢰 매체(trusted_sources) 기사나 본문 보완 성공 기사(body_fetched=True)는 제외하지 않는다.
-    - 미해석 구글 뉴스 중계 주소 또는 요약 직전 보완 실패로 '본문을 가져오지 못했습니다' 빈 요약만
-      남게 되는 비신뢰 구글 알리미·구글 뉴스 기사만 True를 반환한다.
+    - 미해석 구글 뉴스 중계 주소, 본문 보완 실패로 정리된 본문이 100자 미만(UNTRUSTED_MIN_BODY_LENGTH)만
+      남아 코멘트 없는 반쪽 요약이 되는 비신뢰 구글 알리미·구글 뉴스 기사를 True로 반환한다.
     """
     if is_video_url(article.url):
         return False
@@ -903,9 +916,10 @@ def is_unreadable_untrusted_google_article(
         return False
 
     cleaned_summary = strip_navigation_region_menu((article.summary or "").strip())
+    if len(cleaned_summary) < UNTRUSTED_MIN_BODY_LENGTH:
+        return True
     is_low = (
         bool(getattr(article, "low_content", False))
-        or len(cleaned_summary) < MIN_CONTENT_LENGTH
         or _is_truncated_preview(cleaned_summary)
     )
     if not is_low:
@@ -919,12 +933,13 @@ def filter_unusable_groups(
     trusted_sources: set[str] | None = None,
     max_origin_age_days: int = DEFAULT_MAX_ORIGIN_AGE_DAYS,
     now: datetime | None = None,
+    opinion_config: dict | None = None,
 ) -> tuple[list[Section], list[Article]]:
-    """Step 5-b 직후 발송 불가 묶음(빈 요약 비신뢰 구글 기사·수년 전 옛날 원문 기사)을 정리한다.
+    """Step 5-b 직후 발송 불가 묶음(본문 보완 실패 100자 미만 비신뢰 구글 기사·수년 전 옛날 원문 기사)을 정리한다.
 
-    1. 대표 기사가 옛날 원문 기사(origin_published_at 기준)이거나 빈 요약 비신뢰 구글 기사인 경우,
-       같은 묶음(group.related)에 정상 대체 기사가 있으면 대표 기사를 교체한다.
-    2. 대체할 묶음 기사가 없는 단독 기사는 발송 목록에서 제외하고 dropped 목록으로 돌려준다.
+    1. 대표 기사가 옛날 원문 기사(origin_published_at 기준)이거나 본문 보완이 최종 실패한 100자 미만 비신뢰 구글 기사인 경우,
+       같은 묶음(group.related)에 정상 대체 기사가 있으면 일반 취재 보도를 우선해 대표 기사를 교체한다.
+    2. 대체할 묶음 기사가 없는 단독 기사는 반쪽 요약 발송 대신 제외하고 dropped 목록으로 돌려준다.
     3. 시군 소식(subsections)과 일반 섹션(groups·articles)을 동기화하고 빈 섹션을 제거한다.
 
     Returns:
@@ -932,6 +947,8 @@ def filter_unusable_groups(
     """
     if not sections:
         return [], []
+
+    sort_key = lambda a: _primary_sort_key(a, opinion_config)
 
     def _is_unusable(art: Article) -> bool:
         if is_stale_origin_article(art, max_age_days=max_origin_age_days, now=now):
@@ -944,7 +961,7 @@ def filter_unusable_groups(
         usable_related = [a for a in group.related if not _is_unusable(a)]
         if usable_related:
             old_primary = group.primary
-            best = max(usable_related, key=_primary_sort_key)
+            best = max(usable_related, key=sort_key)
             group.primary = best
             group.related = [a for a in usable_related if a is not best]
             logger.info(
@@ -1391,17 +1408,26 @@ def _content_quality_tier(article: Article) -> int:
     return 2
 
 
-def _primary_sort_key(article: Article) -> tuple[int, int, bool, int]:
+def _primary_sort_key(
+    article: Article,
+    opinion_config: dict | None = None,
+) -> tuple[bool, int, int, int, bool, int]:
     """같은 사건 묶음에서 대표 기사(primary)를 고르는 우선순위 키
 
-    1. 본문 충실도 등급: 일반 매체 충분 본문(2) > 짧은 구글알리미 미리보기(1) > 본문 없음(0)
-    2. 등급이 같으면 중요도가 높은 기사를 우선한다
-    3. 중요도까지 같으면 200자 이상 넉넉한 본문을 우선한다
-    4. 마지막으로 요약문이 더 긴 기사를 우선한다
+    1. 본문 확보 여부: 최소 본문이 있는 기사 > 본문 없음·미확인·유튜브·미해석 구글뉴스
+    2. 일반 취재 보도 우선: 사설·칼럼·기고·포토 등 의견 기사보다 일반 취재 보도를 대표로 우선한다
+    3. 본문 충실도 등급: 일반 매체 충분 본문(2) > 짧은 구글알리미 미리보기(1) > 본문 없음(0)
+    4. 중요도가 높은 기사를 우선한다
+    5. 200자 이상 넉넉한 본문을 우선한다
+    6. 마지막으로 요약문이 더 긴 기사를 우선한다
     """
+    tier = _content_quality_tier(article)
+    is_regular_news = 0 if _is_opinion_article(article, opinion_config) else 1
     summary_len = len((article.summary or "").strip())
     return (
-        _content_quality_tier(article),
+        tier > 0,
+        is_regular_news,
+        tier,
         article.importance,
         summary_len >= RICH_CONTENT_LENGTH,
         summary_len,
@@ -2265,12 +2291,16 @@ def _groups_match(g1: ArticleGroup, g2: ArticleGroup) -> bool:
     )
 
 
-def _merge_groups_across_sections(per_section: dict) -> dict:
+def _merge_groups_across_sections(
+    per_section: dict,
+    opinion_config: dict | None = None,
+) -> dict:
     """서로 다른 섹션에 나뉘어 들어간 같은 사건 묶음을 하나로 합친다.
 
     예: '경남은행·부산은행 합병' 기사가 노동(1)과 경남 지역 정치(6)에 나뉜 경우,
-    중요도 → 섹션 우선순위(주제·정당 > 지역정치 > 시군) → 본문 충실도 → 기사 수 기준으로
-    대표 섹션을 정해 관련 기사로 통합하고, 다른 섹션에서는 중복 노출하지 않는다.
+    일반 취재 보도 포함 여부 → 중요도 → 섹션 우선순위(주제·정당 > 지역정치 > 시군) →
+    본문 충실도 → 기사 수 기준으로 대표 섹션을 정하고,
+    대표 기사도 사설·칼럼 등 의견 기사보다 일반 취재 보도를 우선 선정해 통합한다.
     """
     entries: list[tuple] = [
         (sec_key, group)
@@ -2310,6 +2340,7 @@ def _merge_groups_across_sections(per_section: dict) -> dict:
 
     merged_per_section: dict = {}
     cross_merged_count = 0
+    primary_key = lambda a: _primary_sort_key(a, opinion_config)
 
     for indices in components.values():
         if len(indices) == 1:
@@ -2335,13 +2366,14 @@ def _merge_groups_across_sections(per_section: dict) -> dict:
         winning_sec = max(
             by_sec.keys(),
             key=lambda sk: (
+                1 if any(not _is_opinion_article(a, opinion_config) for a in by_sec[sk]) else 0,
                 max(a.importance for a in by_sec[sk]),
                 -_section_priority(sk),
                 max(_content_quality_tier(a) for a in by_sec[sk]),
                 len(by_sec[sk]),
             ),
         )
-        best_primary = max(all_members, key=_primary_sort_key)
+        best_primary = max(all_members, key=primary_key)
         related = [a for a in all_members if a is not best_primary]
         merged_per_section.setdefault(winning_sec, []).append(
             ArticleGroup(primary=best_primary, related=related)
@@ -2358,12 +2390,15 @@ def _merge_groups_across_sections(per_section: dict) -> dict:
     }
 
 
-def _group_similar(articles: list[Article]) -> list[ArticleGroup]:
+def _group_similar(
+    articles: list[Article],
+    opinion_config: dict | None = None,
+) -> list[ArticleGroup]:
     """같은 이슈를 다룬 기사를 그룹으로 묶기
 
     제목이 닮은 기사를 같은 묶음으로 합친 뒤,
-    본문이 충분한 기사(len(summary) >= MIN_CONTENT_LENGTH) → 중요도 → 요약문 길이 순으로
-    대표 기사(primary)를 선정한다.
+    본문 확보 여부 → 일반 취재 보도 우선(사설·칼럼 후순위) → 본문 충실도 → 중요도 →
+    요약문 길이 순으로 대표 기사(primary)를 선정한다.
     """
     groups: list[ArticleGroup] = []
 
@@ -2384,12 +2419,13 @@ def _group_similar(articles: list[Article]) -> list[ArticleGroup]:
         else:
             groups.append(ArticleGroup(primary=article))
 
-    # 같은 사건 묶음 내에서 본문 있는 기사를 대표로 재선정한다
+    # 같은 사건 묶음 내에서 본문 있는 일반 취재 보도를 대표로 재선정한다
+    primary_key = lambda a: _primary_sort_key(a, opinion_config)
     for group in groups:
         if not group.related:
             continue
         members = group.all_articles
-        best = max(members, key=_primary_sort_key)
+        best = max(members, key=primary_key)
         if best is not group.primary:
             group.primary = best
             group.related = [a for a in members if a is not best]

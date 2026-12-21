@@ -2160,3 +2160,205 @@ def test_Step5b_빈요약_비신뢰구글기사와_구기사는_교체또는_제
     kept_urls = [g.primary.url for g in updated[0].groups]
     assert kept_urls == [yt_video.url, knnews_ok.url]
     assert {a.url for a in dropped} == {timenews_fail.url, stale_pr.url}
+
+
+def test_같은사건_묶기와_섹션간_병합시_사설칼럼보다_일반취재보도를_대표로_우선한다_1221():
+    """12/21 실사례: 경남신문 폐교 본 취재보도와 [사설]이 묶일 때 일반 취재보도가 대표 기사·우선 섹션이 된다."""
+    # 1. 같은 섹션 내 묶기: [사설]이 요약문이 더 길더라도 일반 취재보도가 대표(primary)로 선정된다
+    editorial_same_sec = Article(
+        title="[사설] 경남 폐교 활용, 지역 공동체와 함께 해법 찾아야",
+        url="https://www.knnews.co.kr/news/articleView.php?idxno=editorial1",
+        source="경남신문",
+        summary="경남 도내 폐교가 늘어나고 있어 지역 공동체 중심의 장기 활용 계획이 시급하다는 사설이다. " * 6,
+        category="youth",
+        importance=4,
+        scope="gyeongnam",
+    )
+    straight_same_sec = Article(
+        title="경남 폐교 활용 실태 점검…지역 공동체 공간 전환 추진",
+        url="https://www.knnews.co.kr/news/articleView.php?idxno=straight1",
+        source="경남신문",
+        summary="경남교육청이 도내 미활용 폐교 실태를 점검하고 지역 공동체 공간 전환을 추진한다. " * 3,
+        category="youth",
+        importance=4,
+        scope="gyeongnam",
+    )
+    same_sec_result = build_sections(
+        [editorial_same_sec, straight_same_sec],
+        active_sections={4},
+        min_importance=4,
+        max_items=None,
+    )
+    assert len(same_sec_result) == 1
+    assert len(same_sec_result[0].groups) == 1
+    assert same_sec_result[0].groups[0].primary.url == straight_same_sec.url
+    assert [a.url for a in same_sec_result[0].groups[0].related] == [editorial_same_sec.url]
+
+    # 2. 섹션 간 중복 병합: [사설]은 청소년(4), 본 취재보도는 지역정치(6)에 배치된 경우
+    #    사설이 본 취재보도를 밀어내지 않고, 일반 취재보도의 섹션(6)과 본 취재보도가 대표로 선택된다
+    editorial_cross = Article(
+        title="[사설] 경남 폐교 활용, 지역 공동체와 함께 해법 찾아야",
+        url="https://www.knnews.co.kr/news/articleView.php?idxno=editorial2",
+        source="경남신문",
+        summary="경남 도내 폐교가 늘어나고 있어 지역 공동체 중심의 장기 활용 계획이 시급하다는 사설이다. " * 6,
+        category="youth",
+        importance=4,
+        scope="gyeongnam",
+    )
+    straight_cross = Article(
+        title="경남 폐교 활용 실태 점검…지역 공동체 공간 전환 추진",
+        url="https://www.knnews.co.kr/news/articleView.php?idxno=straight2",
+        source="경남신문",
+        summary="경남교육청이 도내 미활용 폐교 실태를 점검하고 지역 공동체 공간 전환을 추진한다. " * 3,
+        category="regional_politics",
+        importance=4,
+        scope="gyeongnam",
+    )
+    cross_result = build_sections(
+        [editorial_cross, straight_cross],
+        active_sections={4, 6},
+        min_importance=4,
+        max_items=None,
+    )
+    assert [s.number for s in cross_result] == [6]
+    assert len(cross_result[0].groups) == 1
+    assert cross_result[0].groups[0].primary.url == straight_cross.url
+    assert [a.url for a in cross_result[0].groups[0].related] == [editorial_cross.url]
+
+    # 3. [천왕봉]·[정정당담]·[기자의 시각] 등 지역지 고유 칼럼도 의견 기사 상한(max_opinion_items=2)에 걸린다
+    regional_columns = [
+        Article(
+            title="[천왕봉] 지방소멸 시대 경남 교통망 재설계",
+            url="https://example.com/col/1",
+            source="경남신문",
+            summary="경남 서부권 교통망 확충과 지방소멸 대응 방안을 짚은 칼럼이다. " * 3,
+            category="regional_politics",
+            importance=4,
+            scope="gyeongnam",
+            response_needed="high",
+        ),
+        Article(
+            title="[정정당담] 도의회 예산 심사 투명성 높여야",
+            url="https://example.com/col/2",
+            source="경남도민일보",
+            summary="예산결산특별위원회 계수조정 과정 공개를 촉구하는 칼럼이다. " * 3,
+            category="labor",
+            importance=4,
+            scope="gyeongnam",
+            response_needed="high",
+        ),
+        Article(
+            title="[기자의 시각] 하청 노동자 안전대책 현장은 바뀌었나",
+            url="https://example.com/col/3",
+            source="경남일보",
+            summary="조선소 하청 현장의 산업재해 예방 실태를 짚은 기자의 시각이다. " * 3,
+            category="climate",
+            importance=4,
+            scope="gyeongnam",
+            response_needed="high",
+        ),
+    ]
+    capped_cols = build_sections(
+        regional_columns,
+        active_sections={1, 2, 6},
+        min_importance=4,
+        max_items=5,
+        min_per_section=1,
+        max_per_section=5,
+        max_opinion_items=2,
+    )
+    assert sum(len(s.groups) for s in capped_cols) == 2
+
+
+def test_Step5b_본문보완_실패한_100자미만_구글알리미_기사는_교체또는_제외한다_1221():
+    """12/21 실사례: 58자 KBS 구글알리미처럼 본문 보완 실패 후 100자 미만만 남으면 교체하거나 반쪽 요약 대신 제외한다."""
+    from src.section_builder import (
+        ArticleGroup,
+        Section,
+        filter_unusable_groups,
+        is_unreadable_untrusted_google_article,
+    )
+
+    # 1. 58자 구글알리미 KBS 기사 (본문 보완 실패: body_fetched=False) → 제외 대상
+    kbs_58 = Article(
+        title="경남도의회 내년 예산안 본회의 통과…주요 쟁점은 - KBS",
+        url="https://www.google.com/url?url=https://news.kbs.co.kr/news/pc/view/view.do?ncd=999",
+        source="구글알리미-경남도의회",
+        summary="경남도의회가 내년도 경상남도 본예산안을 본회의에서 최종 의결하며 주요 쟁점을 논의했다고 밝혔다.",
+        category="regional_politics",
+        importance=4,
+        scope="gyeongnam",
+    )
+    assert 50 <= len(kbs_58.summary) < 100
+    assert is_unreadable_untrusted_google_article(kbs_58, trusted_sources={"경남신문", "경남도민일보"}) is True
+
+    # 2. 같은 100자 미만이라도 본문 보완 실패한 비신뢰 기사 + 묶음 내 정상 기사 → 정상 기사로 대표 교체
+    kbs_grouped = Article(
+        title="경남도의회 도정질문서 공공의료 확충 논의 - KBS",
+        url="https://www.google.com/url?url=https://news.kbs.co.kr/news/pc/view/view.do?ncd=1000",
+        source="구글알리미-경남도의회",
+        summary="경남도의회 도정질문에서 서부의료원 등 공공의료 확충 방안이 집중 논의됐다.",
+        category="welfare_care",
+        importance=4,
+        scope="gyeongnam",
+    )
+    healthy_related = Article(
+        title="경남도의회 도정질문, 서부의료원 등 공공의료 확충 촉구",
+        url="https://www.idomin.com/news/articleView.html?idxno=5555",
+        source="경남도민일보",
+        summary="경남도의회 도정질문에서 서부경남 공공의료 공백 해소를 위한 서부의료원 조속 착공 요구가 이어졌다. " * 4,
+        category="welfare_care",
+        importance=4,
+        scope="gyeongnam",
+    )
+
+    # 3. 100자 이상 정상 미리보기를 가진 구글알리미나 신뢰 매체 기사는 보호한다
+    ok_google_120 = Article(
+        title="창원 산단 노동자 안전 점검 확대 - 연합뉴스",
+        url="https://www.google.com/url?url=https://www.yna.co.kr/view/AKR20261221",
+        source="구글알리미-경남노동",
+        summary=(
+            "경상남도와 고용노동부가 창원 국가산단 사업장의 산업재해 예방을 위해 합동 안전 점검을 "
+            "대폭 확대하고 노후 위험 설비 개선 비용을 지원하는 종합 대책을 내년부터 본격 시행하기로 했다."
+        ),
+        category="labor",
+        importance=4,
+        scope="gyeongnam",
+    )
+    assert len(ok_google_120.summary) >= 100
+    assert is_unreadable_untrusted_google_article(ok_google_120, trusted_sources={"경남신문", "경남도민일보"}) is False
+
+    trusted_short = Article(
+        title="경남신문 짧은 단신",
+        url="https://www.knnews.co.kr/news/articleView.php?idxno=777",
+        source="경남신문",
+        summary="경남도의회가 내년도 예산안을 통과시켰다.",
+        category="regional_politics",
+        importance=4,
+        scope="gyeongnam",
+    )
+    assert is_unreadable_untrusted_google_article(trusted_short, trusted_sources={"경남신문", "경남도민일보"}) is False
+
+    sec = Section(
+        number=6,
+        name="경남 지역 정치·선거",
+        emoji="🗳",
+        articles=[kbs_58, kbs_grouped, healthy_related, ok_google_120, trusted_short],
+        groups=[
+            ArticleGroup(primary=kbs_58),
+            ArticleGroup(primary=kbs_grouped, related=[healthy_related]),
+            ArticleGroup(primary=ok_google_120),
+            ArticleGroup(primary=trusted_short),
+        ],
+    )
+    updated, dropped = filter_unusable_groups(
+        [sec],
+        trusted_sources={"경남신문", "경남도민일보"},
+    )
+    assert len(updated) == 1
+    assert [g.primary.url for g in updated[0].groups] == [
+        healthy_related.url,
+        ok_google_120.url,
+        trusted_short.url,
+    ]
+    assert [a.url for a in dropped] == [kbs_58.url]
