@@ -412,9 +412,9 @@ _REGIONAL_POLITICS_SECTION_NUMBER = 6
 _REGIONAL_POLITICS_PRIORITY = 50
 _SIGUN_SECTION_PRIORITY = 100
 
-# other 카테고리라도 대형 정치·사법·지역 핵심 사건이 누락되지 않도록
-# 정치·현안 섹션(6번)으로 구제하는 안전망 기준 (중요도 5점 이상 + 대응 필요도 high)
-CRITICAL_OTHER_MIN_IMPORTANCE = 5
+# other 카테고리라도 중요도 4점 이상 + 대응 필요도 high인 핵심 사건이 누락되지 않도록
+# 정치·현안 섹션(6번)으로 구제하는 안전망 기준 (medium/none 일반 other 기사는 미구제)
+CRITICAL_OTHER_MIN_IMPORTANCE = 4
 CRITICAL_OTHER_REQUIRED_RESPONSE = "high"
 CRITICAL_OTHER_FALLBACK_CATEGORY = "regional_politics"
 
@@ -596,7 +596,7 @@ def find_sigun_section_region(
 
 
 def _is_critical_other_article(article: Article) -> bool:
-    """other 분류라도 중요도 5점 이상·대응 필요도 high인 대형 정치·사법·지역 핵심 기사인지 판정한다."""
+    """other 분류라도 중요도 4점 이상·대응 필요도 high인 핵심 기사인지 판정한다."""
     return (
         article.category == "other"
         and article.importance >= CRITICAL_OTHER_MIN_IMPORTANCE
@@ -612,8 +612,9 @@ def _matches_topic_section(
     """기사가 주제 섹션(1~9)에 들어가는지 판정 (카테고리 + 지역 범위)
 
     시군 섹션으로 가는 기사는 build_sections에서 미리 빼고 이 함수를 부른다.
-    category='other'라도 중요도 5점 이상·대응 필요도 high인 핵심 기사는
+    category='other'라도 중요도 4점 이상·대응 필요도 high인 핵심 기사는
     발송 대상에서 통째로 버려지지 않도록 6번(경남 지역 정치·선거) 섹션에 예외 배치한다.
+    (response_needed가 medium/none인 일반 other 4점 기사는 잡기사 유입 방지를 위해 구제하지 않는다.)
     """
     if category == CRITICAL_OTHER_FALLBACK_CATEGORY and _is_critical_other_article(article):
         return True
