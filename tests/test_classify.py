@@ -170,6 +170,34 @@ def test_분류_프롬프트에_정의당_핵심발언_논평_4점_기준이_있
     assert "정의당 당대표 인터뷰" in messages["messages"][0]["content"]
 
 
+def test_분류_프롬프트에_정의당_연대정당_시도당_지역위_공식논평_선거방침_4점_기준이_있다():
+    """자당·연대정당 시도당·지역위 공식 정책 논평·현안 입장·선거 방침 4점 기준과 단순 행사·홍보 3점 이하 기준을 확인한다."""
+    prompt = PROMPT_PATH.read_text(encoding="utf-8")
+    assert "시·도당 및 지역위원회의 공식 정책 논평" in prompt
+    assert "노동·민생·기후 현안 공식 입장" in prompt
+    assert "선거 방침(출마·미출마·연대 결정 등)" in prompt
+    assert "대구시 노동감독과 신설" in prompt
+    assert "경비노동자 휴게실 전수조사" in prompt
+    assert "지방선거 비례대표 후보 미출마" in prompt
+    assert "노동당·녹색당·진보당(allied_parties)" in prompt
+    assert "단순 행사 참석·안내" in prompt
+    assert "단순 홍보성 보도자료" in prompt
+    assert "3점 이하" in prompt
+
+    messages = build_classify_request(
+        Article(
+            title='정의당 대구시당 "대구시 노동감독과 신설, 노동계 목소리부터 들어야"',
+            url="http://x/daegu",
+            source="구글알리미-정의당",
+            summary="정의당 대구시당이 대구시 노동감독과 신설과 관련해 노동계 의견 수렴을 촉구하는 논평을 냈다.",
+        ),
+        prompt,
+    )
+    assert messages["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert "정의당 대구시당" in messages["messages"][0]["content"]
+    assert "출처: 구글알리미" in messages["messages"][0]["content"]
+
+
 def test_분류_프롬프트에_양산_대량생산_구분_규칙이_있다():
     """'양산'이 대량 생산(量産)을 뜻할 때 경남 양산시로 오분류하지 않도록 명시한다."""
     prompt = PROMPT_PATH.read_text(encoding="utf-8")
