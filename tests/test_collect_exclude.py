@@ -1069,3 +1069,123 @@ def test_embedVideo_경로는_차단하고_유튜브와_SNS_도메인은_차단�
         )
         is None
     )
+
+
+def test_busan_ulsan_solo_politics_excluded_while_wide_area_and_gyeongnam_protected_1223():
+    """12/23 실사례: 경남 전용 구글알리미의 울산·부산 단독 정치·시정 기사는 차단하고 경남·부울경 광역 현안은 보호한다."""
+    rules = load_collect_exclude_rules()
+    news_url = _google_redirect("https://www.kjln.co.kr/news/articleView.html?idxno=13635")
+
+    # 기존 정책 유지: other_region_exclude_keywords에는 단독 '부산'·'울산'을 넣지 않는다
+    other_kws = set(rules.get("other_region_exclude_keywords", []))
+    assert "부산" not in other_kws
+    assert "울산" not in other_kws
+    assert isinstance(rules.get("busan_ulsan_solo_exclude"), dict)
+
+    # 1. 차단 대상: 경남 언급 없는 울산·부산 단독 정치·시정 기사 (구글알리미-경남정치 등)
+    blocked_cases = [
+        (
+            "안효대 전 국회의원 ' 정치 재개 시동, 장동혁 국민의힘 대표와 회동' 이슈 - 전국구직노조신문",
+            "울산 동구에서 재선 국회의원을 지내고 울산광역시 경제부시장을 역임한 안효대 전 의원이 22일 장동혁 국민의힘 대표를 방문해 회동했다.",
+        ),
+        (
+            "박형준 부산시장, 국민의힘 지도부와 시정 현안 회동 - 국제신문",
+            "박형준 부산시장이 부산시청에서 지역 국회의원들과 만나 부산 지역 공천·예산 현안을 논의했다.",
+        ),
+        (
+            "부산시의회, 2027년도 본예산안 본회의 통과 - 부산일보",
+            "부산광역시의회가 내년도 부산시 예산안을 수정 의결했다.",
+        ),
+        (
+            "울산시의회, 행정사무감사서 시정 현안 집중 질의 - 울산매일",
+            "울산광역시의회가 울산시청 주요 사업 추진 실태를 점검했다.",
+        ),
+        (
+            "울산시, '지방노동감독 인건비 국고 지원' 건의 - 경남포스트",
+            "김두겸 울산시장이 중앙정부에 울산시 지방노동감독 인건비 지원을 요청했다.",
+        ),
+    ]
+    for title, summary in blocked_cases:
+        reason = get_collect_exclude_reason(
+            news_url,
+            title,
+            rules,
+            scope="gyeongnam",
+            is_untrusted=True,
+            summary=summary,
+            source="구글알리미-경남정치",
+        )
+        assert reason is not None and "울산·부산 단독" in reason, f"차단되어야 함: {title}"
+
+    # 2. 보호 대상: 경남 동시 언급 기사, 경남은행·부산은행 합병(BNK), 가덕도신공항, 부울경 광역교통, 매체명 꼬리표, 진보정당 동향
+    allowed_cases = [
+        (
+            '경남은행 노조, 독립 이사들에 "부산은행과 합병 반대 결단을" - 뉴시스',
+            "BNK금융지주 이사회가 경남은행·부산은행 합병 검토를 제안한 이후 노조가 반대 서한을 발송했다.",
+        ),
+        (
+            "“울산 자금 유출 우려”…경남은행 통합 반대 확산 - KBS 뉴스",
+            "울산시와 지역 경제계가 경남은행과 부산은행 합병 논의에 반대 목소리를 높이고 있다.",
+        ),
+        (
+            "BNK금융지주, 부산은행 통합 검토에 정치권 반발 - 국제신문",
+            "부산시와 지역 정치권이 BNK금융지주 은행 합병 논의에 입장을 밝혔다.",
+        ),
+        (
+            "부산시, 가덕도신공항 조기 개항 정부 건의 - 부산일보",
+            "부산시청이 가덕도신공항 2029년 조기 개항과 행정 절차 단축을 촉구했다.",
+        ),
+        (
+            "울산시, 부울경 광역교통망 확충 협의 - 연합뉴스",
+            "울산시장과 부산시장이 부울경 광역철도 노선 조기 착공을 논의했다.",
+        ),
+        (
+            '"김해-부산경전철 국비 지원, 이제는 결실 맺어야" - 프레시안',
+            "김해시의회 본회의에서 부산-김해경전철 운영 부담 국비 지원이 촉구됐다.",
+        ),
+        (
+            "박완수 지사, 도내 공공기관 재배치 검토 지시 - 부산경제방송",
+            "박완수 지사가 경남도청 실국장 회의에서 도내 공공기관 재배치를 검토하라고 지시했다.",
+        ),
+        (
+            "정의당 부산시당, 공공의료 확충 예산 증액 촉구 논평 - 오마이뉴스",
+            "정의당 부산시당이 부산시의회에 공공의료 예산 복원을 촉구했다.",
+        ),
+    ]
+    for title, summary in allowed_cases:
+        reason = get_collect_exclude_reason(
+            news_url,
+            title,
+            rules,
+            scope="gyeongnam",
+            is_untrusted=True,
+            summary=summary,
+            source="구글알리미-경남정치",
+        )
+        assert reason is None, f"보호 대상 기사가 오차단됨: {title} ({reason})"
+
+    # 3. 전국 피드(scope='national') 및 신뢰 매체(is_untrusted=False)는 이 필터 대상이 아니다
+    assert (
+        get_collect_exclude_reason(
+            news_url,
+            "안효대 전 국회의원 ' 정치 재개 시동, 장동혁 국민의힘 대표와 회동' 이슈 - 전국구직노조신문",
+            rules,
+            scope="national",
+            is_untrusted=True,
+            summary="울산 동구 재선 의원 출신 안효대 전 울산광역시 경제부시장이 회동했다.",
+            source="구글알리미-정의당",
+        )
+        is None
+    )
+    assert (
+        get_collect_exclude_reason(
+            news_url,
+            "부산시의회, 2027년도 본예산안 본회의 통과",
+            rules,
+            scope="gyeongnam",
+            is_untrusted=False,
+            summary="부산광역시의회가 내년도 예산안을 통과시켰다.",
+            source="KNN",
+        )
+        is None
+    )

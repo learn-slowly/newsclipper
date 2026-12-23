@@ -2362,3 +2362,167 @@ def test_Step5b_본문보완_실패한_100자미만_구글알리미_기사는_�
         trusted_short.url,
     ]
     assert [a.url for a in dropped] == [kbs_58.url]
+
+
+def test_1223_산업용전기요금_및_김해고용노동지청_중복묶기와_오병합방지():
+    """12/22~23 실사례: 표기 변형·섹션 간 산업용 전기요금과 김해고용노동지청 3건을 묶고 별개 사건은 분리한다."""
+    from src.section_builder import _is_same_issue
+
+    # 1. 산업용 전기요금: '부산*경남', '산업용 전기요금' vs '산업전기요금', '인하' vs '↓' 섹션 간 병합
+    elec_knn = Article(
+        title="부산*경남, 산업용 전기요금 1kWh당 최대 16.4원 인하",
+        url="https://knn.co.kr/news/1",
+        source="KNN",
+        summary=(
+            "내년 4월부터 산업용 전기요금이 지역별로 차등 적용돼 부산과 경남은 1킬로와트당 "
+            "요금이 12.4원에서 최대 16.4원 인하됩니다. 고성군과 하동군은 17.4원으로 확대됩니다."
+        ),
+        category="regional_politics",
+        importance=4,
+        scope="both",
+    )
+    elec_kn = Article(
+        title="경남 산업전기요금 16.4원 ↓… 고성·하동은 17.4원까지 확대",
+        url="https://knnews.co.kr/news/2",
+        source="경남신문",
+        summary=(
+            "내년 4월부터 산업용 전기요금이 지역별로 차등 적용돼 경남을 포함한 남부권은 "
+            "1kWh당 최대 16.4원 저렴해지고 고성과 하동군은 17.4원까지 확대된다."
+        ),
+        category="climate",
+        importance=4,
+        scope="gyeongnam",
+    )
+    # 제목만 있는 상태에서도 같은 사건으로 판정된다
+    assert _is_same_issue(
+        Article(title=elec_knn.title, url="https://t/1", source="KNN"),
+        Article(title=elec_kn.title, url="https://t/2", source="경남신문"),
+    ) is True
+    # 서로 다른 섹션(기후 2번 vs 경남 지역 정치 6번)에 배치돼도 1묶음으로 통합된다
+    elec_sections = build_sections(
+        [elec_knn, elec_kn],
+        active_sections=PHASE1_ACTIVE,
+        min_importance=4,
+        max_items=None,
+    )
+    assert sum(len(s.groups) for s in elec_sections) == 1
+    assert len(elec_sections[0].groups[0].all_articles) == 2
+
+    # 2. 김해고용노동지청: '김해고용노동지청' ↔ '고용노동 ... 전담 지청' ↔ '고용노동지청 없는 김해'
+    gimhae_1 = Article(
+        title="김해고용노동지청 신설, 내년엔 성사될까 - 국제신문",
+        url="https://example.com/gh/1",
+        source="구글알리미-경남노동",
+        summary="",
+        category="labor",
+        importance=4,
+        scope="gyeongnam",
+    )
+    gimhae_2 = Article(
+        title="[경남 브리핑 모음(12월22일)] 김해시의회, 김해시 고용노동 행정 수요 절반 넘어…시의회, 전담 지청 ...",
+        url="https://example.com/gh/2",
+        source="구글알리미-경남노동",
+        summary="",
+        category="labor",
+        importance=4,
+        scope="gyeongnam",
+    )
+    gimhae_3 = Article(
+        title="인구 53만인데… 고용노동지청 없는 김해 - 경남신문",
+        url="https://example.com/gh/3",
+        source="구글알리미-경남노동",
+        summary="",
+        category="regional_politics",
+        importance=4,
+        scope="gyeongnam",
+    )
+    assert _is_same_issue(gimhae_1, gimhae_2) is True
+    assert _is_same_issue(gimhae_1, gimhae_3) is True
+    assert _is_same_issue(gimhae_2, gimhae_3) is True
+
+    gimhae_sections = build_sections(
+        [gimhae_1, gimhae_2, gimhae_3],
+        active_sections=PHASE1_ACTIVE,
+        min_importance=4,
+        max_items=None,
+    )
+    assert sum(len(s.groups) for s in gimhae_sections) == 1
+    assert len(gimhae_sections[0].groups[0].all_articles) == 3
+
+    # 3. 오병합 방지: 지역이 다르거나 주제가 다른 기사는 절대 묶지 않는다
+    assert _is_same_issue(
+        gimhae_1,
+        Article(title="양산고용노동지청 신설 촉구 결의안 채택", url="https://example.com/ys/1", source="양산신문"),
+    ) is False
+    assert _is_same_issue(
+        elec_knn,
+        Article(title="경남, 내년 가정용 수도요금 10% 인상 추진", url="https://example.com/w/1", source="경남신문"),
+    ) is False
+    assert _is_same_issue(
+        Article(title="고용노동부 양산지청, 임금체불 사업장 특별감독 실시", url="https://example.com/ys/2", source="양산신문"),
+        Article(title="고용노동부 양산지청, 한파 대비 옥외사업장 안전 점검", url="https://example.com/ys/3", source="양산신문"),
+    ) is False
+
+
+def test_Step5b_본문보완_후_울산단독_정치기사는_제외하고_경남광역현안은_유지한다_1223():
+    """12/23 실사례: 수집 시점에 울산 언급이 가려졌던 구글알리미-경남정치 기사도 Step 5-b 본문 보완 후 제외한다."""
+    from src.section_builder import ArticleGroup, Section, filter_unusable_groups
+
+    ulsan_solo = Article(
+        title="안효대 전 국회의원 ' 정치 재개 시동, 장동혁 국민의힘 대표와 회동' 이슈 - 전국구직노조신문",
+        url="https://www.google.com/url?url=https://www.kjln.co.kr/news/articleView.html?idxno=13635",
+        source="구글알리미-경남정치",
+        summary=(
+            "울산 동구에서 재선 국회의원을 지내고 울산광역시 경제부시장을 역임한 안효대 전 의원이 "
+            "22일 장동혁 국민의힘 대표를 방문해 회동했다. 울산 지역에서는 동구 공천을 확신한다는 말이 나온다."
+        ),
+        category="regional_politics",
+        importance=4,
+        scope="gyeongnam",
+        body_fetched=True,
+    )
+    bnk_merge = Article(
+        title="경남은행 노조, 독립 이사들에 '부산은행과 합병 반대 결단을' - 뉴시스",
+        url="https://www.google.com/url?url=https://www.newsis.com/view/NISX20261222",
+        source="구글알리미-경남정치",
+        summary=(
+            "경남은행 노동조합이 BNK금융지주 이사회의 경남은행·부산은행 합병 검토에 반대하는 "
+            "공식 서한문을 발송하며 지역금융 독립성 보장을 촉구했다."
+        ),
+        category="regional_politics",
+        importance=4,
+        scope="gyeongnam",
+        body_fetched=True,
+    )
+    gwangyeok_airport = Article(
+        title="부산시, 가덕도신공항 조기 개항 정부 건의 - 국제신문",
+        url="https://www.google.com/url?url=https://www.kookje.co.kr/news2011/asp/newsbody.asp?key=1",
+        source="구글알리미-경남정치",
+        summary=(
+            "부산시가 가덕도신공항 2029년 조기 개항과 동남권 관문공항 완성을 위해 "
+            "정부에 행정 절차 단축을 공식 건의했다."
+        ),
+        category="regional_politics",
+        importance=4,
+        scope="both",
+        body_fetched=True,
+    )
+
+    sec = Section(
+        number=6,
+        name="경남 지역 정치·선거",
+        emoji="🗳",
+        articles=[ulsan_solo, bnk_merge, gwangyeok_airport],
+        groups=[
+            ArticleGroup(primary=ulsan_solo),
+            ArticleGroup(primary=bnk_merge),
+            ArticleGroup(primary=gwangyeok_airport),
+        ],
+    )
+    updated, dropped = filter_unusable_groups(
+        [sec],
+        trusted_sources={"경남신문", "경남도민일보"},
+    )
+    assert len(updated) == 1
+    assert [g.primary.url for g in updated[0].groups] == [bnk_merge.url, gwangyeok_airport.url]
+    assert [a.url for a in dropped] == [ulsan_solo.url]

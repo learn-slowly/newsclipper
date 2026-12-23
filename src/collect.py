@@ -779,6 +779,57 @@ def has_strong_gyeongnam_evidence(
     return _find_keyword_in_text(cleaned, strong_gn_kws) is not None
 
 
+def find_other_region_exclude_reason(
+    title: str,
+    summary: str,
+    rules: dict,
+) -> Optional[str]:
+    """경남 전용 비신뢰 수집처 기사에서 타 시도 단독 또는 울산·부산 단독 정치·시정 기사인지 판정한다.
+
+    - 제목 끝 매체명("- 경남포스트", "- 부산일보", "- 울산매일")과 요약의 상단 지역 메뉴 조각은
+      지역명 오판을 막기 위해 걷어낸 뒤 검사한다.
+    - 1) 일반 타 시도(other_region_exclude_keywords): 제목 우선 검사 후 요약 보조 검사, 확실한 경남 근거가 있으면 보호한다.
+    - 2) 울산·부산 단독 정치·시정(busan_ulsan_solo_exclude): 제목+요약 전체에 확실한 경남 근거와
+      부울경 광역 현안 보호 키워드(가덕도신공항·BNK·경남은행·광역교통·진보정당 등)가 전혀 없고,
+      울산·부산 키워드와 정치·시정 키워드가 함께 맞을 때만 제외 사유를 돌려준다.
+    """
+    if not rules:
+        return None
+
+    clean_title = (title or "").strip()
+    summary_no_nav = strip_navigation_region_menu((summary or "").strip())
+    other_region_kws = rules.get("other_region_exclude_keywords") or []
+    gn_region_kws = rules.get("gyeongnam_region_keywords") or DEFAULT_GYEONGNAM_REGION_KEYWORDS
+    title_for_region = _strip_trailing_media_suffix(clean_title)
+    combined_for_region = f"{title_for_region} {summary_no_nav}".strip()
+
+    matched_other_in_title = _find_keyword_in_text(title_for_region, other_region_kws)
+    if matched_other_in_title and not has_strong_gyeongnam_evidence(title_for_region, gn_region_kws):
+        return f"타 시도 기사({matched_other_in_title})"
+
+    if summary_no_nav:
+        matched_other_in_summary = _find_keyword_in_text(summary_no_nav, other_region_kws)
+        if matched_other_in_summary and not has_strong_gyeongnam_evidence(combined_for_region, gn_region_kws):
+            return f"타 시도 기사({matched_other_in_summary})"
+
+    bu_cfg = rules.get("busan_ulsan_solo_exclude") or {}
+    if isinstance(bu_cfg, dict) and combined_for_region:
+        region_kws = bu_cfg.get("region_keywords") or []
+        context_kws = bu_cfg.get("context_keywords") or []
+        protect_kws = bu_cfg.get("protect_keywords") or []
+        if region_kws and context_kws:
+            if not has_strong_gyeongnam_evidence(combined_for_region, gn_region_kws) and not _find_keyword_in_text(
+                combined_for_region, protect_kws
+            ):
+                matched_bu_region = _find_keyword_in_text(combined_for_region, region_kws)
+                if matched_bu_region:
+                    matched_bu_context = _find_keyword_in_text(combined_for_region, context_kws)
+                    if matched_bu_context:
+                        return f"울산·부산 단독 정치·시정 기사({matched_bu_region}+{matched_bu_context})"
+
+    return None
+
+
 def get_collect_exclude_reason(
     url: str,
     title: str,
@@ -796,7 +847,7 @@ def get_collect_exclude_reason(
     구글 리다이렉트 주소면 실제 기사 주소를 꺼낸 뒤
     제외 도메인 → 제외 URL 경로 패턴 → 짧은 제목 →
     (비신뢰 피드 한정) 깨진 제목·채용·모집 공고/게시판 공지·과거 연도 공지/오래된 게시물 →
-    (경남 비신뢰 피드 한정) 양산 대량생산 동음이의어·타 시도 기사 순으로 확인한다.
+    (경남 비신뢰 피드 한정) 양산 대량생산 동음이의어·타 시도/울산·부산 단독 정치·시정 기사 순으로 확인한다.
     정상 기사면 None을 돌려준다.
     """
     if not rules:
@@ -892,22 +943,10 @@ def get_collect_exclude_reason(
                     if matched_mass:
                         return f"양산 대량생산 동음이의어({matched_mass})"
 
-        # 2) 타 시도 기사 차단 (제목 우선 검사 후, 메뉴 조각을 정리한 미리보기 summary까지 보조 검사)
-        #    제목 끝 매체명("- 경남포스트", "- 투데이충남")은 지역명 오판을 막기 위해 걷어내고 검사한다.
-        other_region_kws = rules.get("other_region_exclude_keywords") or []
-        gn_region_kws = rules.get("gyeongnam_region_keywords") or DEFAULT_GYEONGNAM_REGION_KEYWORDS
-        title_for_region = _strip_trailing_media_suffix(clean_title)
-
-        matched_other_in_title = _find_keyword_in_text(title_for_region, other_region_kws)
-        if matched_other_in_title and not has_strong_gyeongnam_evidence(title_for_region, gn_region_kws):
-            return f"타 시도 기사({matched_other_in_title})"
-
-        if summary_no_nav:
-            matched_other_in_summary = _find_keyword_in_text(summary_no_nav, other_region_kws)
-            if matched_other_in_summary:
-                combined_for_region = f"{title_for_region} {summary_no_nav}"
-                if not has_strong_gyeongnam_evidence(combined_for_region, gn_region_kws):
-                    return f"타 시도 기사({matched_other_in_summary})"
+        # 2) 타 시도 단독 및 울산·부산 단독 정치·시정 기사 차단
+        other_region_reason = find_other_region_exclude_reason(clean_title, clean_summary, rules)
+        if other_region_reason:
+            return other_region_reason
 
     return None
 

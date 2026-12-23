@@ -671,3 +671,35 @@ def test_same_batch_deduplicate_similar_prefers_trusted_regional_with_rich_body(
     kept_rev = deduplicate_similar([knnews_full, gnews_stub], trusted_sources={"경남신문"})
     assert len(kept_rev) == 1
     assert kept_rev[0].source == "경남신문"
+
+
+def test_cross_run_duplicate_catches_1223_gimhae_branch_and_industrial_electricity_cases():
+    """12/22~23 실사례: 김해고용노동지청 3건 및 산업용 전기요금 표기 변형 회차 간 재발송을 차단하고 별개 사건은 통과시킨다."""
+    # 1. 김해고용노동지청: 저녁 발송분 대비 다음 아침 발송분 차단 (요약 없는 제목만 비교 포함)
+    sent_gimhae_1 = "김해고용노동지청 신설, 내년엔 성사될까 - 국제신문"
+    sent_gimhae_2 = "[경남 브리핑 모음(12월22일)] 김해시의회, 김해시 고용노동 행정 수요 절반 넘어…시의회, 전담 지청 ..."
+    next_morning_gimhae = "인구 53만인데… 고용노동지청 없는 김해 - 경남신문"
+
+    assert is_duplicate_of_sent_title(next_morning_gimhae, sent_gimhae_1)
+    assert is_duplicate_of_sent_title(next_morning_gimhae, sent_gimhae_2)
+    assert is_duplicate_of_sent_title(sent_gimhae_2, sent_gimhae_1)
+
+    # 2. 산업용 전기요금 표기 변형 ('산업용 전기요금'↔'산업전기요금', '인하'↔'↓', '부산*경남', '16.4원')
+    elec_a = "부산*경남, 산업용 전기요금 1kWh당 최대 16.4원 인하"
+    elec_b = "경남 산업전기요금 16.4원 ↓… 고성·하동은 17.4원까지 확대"
+
+    assert is_duplicate_of_sent_title(elec_b, elec_a)
+    assert is_duplicate_of_sent_title(elec_a, elec_b)
+
+    # 3. 오탐 방지: 다른 시군·별개 현안은 절대 차단하지 않는다
+    distinct_pairs = [
+        ("양산고용노동지청 신설 촉구 건의안 채택", sent_gimhae_1),
+        ("김해시, 2027년 본예산안 2조 5000억 확정", sent_gimhae_1),
+        ("고용노동부 양산지청, 한파 대비 옥외사업장 점검", "고용노동부 양산지청, 임금체불 사업주 구속"),
+        ("경남, 내년 가정용 수도요금 10% 인상 추진", elec_a),
+        ("경남 석탄화력발전소 조기 폐지 노동자 전환 대책 촉구", elec_b),
+    ]
+    for new_title, sent_title in distinct_pairs:
+        assert not is_duplicate_of_sent_title(new_title, sent_title), (
+            f"별개 사건 오탐: {new_title!r} vs {sent_title!r}"
+        )
