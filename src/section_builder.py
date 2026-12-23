@@ -24,9 +24,12 @@ from src.collect import (
     DEFAULT_MAX_ORIGIN_AGE_DAYS,
     Article,
     _is_google_redirect_url,
+    find_other_region_exclude_reason,
     is_google_news_article_url,
     is_stale_origin_article,
     is_video_url,
+    load_collect_exclude_rules,
+    load_feeds,
     strip_navigation_region_menu,
 )
 from src.keyword_boost import DEFAULT_OPINION_TITLE_PATTERNS, is_opinion_title, load_keywords
@@ -52,6 +55,8 @@ TITLE_LONG_COMPOUND_MIN_SIMILARITY = 0.40
 EVENT_TOKEN_MIN_SIMILARITY = 0.15
 EVENT_TOKEN_COMPOUND_MIN_LENGTH = 6
 EVENT_TOKEN_MATCHED_MIN_CHARS = 5
+CROSS_RUN_LOCAL_COMPOUND_MIN_SIMILARITY = 0.25
+REGION_PREFIX_COMPOUND_MIN_REMAINDER = 4
 
 # 본문/요약 앞부분 기반 고유 사실 매칭 상수 (2026-12-10 보강)
 BODY_FACT_MAX_CHARS = 500              # 본문·AI 요약에서 사실 핵심어를 추출할 앞부분 최대 글자 수
@@ -119,7 +124,9 @@ _SHARED_SUFFIX_ABBREV_RE = re.compile(
 _DIGIT_COMMA_RE = re.compile(r"(?<=\d),(?=\d)")
 _KOREAN_UNIT_NUM_RE = re.compile(r"(?:(\d+)천)?(?:(\d+)백)?(?:(\d+)십)?(\d)?(억|만|조)")
 _AMOUNT_WON_SPACE_RE = re.compile(r"(\d+(?:억|만|조))\s+원")
-_TITLE_PUNCT_RE = re.compile(r"['\"‘’“”`·ㆍ….,!?/()\[\]<>~:;–—\-*]+")
+_TITLE_PUNCT_RE = re.compile(
+    r"(?:(?<!\d)\.|(?<=\d)\.(?!\d)|['\"‘’“”`·ㆍ…,!?/()\[\]<>~:;–—\-*])+"
+)
 
 # 사설·칼럼·기고 등 의견 기사 말머리 판별 (스트레이트 보도와 저유사도 오병합 방지)
 _EDITORIAL_PREFIX_RE = re.compile(
@@ -155,6 +162,10 @@ _CANONICAL_PHRASE_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?<![A-Za-z0-9])aav(?![A-Za-z0-9])", re.IGNORECASE), "미래항공기체"),
     (re.compile(r"(?<![A-Za-z0-9])uam(?![A-Za-z0-9])", re.IGNORECASE), "도심항공교통"),
     (re.compile(r"(?<![A-Za-z0-9])smr(?![A-Za-z0-9])", re.IGNORECASE), "소형모듈원자로"),
+    # 2026-12-23 보강: 산업전기요금↔산업용 전기요금, 화살표 기호(↓/↑) 표기 통일
+    (re.compile(r"산업(?:용)?\s*(?:지역\s*)?전기요금(?:제)?"), "산업용전기요금"),
+    (re.compile(r"↓"), " 인하 "),
+    (re.compile(r"↑"), " 인상 "),
 )
 
 # 방송 원고·통신사 바이라인·언론사 저작권 고지 등 본문 정형 잡음 제거 패턴
@@ -181,6 +192,7 @@ _NUM_MYEONG_RE = re.compile(r"(?<!\d)(\d{2,})명")
 _NUM_DAE_RE = re.compile(r"(?<!\d)(\d{2,})대(?![학통])")
 _NUM_COUNT_RE = re.compile(r"(?<!\d)(\d{2,})(?:개소|곳|개|건)")
 _NUM_PERCENT_RE = re.compile(r"(\d+\.\d+)%")
+_NUM_DECIMAL_WON_RE = re.compile(r"(\d+\.\d+)원")
 _NUM_MANTON_RE = re.compile(r"(\d{2,})만\s*(?:t|톤)", re.IGNORECASE)
 
 # 사건 단계 반전(예고/대비 vs 잠정합의/파업유보/타결/수정의결) 충돌 차단 키워드
@@ -311,7 +323,7 @@ _EXTRA_GENERIC_EVENT_WORDS = frozenset({
     "1년", "2년", "3년", "4년", "5년", "10년",
     "제1회", "제2회", "제3회", "제4회",
     "국회", "정부", "도청", "시청", "군청", "경찰", "경찰청", "경남경찰", "경남경찰청",
-    "노동부", "고용노동부",
+    "노동부", "고용노동부", "양산지청", "창원지청", "진주지청", "통영지청",
     "경남도의원", "창원시의원", "양산시의원", "김해시의원", "진주시의원", "거제시의원",
     "의원", "시장", "지사", "대통령", "장관", "대표", "회장", "원장", "청장", "교육감",
     "유감", "깊은", "발생", "방문", "진행", "개최", "선정",
@@ -406,6 +418,37 @@ _LOCAL_CONFLICT_REGIONS: dict[str, tuple[str, ...]] = {
     "경북": ("경북", "경상북"),
     "제주": ("제주",),
 }
+
+_REGION_TOKEN_PREFIXES: tuple[str, ...] = tuple(
+    sorted(_LOCAL_CONFLICT_REGIONS.keys(), key=len, reverse=True)
+)
+
+
+@lru_cache(maxsize=1)
+def _get_untrusted_gyeongnam_sources() -> frozenset[str]:
+    """feeds.yaml에서 경남 전용 비신뢰 피드(scope=gyeongnam, trusted=false) 이름 집합을 1회 로드한다."""
+    try:
+        return frozenset(
+            str(feed["name"])
+            for feed in load_feeds()
+            if feed.get("scope") == "gyeongnam"
+            and feed.get("trusted", True) is False
+            and feed.get("name")
+        )
+    except Exception as e:
+        logger.warning(f"경남 비신뢰 피드 목록 로드 실패(빈 집합 사용): {e}")
+        return frozenset()
+
+
+@lru_cache(maxsize=1)
+def _get_default_collect_exclude_rules() -> dict:
+    """keywords.yaml의 collect_exclude 설정을 1회 읽어 캐시한다."""
+    try:
+        return load_collect_exclude_rules()
+    except Exception as e:
+        logger.warning(f"collect_exclude 설정 로드 실패(빈 규칙 사용): {e}")
+        return {}
+
 
 # 섹션 간 같은 사건 병합 시 섹션 우선순위 (작을수록 우선: 주제·정당 > 일반 지역정치 > 시군)
 _REGIONAL_POLITICS_SECTION_NUMBER = 6
@@ -927,6 +970,24 @@ def is_unreadable_untrusted_google_article(
     return _build_low_content_summary(cleaned_summary, article.title) == LOW_CONTENT_SUMMARY
 
 
+def is_other_region_untrusted_gyeongnam_article(
+    article: Article,
+    *,
+    trusted_sources: set[str] | None = None,
+    exclude_rules: dict | None = None,
+) -> bool:
+    """경남 전용 비신뢰 구글알리미 기사가 원문 보완 후 타 시도 또는 울산·부산 단독 정치·시정 기사로 판별되는지 확인한다."""
+    if trusted_sources is not None and article.source in trusted_sources:
+        return False
+    if article.source not in _get_untrusted_gyeongnam_sources():
+        return False
+    rules = exclude_rules if exclude_rules is not None else _get_default_collect_exclude_rules()
+    return (
+        find_other_region_exclude_reason(article.title or "", article.summary or "", rules)
+        is not None
+    )
+
+
 def filter_unusable_groups(
     sections: list[Section],
     *,
@@ -934,12 +995,14 @@ def filter_unusable_groups(
     max_origin_age_days: int = DEFAULT_MAX_ORIGIN_AGE_DAYS,
     now: datetime | None = None,
     opinion_config: dict | None = None,
+    exclude_rules: dict | None = None,
 ) -> tuple[list[Section], list[Article]]:
-    """Step 5-b 직후 발송 불가 묶음(본문 보완 실패 100자 미만 비신뢰 구글 기사·수년 전 옛날 원문 기사)을 정리한다.
+    """Step 5-b 직후 발송 불가 묶음(본문 보완 실패 100자 미만 비신뢰 구글 기사·수년 전 옛날 원문 기사·
+    원문 확인 결과 타 시도 또는 울산·부산 단독 정치·시정으로 판별된 비신뢰 경남 알리미 기사)을 정리한다.
 
-    1. 대표 기사가 옛날 원문 기사(origin_published_at 기준)이거나 본문 보완이 최종 실패한 100자 미만 비신뢰 구글 기사인 경우,
-       같은 묶음(group.related)에 정상 대체 기사가 있으면 일반 취재 보도를 우선해 대표 기사를 교체한다.
-    2. 대체할 묶음 기사가 없는 단독 기사는 반쪽 요약 발송 대신 제외하고 dropped 목록으로 돌려준다.
+    1. 대표 기사가 발송 불가 조건에 해당하면, 같은 묶음(group.related)에 정상 대체 기사가 있을 때
+       일반 취재 보도를 우선해 대표 기사를 교체한다.
+    2. 대체할 묶음 기사가 없는 단독 기사는 제외하고 dropped 목록으로 돌려준다.
     3. 시군 소식(subsections)과 일반 섹션(groups·articles)을 동기화하고 빈 섹션을 제거한다.
 
     Returns:
@@ -953,7 +1016,13 @@ def filter_unusable_groups(
     def _is_unusable(art: Article) -> bool:
         if is_stale_origin_article(art, max_age_days=max_origin_age_days, now=now):
             return True
-        return is_unreadable_untrusted_google_article(art, trusted_sources=trusted_sources)
+        if is_unreadable_untrusted_google_article(art, trusted_sources=trusted_sources):
+            return True
+        return is_other_region_untrusted_gyeongnam_article(
+            art,
+            trusted_sources=trusted_sources,
+            exclude_rules=exclude_rules,
+        )
 
     def _keep_or_swap_group(group: ArticleGroup) -> bool:
         if not _is_unusable(group.primary):
@@ -1523,9 +1592,13 @@ def _extract_specific_tokens(normalized_title: str) -> set[str]:
 
 
 def extract_event_tokens(canonical_title: str) -> set[str]:
-    """동의어 통일 제목에서 상임위·예산·연도·타시도·정당 조직명·상투어·일반 주제어를 제외한 사건 고유 핵심어를 뽑는다."""
+    """동의어 통일 제목에서 상임위·예산·연도·타시도·정당 조직명·상투어·일반 주제어를 제외한 사건 고유 핵심어를 뽑는다.
+
+    '김해고용노동지청'처럼 시군 지역명이 4자 이상 복합어 앞에 바로 붙은 경우,
+    지역명을 떼어낸 복합어('고용노동지청')도 함께 추출해 띄어 쓴 표기와 매칭되도록 한다.
+    """
     tokens = _extract_specific_tokens(canonical_title)
-    return {
+    filtered = {
         token
         for token in tokens
         if token not in _EXTRA_GENERIC_EVENT_WORDS
@@ -1534,6 +1607,20 @@ def extract_event_tokens(canonical_title: str) -> set[str]:
         and not _PURE_NUMBER_RE.match(token)
         and not _PARTY_CHAPTER_TOKEN_RE.match(token)
     }
+    region_stripped: set[str] = set()
+    for token in filtered:
+        for prefix in _REGION_TOKEN_PREFIXES:
+            if token.startswith(prefix) and len(token) - len(prefix) >= REGION_PREFIX_COMPOUND_MIN_REMAINDER:
+                remainder = token[len(prefix):]
+                if (
+                    remainder not in _GENERIC_TITLE_WORDS
+                    and remainder not in _EXTRA_GENERIC_EVENT_WORDS
+                    and remainder.lower() not in _EXTRA_GENERIC_EVENT_WORDS
+                    and not _PARTY_CHAPTER_TOKEN_RE.match(remainder)
+                ):
+                    region_stripped.add(remainder)
+                break
+    return filtered | region_stripped
 
 
 def match_event_tokens(tokens_a: set[str], tokens_b: set[str]) -> tuple[set[str], set[str]]:
@@ -1627,9 +1714,16 @@ def _matches_by_event_tokens(
 
     # 3. 6자 이상 고유 정책·사건 복합명사 정확 일치
     #    - strict=False(같은 회차 묶기): 기관·법안·시설 접미사를 제외한 고유 복합명사 허용
-    #    - strict=True(48시간 삭제): 임의의 6자 복합어 1개만으로 삭제하지 않고 명시된 단일 현안 복합어만 허용
+    #    - strict=True(48시간 삭제): 명시된 단일 현안 복합어이거나, 같은 시군이 양쪽 제목에
+    #      모두 명시돼 있고 최소 유사도(0.25+)를 만족하는 6자 이상 고유 복합명사만 허용한다.
     if strict:
         if bool(exact_shared & _UNIQUE_CROSS_RUN_COMPOUNDS):
+            return True
+        if (
+            same_local_region
+            and best_sim >= CROSS_RUN_LOCAL_COMPOUND_MIN_SIMILARITY
+            and any(_is_specific_event_compound(token) for token in exact_shared)
+        ):
             return True
     elif any(_is_specific_event_compound(token) for token in exact_shared):
         return True
@@ -1697,8 +1791,10 @@ def find_spacing_matched_compounds(
 ) -> set[str]:
     """띄어쓰기 차이로 갈린 복합어 일치를 찾아 정확 일치 후보로 반환한다.
 
-    한쪽의 4자 이상 고유 핵심어(예: '비상수송대책상황실')가 다른 쪽 인접 두 어절을 붙인
-    문자열('비상수송대책' + '상황실')과 정확히 같으면 일치로 인정한다.
+    1. 한쪽의 4자 이상 고유 핵심어(예: '비상수송대책상황실')가 다른 쪽 인접 두 어절을 붙인
+       문자열('비상수송대책' + '상황실')과 정확히 같으면 일치로 인정한다.
+    2. 한쪽의 6자 이상 고유 정책·사건 복합명사(예: '고용노동지청')가 다른 쪽의 두 고유 핵심어를
+       이어 붙인 문자열('고용노동' + '지청')과 정확히 같으면 비인접 분할 복합어로도 인정한다.
     """
     bigrams_a = _build_joined_bigrams(canon_a)
     bigrams_b = _build_joined_bigrams(canon_b)
@@ -1709,6 +1805,16 @@ def find_spacing_matched_compounds(
     for token in tokens_b:
         if len(token) >= COMPOUND_JOIN_MIN_LENGTH and token in bigrams_a:
             matched.add(token)
+    for src_tokens, dst_tokens in ((tokens_a, tokens_b), (tokens_b, tokens_a)):
+        for token in src_tokens:
+            if not _is_specific_event_compound(token):
+                continue
+            for part_head in dst_tokens:
+                if len(part_head) >= 2 and token.startswith(part_head):
+                    part_tail = token[len(part_head):]
+                    if len(part_tail) >= 2 and part_tail in dst_tokens:
+                        matched.add(token)
+                        break
     return matched
 
 
@@ -1770,6 +1876,8 @@ def _extract_numeric_facts(canonical_text: str) -> set[str]:
         facts.add(f"{int(match.group(1))}건")
     for match in _NUM_PERCENT_RE.finditer(canonical_text):
         facts.add(f"{match.group(1)}%")
+    for match in _NUM_DECIMAL_WON_RE.finditer(canonical_text):
+        facts.add(f"{match.group(1)}원")
     for match in _NUM_MANTON_RE.finditer(canonical_text):
         facts.add(f"{int(match.group(1))}만톤")
     return facts
