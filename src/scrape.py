@@ -153,13 +153,45 @@ _JINA_LIST_MD_LINK_RE = re.compile(
     r"(?<!\!)\[((?:!\[[^\]]*\]\([^)]*\)|[^\[\]])+)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)"
 )
 # 매체별 기사 URL 경로 판별 패턴 (Jina 마크다운 목록 폴백 추출용)
+# _extract_links_from_jina_markdown에서 목록 페이지 URL(page_url) 기준으로
+# 상대경로를 절대 URL로 합친 뒤 이 패턴으로 실제 기사·보도자료 상세 링크만 통과시킨다.
 _JINA_SOURCE_URL_PATTERNS: dict[str, re.Pattern[str]] = {
     "프레시안": re.compile(r"(?:^https?://(?:www\.)?pressian\.com)?/pages/articles/\d+/?$"),
     "민중의소리": re.compile(r"(?:^https?://(?:www\.)?vop\.co\.kr)?/A\d{6,}\.html$"),
     "KNN": re.compile(r"(?:^https?://news\.knn\.co\.kr)?/news/article/\d+/?$"),
     "경남신문": re.compile(r"(?:^https?://(?:www\.)?knnews\.co\.kr)?/news/articleView\.php\?idxno=\d+$"),
     "양산웅상신문": re.compile(r"(?:^https?://m\.ungsangnews\.com/)?view\.php\?idx=\d+"),
+    # 지자체·교육청 보도자료 상세 URL 패턴 (홈페이지 메뉴·푸터·목록·앵커 링크 유입 차단)
+    "창원시청": re.compile(
+        r"^https?://(?:www\.)?changwon\.go\.kr/cwportal/10310/10429/10432\.web\?"
+        r"(?=(?:[^#]*&)?amode=view(?:&|$))"
+        r"(?=(?:[^#]*&)?idx=\d+(?:&|$))"
+        r"[^#]+$"
+    ),
+    # 양산시청 목록은 현재 onclick JS(POST) 방식이라 Jina 마크다운에 상세 href가 노출되지 않는다.
+    # 이 패턴을 등록해 두면 폴백 시 홈페이지 메뉴 유입을 0건으로 차단하고, 직접 view.do 링크가 노출될 때만 통과시킨다.
+    "양산시청": re.compile(
+        r"^https?://(?:www\.)?yangsan\.go\.kr/portal/saeol/news/view\.do\?"
+        r"(?=(?:[^#]*&)?newsEpctNo=\d+(?:&|$))"
+        r"[^#]+$"
+    ),
+    "경남교육청": re.compile(
+        r"^https?://(?:www\.)?gne\.go\.kr/pr/user/bbs/BD_selectBbs\.do\?"
+        r"(?=(?:[^#]*&)?q_bbsSn=1350(?:&|$))"
+        r"(?=(?:[^#]*&)?q_bbsDocNo=\d+(?:&|$))"
+        r"[^#]+$"
+    ),
 }
+
+# 지자체·교육청 Jina 마크다운 링크 제목 정제용 상수·패턴
+GOV_JINA_MIN_TITLE_CHARS = 5
+CHANGWON_JINA_MIN_LEAD_CHARS = 15
+CHANGWON_JINA_NEW_BADGE_RE = re.compile(r"\s*새\s*글(?:\s+|$)")
+CHANGWON_JINA_BOLD_TITLE_RE = re.compile(r"^\*\*(.+?)\*{2,3}\s+(.+)$", re.DOTALL)
+GOV_JINA_TRAILING_META_RE = re.compile(
+    r"\s+\d{4}-\d{2}-\d{2}(?:\s+.*?)?\s+조회수\s*:?\s*\d+\s*$"
+)
+GNE_JINA_DUPLICATE_TITLE_RE = re.compile(r"^(.{8,80}?)\s+\1(?:\s|$)")
 
 # 목록에 날짜가 있는 스크래핑 매체(웅상신문)에서 몇 시간 이내 기사만 남길지.
 # 24시간으로 두면 하루 2회 실행 시 아침 수집분이 저녁에 다시 실릴 수 있어 48시간으로 넉넉히 잡는다.
@@ -894,10 +926,79 @@ def _extract_knnews_jina_title(raw_text: str) -> str:
     return cleaned
 
 
+def _extract_changwon_jina_title(raw_text: str) -> str:
+    """창원시청 Jina 마크다운 카드 링크에서 '새 글' 배지·요약문·날짜/부서/조회수 꼬리표를 제거한다."""
+    without_images = JINA_IMAGE_RE.sub("", raw_text or "").strip()
+    if not without_images:
+        return ""
+
+    # 1. 굵은 제목(**제목** 또는 **제목 *새 글***) 뒤에 요약문이 이어진 마크다운 구조
+    bold_match = CHANGWON_JINA_BOLD_TITLE_RE.match(without_images)
+    if bold_match:
+        head = _clean_single_jina_line(bold_match.group(1))
+        tail = _clean_single_jina_line(bold_match.group(2))
+        head_parts = CHANGWON_JINA_NEW_BADGE_RE.split(head, maxsplit=1)
+        if len(head_parts) == 2 and len(head_parts[0].strip()) >= GOV_JINA_MIN_TITLE_CHARS:
+            head = head_parts[0].strip()
+        if len(head) >= GOV_JINA_MIN_TITLE_CHARS and (
+            len(tail) >= CHANGWON_JINA_MIN_LEAD_CHARS or "조회수" in tail
+        ):
+            return head
+
+    # 2. 줄바꿈으로 제목 줄과 요약·메타 줄이 나뉜 카드 링크
+    lines = [
+        cleaned_line
+        for raw_line in without_images.splitlines()
+        if (cleaned_line := _clean_single_jina_line(raw_line))
+    ]
+    if len(lines) >= 2 and len(lines[0]) >= GOV_JINA_MIN_TITLE_CHARS:
+        first_line = lines[0]
+        parts = CHANGWON_JINA_NEW_BADGE_RE.split(first_line, maxsplit=1)
+        if len(parts) == 2 and len(parts[0].strip()) >= GOV_JINA_MIN_TITLE_CHARS:
+            return parts[0].strip()
+        return GOV_JINA_TRAILING_META_RE.sub("", first_line).strip()
+
+    # 3. 한 줄로 합쳐진 경우: '새 글' 배지 뒤 요약·메타 제거, 배지가 없으면 끝 날짜·부서·조회수 제거
+    cleaned = _clean_single_jina_line(without_images)
+    parts = CHANGWON_JINA_NEW_BADGE_RE.split(cleaned, maxsplit=1)
+    if len(parts) == 2 and len(parts[0].strip()) >= GOV_JINA_MIN_TITLE_CHARS:
+        return parts[0].strip()
+
+    return GOV_JINA_TRAILING_META_RE.sub("", cleaned).strip()
+
+
+def _extract_gne_jina_title(raw_text: str) -> str:
+    """경남교육청 Jina 마크다운 카드 링크에서 본문 요약·날짜/부서/조회수 꼬리표를 제외하고 제목만 남긴다."""
+    without_images = JINA_IMAGE_RE.sub("", raw_text or "").strip()
+    if not without_images:
+        return ""
+
+    # 1. 블록 요소(<p class="tit">, <div class="comn">, <p class="date">)가 줄바꿈으로 나뉜 경우
+    lines = [
+        cleaned_line
+        for raw_line in without_images.splitlines()
+        if (cleaned_line := _clean_single_jina_line(raw_line))
+    ]
+    if len(lines) >= 2 and len(lines[0]) >= GOV_JINA_MIN_TITLE_CHARS:
+        return GOV_JINA_TRAILING_META_RE.sub("", lines[0]).strip()
+
+    cleaned = _clean_single_jina_line(without_images)
+    # 2. 한 줄로 합쳐지며 본문 첫머리(제목 반복)가 이어 붙은 경우
+    dup_match = GNE_JINA_DUPLICATE_TITLE_RE.match(cleaned)
+    if dup_match:
+        return dup_match.group(1).strip()
+
+    return GOV_JINA_TRAILING_META_RE.sub("", cleaned).strip()
+
+
 def _clean_jina_link_title(raw_text: str, source_name: str) -> str:
     """Jina 마크다운 링크 텍스트에서 이미지·강조 기호를 걷어내고 기사 제목만 정리한다."""
     if source_name == "경남신문":
         return _extract_knnews_jina_title(raw_text)
+    if source_name == "창원시청":
+        return _extract_changwon_jina_title(raw_text)
+    if source_name == "경남교육청":
+        return _extract_gne_jina_title(raw_text)
     cleaned = JINA_IMAGE_RE.sub("", raw_text or "")
     cleaned = re.sub(r"^#{1,6}\s+", "", cleaned.strip())
     cleaned = re.sub(r"[*_`]+", "", cleaned)
@@ -914,6 +1015,8 @@ def _extract_links_from_jina_markdown(markdown_text: str, source_config: dict) -
 
     name = source_config["name"]
     base_url = source_config.get("base_url") or source_config.get("url", "")
+    # ?gcode=...·BD_selectBbs.do?... 같은 상대 경로는 목록 페이지 URL을 기준으로 합쳐야 정확하다
+    page_url = source_config.get("url") or base_url
     url_pattern = _JINA_SOURCE_URL_PATTERNS.get(name)
     base_host = (urlparse(base_url).hostname or "").lower()
 
@@ -925,16 +1028,17 @@ def _extract_links_from_jina_markdown(markdown_text: str, source_config: dict) -
     seen_urls: set[str] = set()
 
     for raw_text, raw_href in _JINA_LIST_MD_LINK_RE.findall(content):
-        href = raw_href.strip()
+        href = html.unescape(raw_href.strip())
         if not href or href.startswith(("#", "javascript:", "mailto:")):
             continue
 
+        full_url = href if href.startswith(("http://", "https://")) else urljoin(page_url, href)
+
         if url_pattern is not None:
-            if not url_pattern.search(href):
+            if not url_pattern.search(full_url):
                 continue
         else:
-            full_candidate = urljoin(base_url, href) if not href.startswith("http") else href
-            cand_host = (urlparse(full_candidate).hostname or "").lower()
+            cand_host = (urlparse(full_url).hostname or "").lower()
             if base_host and cand_host != base_host:
                 continue
 
@@ -942,7 +1046,6 @@ def _extract_links_from_jina_markdown(markdown_text: str, source_config: dict) -
         if not title or len(title) < 5:
             continue
 
-        full_url = href if href.startswith(("http://", "https://")) else urljoin(base_url, href)
         if full_url not in seen_urls:
             seen_urls.add(full_url)
             articles.append({"title": title, "url": full_url})

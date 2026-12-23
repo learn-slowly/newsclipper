@@ -602,3 +602,222 @@ def test_창원시청_직접접속_브라우저헤더_보강_및_Jina_401_차단
     assert "ko-kr" in first_headers.get("accept-language", "").lower()
     assert second_headers.get("referer") == "https://www.changwon.go.kr/"
     assert any("Jina 목록 보조 차단됨" in m for m in logs)
+
+
+def test_창원시청_Jina_목록_수집에서_메뉴_차단하고_보도자료_제목만_정리한다():
+    """2026-12-23 실사례: 창원시청 Jina 폴백에서 홈페이지 메뉴·앵커·목록 링크는 0건으로 차단하고,
+    보도자료 상세 링크만 추출하며 '새 글'과 뒤 요약·메타 꼬리표를 깔끔히 제거한다."""
+    from src.scrape import _clean_jina_link_title, _extract_links_from_jina_markdown
+
+    jina_md = """Title: 보도자료 | 창원특례시
+URL Source: https://www.changwon.go.kr/cwportal/10310/10429/10432.web
+
+Markdown Content:
+* [본문 바로가기](https://www.changwon.go.kr/cwportal/10310/10429/10432.web#body)
+* [주 메뉴 바로가기](https://www.changwon.go.kr/cwportal/10310/10429/10432.web#tnb1)
+* [오늘 안보이기](https://www.changwon.go.kr/cwportal/10310/10429/10432.web)
+* [창원시 포털 메인](https://www.changwon.go.kr/cwportal/portal.web)
+* [기업·경제 안내](https://www.changwon.go.kr/cwportal/biz.web)
+* [개인정보처리방침](https://www.changwon.go.kr/cwportal/10783/10908/10909.web)
+* [자치행정국 조직안내](https://www.changwon.go.kr/cwportal/10671/10684/10686.web?deptCd=56706190000)
+* [실국/직속기관/사업소 홈페이지 목록 펼치기](https://www.changwon.go.kr/cwportal/10310/10429/10432.web#familysite1)
+* [다른 게시판 상세](https://www.changwon.go.kr/cwportal/10310/10429/99999.web?gcode=1011&idx=12345&amode=view)
+* [예약 상세 페이지](https://www.changwon.go.kr/booking/100/200/300.web?amode=view&idx=12345)
+* [다음 페이지 이동](?gcode=1011&cpage=2)
+* [창원시, 매월 14일‘기업 동행의 날’ 지정・운영 새 글 창원특례시(시장 강기윤)는 기업과의 상시 소통을 강화하고 기업 현장의 어려움을 선제적으로 발굴하고 해소하기 위해 매월 14일을 ‘기업 동행의 날’로 지정해 운영한다고 밝혔다. ... 2026-12-23 지역경제과 조회수 : 62](https://www.changwon.go.kr/cwportal/10310/10429/10432.web?gcode=1011&idx=889434&amode=view&)
+* [![Image 1](https://www.changwon.go.kr/cwportal/cmsfile/image.do?idx=595106) **창원 마천일반산단, 국토부 노후산단 재생사업 선정 *새 글*** 창원특례시(시장 강기윤)는 국토교통부가 주관한 공모에 최종 선정됐다. 2026-12-23 산업단지계획과 조회수 : 60](?gcode=1011&amp;idx=889427&amp;amode=view&amp;)
+* [![Image 2](https://www.changwon.go.kr/cwportal/cmsfile/image.do?idx=595107) **창원특례시, 시내버스 준공영제 2.0 시대 연다** 창원특례시는 시내버스 준공영제 갱신 협약을 체결했다. 2026-12-10 버스운영과 조회수 : 120](https://www.changwon.go.kr/cwportal/10310/10429/10432.web?amode=view&idx=889428&gcode=1011)
+* [창원시 수돗물정보 홈페이지에서 실시간으로 확인하세요 (현안 브리핑)
+
+창원시민이 동네 수돗물 정보를 시 누리집을 통해 실시간으로 볼 수 있게 된다.
+
+2026-12-23 수도행정과 조회수 : 71](https://www.changwon.go.kr/cwportal/10310/10429/10432.web?idx=889429&amode=view)
+"""
+    config = {
+        "name": "창원시청",
+        "url": "https://www.changwon.go.kr/cwportal/10310/10429/10432.web",
+        "base_url": "https://www.changwon.go.kr",
+    }
+    articles = _extract_links_from_jina_markdown(jina_md, config)
+
+    assert [a["url"] for a in articles] == [
+        "https://www.changwon.go.kr/cwportal/10310/10429/10432.web?gcode=1011&idx=889434&amode=view&",
+        "https://www.changwon.go.kr/cwportal/10310/10429/10432.web?gcode=1011&idx=889427&amode=view&",
+        "https://www.changwon.go.kr/cwportal/10310/10429/10432.web?amode=view&idx=889428&gcode=1011",
+        "https://www.changwon.go.kr/cwportal/10310/10429/10432.web?idx=889429&amode=view",
+    ]
+    assert [a["title"] for a in articles] == [
+        "창원시, 매월 14일‘기업 동행의 날’ 지정・운영",
+        "창원 마천일반산단, 국토부 노후산단 재생사업 선정",
+        "창원특례시, 시내버스 준공영제 2.0 시대 연다",
+        "창원시 수돗물정보 홈페이지에서 실시간으로 확인하세요 (현안 브리핑)",
+    ]
+
+    # 정상 제목에 '새 글로벌' 등 유사 표현이 들어가도 훼손하지 않고, 끝 날짜·부서·조회수는 정리한다
+    assert _clean_jina_link_title("창원시, 새 글로벌 산업 허브 도약 선언", "창원시청") == (
+        "창원시, 새 글로벌 산업 허브 도약 선언"
+    )
+    assert _clean_jina_link_title(
+        "창원시, 내년도 예산안 확정 2026-12-23 예산과 조회수 : 45", "창원시청"
+    ) == "창원시, 내년도 예산안 확정"
+
+
+def test_양산시청_Jina_목록_수집에서_홈페이지_메뉴_차단_및_보도자료만_허용():
+    """양산시청 Jina 폴백에서 현재 onclick 구조의 메뉴 링크는 0건으로 차단하고,
+    실제 보도자료 상세(view.do?newsEpctNo=...) 링크만 허용한다."""
+    from src.scrape import _extract_links_from_jina_markdown
+
+    config = {
+        "name": "양산시청",
+        "url": "https://www.yangsan.go.kr/portal/saeol/news/list.do?mid=0105010000",
+        "base_url": "https://www.yangsan.go.kr",
+    }
+
+    # 1. 실제 양산시청 목록처럼 보도자료가 onclick(href="#")이고 나머지는 메뉴 링크뿐인 경우 → 0건
+    menu_only_md = """Title: 보도자료 | 양산시청
+URL Source: https://www.yangsan.go.kr/portal/saeol/news/list.do?mid=0105010000
+
+Markdown Content:
+* [양산시청 메인페이지](https://www.yangsan.go.kr/portal/main.do)
+* [보도자료 목록 바로가기](https://www.yangsan.go.kr/portal/saeol/news/list.do?mid=0105010000)
+* [오늘의 수질 안내](https://www.yangsan.go.kr/water/waterToday/Firstview.do?mid=0401000000)
+* [개인정보처리방침 안내](https://www.yangsan.go.kr/portal/contents.do?mId=0701000000)
+* [양산시, 2027년부터 출산장려금 지원 확대](#)
+"""
+    assert _extract_links_from_jina_markdown(menu_only_md, config) == []
+
+    # 2. 실제 보도자료 상세 링크(절대·상대·파라미터 순서 변경)가 있으면 그것만 통과하고 메뉴는 제외
+    mixed_md = menu_only_md + """
+* [양산시, 2026년 첨단 스마트도시 사업 추진 계획 발표](https://www.yangsan.go.kr/portal/saeol/news/view.do?newsEpctNo=28923&mid=0105010000)
+* [양산시, 지방재정 집행 우수기관 선정 장관 표창](view.do?mid=0105010000&newsEpctNo=28933)
+* [잘못된 번호 상세 링크](https://www.yangsan.go.kr/portal/saeol/news/view.do?mid=0105010000)
+"""
+    articles = _extract_links_from_jina_markdown(mixed_md, config)
+    assert articles == [
+        {
+            "title": "양산시, 2026년 첨단 스마트도시 사업 추진 계획 발표",
+            "url": "https://www.yangsan.go.kr/portal/saeol/news/view.do?newsEpctNo=28923&mid=0105010000",
+        },
+        {
+            "title": "양산시, 지방재정 집행 우수기관 선정 장관 표창",
+            "url": "https://www.yangsan.go.kr/portal/saeol/news/view.do?mid=0105010000&newsEpctNo=28933",
+        },
+    ]
+
+
+def test_경남교육청_Jina_목록_수집에서_메뉴와_타게시판_차단_및_보도자료_추출():
+    """경남교육청 Jina 폴백에서 홈페이지 메뉴·목록·타 게시판·채용 상세는 제외하고,
+    보도자료(q_bbsSn=1350 + q_bbsDocNo) 링크만 추출하며 본문·날짜 꼬리표를 정리한다."""
+    from src.scrape import _extract_links_from_jina_markdown
+
+    jina_md = """Title: 보도자료 | 경남교육홍보관
+URL Source: https://www.gne.go.kr/pr/user/bbs/BD_selectBbsList.do?q_bbsSn=1350
+
+Markdown Content:
+* [경남교육홍보관 메인](https://www.gne.go.kr/pr/main.do)
+* [보도자료 목록 페이지](https://www.gne.go.kr/pr/user/bbs/BD_selectBbsList.do?q_bbsSn=1350)
+* [카드뉴스 게시판 목록](/pr/user/bbs/BD_selectBbsList.do?q_bbsSn=1509)
+* [타 게시판 상세 게시물](https://www.gne.go.kr/pr/user/bbs/BD_selectBbs.do?q_bbsSn=1509&q_bbsDocNo=202612230001)
+* [채용 공고 상세 페이지](https://www.gne.go.kr/works/user/recruitment/BD_recruitmentDetail.do?regSn=12345)
+* [![이미지](https://www.gne.go.kr/img/a.jpg)
+
+경남교육청, 함께 키운 유보통합의 결실 나눠
+
+경남교육청, 함께 키운 유보통합의 결실 나눠 2026 유보통합 시범사업 성과 공유회 개최
+
+2026-12-23
+
+유보통합추진단
+
+조회수 66](BD_selectBbs.do?q_bbsSn=1350&amp;q_bbsDocNo=20261223160350416)
+* [일흔에도 아흔에도, 배움의 꿈을 꽃피우다 일흔에도 아흔에도, 배움의 꿈을 꽃피우다 경상남도교육청은 성인문해교육 성과를 공유했다. 2026-12-23 창의인재과 조회수 42](https://www.gne.go.kr/pr/user/bbs/BD_selectBbs.do?q_bbsSn=1350&q_bbsDocNo=20261223161810064)
+* [경남교육청, 제48회 경남교육상 시상식 개최 2026-12-23 총무과 조회수 51](https://www.gne.go.kr/pr/user/bbs/BD_selectBbs.do?q_bbsDocNo=20261223144035856&q_bbsSn=1350)
+"""
+    config = {
+        "name": "경남교육청",
+        "url": "https://www.gne.go.kr/pr/user/bbs/BD_selectBbsList.do?q_bbsSn=1350",
+        "base_url": "https://www.gne.go.kr",
+    }
+    articles = _extract_links_from_jina_markdown(jina_md, config)
+
+    assert articles == [
+        {
+            "title": "경남교육청, 함께 키운 유보통합의 결실 나눠",
+            "url": "https://www.gne.go.kr/pr/user/bbs/BD_selectBbs.do?q_bbsSn=1350&q_bbsDocNo=20261223160350416",
+        },
+        {
+            "title": "일흔에도 아흔에도, 배움의 꿈을 꽃피우다",
+            "url": "https://www.gne.go.kr/pr/user/bbs/BD_selectBbs.do?q_bbsSn=1350&q_bbsDocNo=20261223161810064",
+        },
+        {
+            "title": "경남교육청, 제48회 경남교육상 시상식 개최",
+            "url": "https://www.gne.go.kr/pr/user/bbs/BD_selectBbs.do?q_bbsDocNo=20261223144035856&q_bbsSn=1350",
+        },
+    ]
+
+
+def test_지자체_교육청_3곳_정상_직접접속_수집은_기존과_동일하게_유지된다():
+    """Jina 폴백 규칙 추가 이후에도 창원시청·양산시청·경남교육청의 정상 HTML 직접 파싱은 기존과 동일하다."""
+    changwon_html = """
+    <ul><li class="li1"><a href="?gcode=1011&amp;idx=889434&amp;amode=view&amp;">
+        <strong class="t1">창원시, 매월 14일 ‘기업 동행의 날’ 운영<i class="ic1 new"><span>새 글</span></i></strong>
+        <span class="t2">창원특례시는 기업과의 상시 소통을 강화한다.</span>
+        <span class="t3">2026-12-23</span><span class="t3">지역경제과</span>
+    </a></li></ul>
+    """
+    yangsan_html = """
+    <table><tr>
+        <td>24966</td>
+        <td><a href="#" data-action="/portal/saeol/news/view.do" data-keyset="{'newsEpctNo': '28951'}">양산시, 2027년 출산장려금 지원 확대 발표</a></td>
+        <td>복지국 아동보육과</td>
+        <td>2026-12-23</td>
+    </tr></table>
+    """
+    gne_html = """
+    <ul><li><a href="BD_selectBbs.do?q_bbsSn=1350&amp;q_bbsDocNo=20261223161810064">
+        <p class="tit">일흔에도 아흔에도, 배움의 꿈을 꽃피우다</p>
+        <div class="comn">경남교육청이 성인문해교육 성과를 공유했다.</div>
+        <p class="date">2026-12-23</p>
+    </a></li></ul>
+    """
+
+    cw = _extract_links_from_html(
+        changwon_html,
+        {
+            "name": "창원시청",
+            "url": "https://www.changwon.go.kr/cwportal/10310/10429/10432.web",
+            "base_url": "https://www.changwon.go.kr",
+        },
+    )
+    ys = _extract_links_from_html(
+        yangsan_html,
+        {
+            "name": "양산시청",
+            "url": "https://www.yangsan.go.kr/portal/saeol/news/list.do?mid=0105010000",
+            "base_url": "https://www.yangsan.go.kr",
+        },
+    )
+    gne = _extract_links_from_html(
+        gne_html,
+        {
+            "name": "경남교육청",
+            "url": "https://www.gne.go.kr/pr/user/bbs/BD_selectBbsList.do?q_bbsSn=1350",
+            "base_url": "https://www.gne.go.kr",
+        },
+    )
+
+    assert len(cw) == 1
+    assert cw[0]["title"] == "창원시, 매월 14일 ‘기업 동행의 날’ 운영"
+    assert cw[0]["url"] == "https://www.changwon.go.kr/cwportal/10310/10429/10432.web?gcode=1011&idx=889434&amode=view&"
+    assert cw[0]["summary"] == "[지역경제과] 창원특례시는 기업과의 상시 소통을 강화한다."
+
+    assert len(ys) == 1
+    assert ys[0]["title"] == "양산시, 2027년 출산장려금 지원 확대 발표"
+    assert ys[0]["url"] == "https://www.yangsan.go.kr/portal/saeol/news/view.do?newsEpctNo=28951&mid=0105010000"
+    assert ys[0]["summary"] == "[복지국 아동보육과] 양산시, 2027년 출산장려금 지원 확대 발표"
+
+    assert len(gne) == 1
+    assert gne[0]["title"] == "일흔에도 아흔에도, 배움의 꿈을 꽃피우다"
+    assert gne[0]["url"] == "https://www.gne.go.kr/pr/user/bbs/BD_selectBbs.do?q_bbsSn=1350&q_bbsDocNo=20261223161810064"
+    assert gne[0]["summary"] == "경남교육청이 성인문해교육 성과를 공유했다."
+
