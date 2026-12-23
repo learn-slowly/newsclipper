@@ -1412,8 +1412,8 @@ def test_대표기사_본문이_이미_충분하면_교체하지_않는다():
     assert called == []
 
 
-def test_other_분류라도_중요도5점_대응높음_핵심사건은_안전망으로_발송섹션에_포함된다():
-    """12/15 실사례: other 분류 중 importance>=5 & response_needed=='high'만 6번 섹션에 안전망 배치하고 나머지는 엄격히 제외한다."""
+def test_other_분류라도_중요도4점이상_대응높음_핵심사건은_안전망으로_발송섹션에_포함된다():
+    """other 분류 중 importance>=4 & response_needed=='high'만 6번 섹션에 안전망 배치하고, medium/none 및 3점은 제외한다."""
     # 1. 12/14~15 실사례: 대법원 내란 첫 유죄 확정(5점·high·other·national) 2건 → 6번 섹션 1묶음으로 구제
     supreme_1 = Article(
         title="대법원, 이상민 전 장관 내란 혐의 징역 9년 확정…내란 첫 유죄 확정",
@@ -1435,10 +1435,21 @@ def test_other_분류라도_중요도5점_대응높음_핵심사건은_안전망
         scope="national",
         response_needed="high",
     )
-    # 2. 제외 대상: importance=4 & response_needed='high' (4점은 안전망 대상 아님)
-    other_4_high = Article(
+    # 2. 12/22 실사례: importance=4 & response_needed='high' (other·both) → 6번 섹션으로 구제
+    other_4_high_both = Article(
+        title="정혜경 의원·시민사회단체 ‘초광역특구법 제정 중단하라’",
+        url="https://www.idomin.com/news/3",
+        source="경남도민일보",
+        summary="정부가 추진하는 초광역특구 조성사업에 노동·농민·환경·시민사회단체들이 거듭 제동을 걸고 있다. " * 3,
+        category="other",
+        importance=4,
+        scope="both",
+        response_needed="high",
+    )
+    # 2-b. national 범위라도 4점·high 핵심 사건이면 6번 섹션으로 구제
+    other_4_high_national = Article(
         title="헌재, 대법원장 탄핵심판 첫 변론준비기일 회의",
-        url="https://www.hani.co.kr/news/3",
+        url="https://www.hani.co.kr/news/3b",
         source="한겨레",
         summary="헌법재판소가 대법원장 탄핵심판 첫 회의를 열었다. " * 3,
         category="other",
@@ -1446,7 +1457,27 @@ def test_other_분류라도_중요도5점_대응높음_핵심사건은_안전망
         scope="national",
         response_needed="high",
     )
-    # 3. 제외 대상: importance=5 & response_needed='medium' 또는 'none'
+    # 3. 제외 대상: importance=4 또는 5여도 response_needed='medium'/'none'이면 잡기사 유입 방지를 위해 미구제
+    other_4_medium = Article(
+        title="전국 법관대표회의 탄핵소추 유감 입장 발표",
+        url="https://www.pressian.com/pages/articles/4a",
+        source="프레시안",
+        summary="전국 각급 법원 판사들이 회의를 열고 유감을 표명했다. " * 3,
+        category="other",
+        importance=4,
+        scope="national",
+        response_needed="medium",
+    )
+    other_4_none = Article(
+        title="해외 무역 규제 강화와 국내 기업 영향 전망",
+        url="https://www.hani.co.kr/news/4b",
+        source="한겨레",
+        summary="해외 무역 규제가 강화되면서 국내 제조업의 대응이 주목된다. " * 3,
+        category="other",
+        importance=4,
+        scope="both",
+        response_needed="none",
+    )
     other_5_medium = Article(
         title="전국 주요 경제 지표 변동성 확대 분석",
         url="https://www.hani.co.kr/news/4",
@@ -1467,40 +1498,112 @@ def test_other_분류라도_중요도5점_대응높음_핵심사건은_안전망
         scope="national",
         response_needed="none",
     )
-    # 4. 기존 시군 소식 판정 유지: 제목에 시군 키워드가 있는 other 기사는 10번 시군 섹션으로만 배치(6번 중복 금지)
+    # 4. 제외 대상: importance=3 & response_needed='high' (min_importance를 낮춰도 4점 미만은 안전망 미구제)
+    other_3_high = Article(
+        title="지방 소규모 행사 운영 개선 건의",
+        url="https://www.idomin.com/news/5b",
+        source="경남도민일보",
+        summary="지역 단체가 소규모 행사 운영 방식 개선을 건의했다. " * 3,
+        category="other",
+        importance=3,
+        scope="gyeongnam",
+        response_needed="high",
+    )
+    # 5. 기존 시군 소식 판정 유지: 제목에 시군 키워드가 있는 other 기사는 10번 시군 섹션으로만 배치(6번 중복 금지)
     sigun_other = Article(
         title="거제시 시내버스 노선 개편 전면 시행",
         url="https://www.geoje.com/news/6",
         source="거제신문",
         summary="거제시가 시내버스 노선을 전면 개편해 다음 달부터 시행한다. " * 3,
         category="other",
-        importance=5,
+        importance=4,
         scope="gyeongnam",
         response_needed="high",
     )
 
     sections = build_sections(
-        [supreme_1, supreme_2, other_4_high, other_5_medium, other_5_none, sigun_other],
+        [
+            supreme_1,
+            supreme_2,
+            other_4_high_both,
+            other_4_high_national,
+            other_4_medium,
+            other_4_none,
+            other_5_medium,
+            other_5_none,
+            other_3_high,
+            sigun_other,
+        ],
         active_sections=PHASE1_ACTIVE,
-        min_importance=4,
+        min_importance=3,
         max_items=None,
     )
 
     by_num = {s.number: s for s in sections}
     assert set(by_num.keys()) == {6, 10}
-    # 6번 섹션에는 대법원 내란 유죄 확정 2건이 1묶음으로만 들어가야 한다
-    assert len(by_num[6].groups) == 1
-    assert len(by_num[6].articles) == 2
-    assert {a.url for a in by_num[6].articles} == {supreme_1.url, supreme_2.url}
-    # 4점·medium·none other 기사는 어느 섹션에도 들어가지 않는다
+    # 6번 섹션에는 대법원 내란 유죄 확정(1묶음) + 4점·high 2건 = 총 3묶음(4건)이 들어간다
+    assert len(by_num[6].groups) == 3
+    assert {a.url for a in by_num[6].articles} == {
+        supreme_1.url,
+        supreme_2.url,
+        other_4_high_both.url,
+        other_4_high_national.url,
+    }
+    # medium·none other 기사(4점·5점 모두)와 3점·high other 기사는 어느 섹션에도 들어가지 않는다
     all_urls = {a.url for s in sections for a in s.articles}
-    assert other_4_high.url not in all_urls
+    assert other_4_medium.url not in all_urls
+    assert other_4_none.url not in all_urls
     assert other_5_medium.url not in all_urls
     assert other_5_none.url not in all_urls
+    assert other_3_high.url not in all_urls
     # 시군 제목 other 기사는 10번 시군 소식에만 존재한다
     assert [a.url for a in by_num[10].articles] == [sigun_other.url]
     # 기존 10개 섹션 정의 틀은 그대로 유지된다
     assert len(SECTION_DEFS) == 10
+
+
+def test_other_4점_대응높음_구제는_min_importance5와_주제섹션_중복병합을_존중한다():
+    """min_importance=5일 때는 4점·high를 제외하고, 주제 섹션과 같은 사건이면 주제 섹션으로 병합해 중복을 막는다."""
+    rescued_other = Article(
+        title="정혜경 의원·시민사회단체 ‘초광역특구법 제정 중단하라’",
+        url="https://www.idomin.com/news/10",
+        source="경남도민일보",
+        summary="노동·농민·환경·시민사회단체들이 초광역특구법 제정 중단을 촉구했다. " * 3,
+        category="other",
+        importance=4,
+        scope="both",
+        response_needed="high",
+    )
+    topic_labor = Article(
+        title="노동·시민사회단체 “초광역특구법 제정 중단하라”",
+        url="https://www.labortoday.co.kr/news/11",
+        source="매일노동뉴스",
+        summary="노동계와 시민사회단체들이 초광역특구법 제정 중단을 촉구하며 기자회견을 열었다. " * 3,
+        category="labor",
+        importance=4,
+        scope="both",
+        response_needed="high",
+    )
+
+    # 1. min_importance=5(비용 상한 상향 등)에서는 4점 other도 발송 기준 미달로 제외된다
+    high_threshold = build_sections(
+        [rescued_other],
+        active_sections=PHASE1_ACTIVE,
+        min_importance=5,
+        max_items=None,
+    )
+    assert high_threshold == []
+
+    # 2. 같은 사건이 labor(1번)와 other·4점·high(6번 구제)에 함께 있으면 주제 섹션(1번)으로 합쳐진다
+    merged = build_sections(
+        [rescued_other, topic_labor],
+        active_sections=PHASE1_ACTIVE,
+        min_importance=4,
+        max_items=None,
+    )
+    assert [s.number for s in merged] == [1]
+    assert len(merged[0].groups) == 1
+    assert {a.url for a in merged[0].articles} == {rescued_other.url, topic_labor.url}
 
 
 def test_정의당_전용섹션은_비정당_섹션으로_흡수되지_않고_내부_중복만_병합된다():

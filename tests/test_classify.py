@@ -410,6 +410,32 @@ def test_분류_프롬프트에_경남_핵심산업_지역경제_민생_분류_�
     assert "케이조선 매각 난항" in messages["messages"][0]["content"]
 
 
+def test_분류_프롬프트에_의원_시민사회_공동대응_other_방지_기준이_있다():
+    """12/23 개선: 의원·시민사회단체 공동 대응(초광역특구법 등)이 other로 빠지지 않고 주제·정당 섹션으로 분류되는 기준을 확인한다."""
+    prompt = PROMPT_PATH.read_text(encoding="utf-8")
+    assert "정당 의원·시민사회단체" in prompt
+    assert "초광역특구법 제정 중단하라" in prompt
+    assert "other 금지" in prompt
+    assert "기사에 정당명이 없으면 소속을 추측해 정당 카테고리로 분류하지 말고" in prompt
+    assert "allied_parties" in prompt
+    # PR #29 정의당·연대정당 시·도당·지역위 4점 기준도 충돌 없이 유지된다
+    assert "시·도당 및 지역위원회의 공식 정책 논평" in prompt
+    assert "노동당·녹색당·진보당(allied_parties)" in prompt
+
+    messages = build_classify_request(
+        Article(
+            title="정혜경 의원·시민사회단체 ‘초광역특구법 제정 중단하라’ - 경남도민일보",
+            url="http://example.com/special-zone",
+            source="구글알리미-경남노동",
+            summary="정부가 추진하는 초광역특구 조성사업에 노동·농민·환경·시민사회단체들이 거듭 제동을 걸고 있다.",
+        ),
+        prompt,
+    )
+    assert messages["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert "초광역특구법 제정 중단하라" in messages["messages"][0]["content"]
+    assert "출처: 구글알리미" in messages["messages"][0]["content"]
+
+
 def test_분류는_Haiku_5_5로_허용된_값만_받고_캐시_할인을_비용에_반영한다():
     """모델·출력 형식 지정과, 캐시 읽기 토큰의 0.1배 환산을 확인한다."""
     client = _make_client(

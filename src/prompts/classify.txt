@@ -36,6 +36,9 @@ category (택 1):
 7. 경남의 핵심 산업·조선소·지역 경제·도민 민생 사안은 other 대신 regional_politics로 분류하되, 고용·노조·노동자에게 직접 영향을 미치는 사안이면 labor로 분류한다
    예) "케이조선 매각 난항…지역 조선업 위기감 고조" → regional_politics (고용 불안·노조 반발이 핵심이면 labor)
    예) "경남 가구 부채 급증…도민 민생 부담 심화" → regional_politics (other 아님)
+8. 정당 의원·시민사회단체(노동·농민·환경·지역단체 등)가 함께 입법·정책·지역·민생·제도 갈등에 공동 대응하는 기사는 other로 버리지 말고 핵심 쟁점에 맞는 주제 카테고리(regional_politics, labor, climate 등) 또는 정당명이 명시되고 해당 정당 행보가 중심일 때의 정당 카테고리(justice_party, allied_parties)로 분류한다 (단, 규칙 4대로 기사에 정당명이 없으면 소속을 추측해 정당 카테고리로 분류하지 말고 주제 카테고리를 선택한다)
+   예) "정혜경 의원·시민사회단체 ‘초광역특구법 제정 중단하라’" (노동·농민·환경·시민사회가 지역 균형발전·특구 제도에 공동 반발) → 기사에 정당명이 없으면 regional_politics(노동·환경 피해가 핵심이면 labor·climate), 진보당 명의 활동이 중심이면 allied_parties (other 금지)
+   예) "경남 시민사회·노동계, 지역 공공의료·개발 규제 완화 법안 철회 촉구" → 핵심 쟁점에 따라 regional_politics·labor·climate·welfare_care 중 선택 (other 금지)
 
 importance (1-5):
 - 5: 즉시 대응 필요한 사안
