@@ -451,9 +451,27 @@ def _get_default_collect_exclude_rules() -> dict:
 
 
 # 섹션 간 같은 사건 병합 시 섹션 우선순위 (작을수록 우선: 주제·정당 > 일반 지역정치 > 시군)
+_LABOR_SECTION_NUMBER = 1
 _REGIONAL_POLITICS_SECTION_NUMBER = 6
 _REGIONAL_POLITICS_PRIORITY = 50
 _SIGUN_SECTION_PRIORITY = 100
+
+# 노동(1번) 섹션의 노조·노동계 입장·반발 기사가 일반 지역정치·시군 묶음에 흡수되지 않도록
+# 판별하는 노동 주체 키워드 (양쪽 모두 노조·노동계를 다룬 동일 사건은 기존대로 병합 허용)
+_LABOR_UNION_STANCE_ACTORS: tuple[str, ...] = (
+    "노조",
+    "노동조합",
+    "노동계",
+    "민주노총",
+    "한국노총",
+    "총연맹",
+    "공공운수",
+    "공공연대",
+    "금속노조",
+    "전교조",
+    "공무원노조",
+    "노련",
+)
 
 # other 카테고리라도 중요도 4점 이상 + 대응 필요도 high인 핵심 사건이 누락되지 않도록
 # 정치·현안 섹션(6번)으로 구제하는 안전망 기준 (medium/none 일반 other 기사는 미구제)
@@ -1478,18 +1496,30 @@ def _content_quality_tier(article: Article) -> int:
     return 2
 
 
+def _primary_scope_rank(article: Article) -> int:
+    """대표 기사 선정용 지역 범위 순위를 반환한다 (gyeongnam=2 > both=1 > national=0)."""
+    scope = getattr(article, "scope", "national")
+    if scope == "gyeongnam":
+        return 2
+    if scope == "both":
+        return 1
+    return 0
+
+
 def _primary_sort_key(
     article: Article,
     opinion_config: dict | None = None,
-) -> tuple[bool, int, int, int, bool, int]:
+) -> tuple[bool, int, int, int, int, int, bool, int]:
     """같은 사건 묶음에서 대표 기사(primary)를 고르는 우선순위 키
 
-    1. 본문 확보 여부: 최소 본문이 있는 기사 > 본문 없음·미확인·유튜브·미해석 구글뉴스
+    1. 본문 확보 여부: 최소 본문이 있는 기사(tier > 0) > 본문 없음·미확인·유튜브·미해석 구글뉴스(tier == 0)
     2. 일반 취재 보도 우선: 사설·칼럼·기고·포토 등 의견 기사보다 일반 취재 보도를 대표로 우선한다
-    3. 본문 충실도 등급: 일반 매체 충분 본문(2) > 짧은 구글알리미 미리보기(1) > 본문 없음(0)
-    4. 중요도가 높은 기사를 우선한다
-    5. 200자 이상 넉넉한 본문을 우선한다
-    6. 마지막으로 요약문이 더 긴 기사를 우선한다
+    3. 중요도가 높은 기사를 우선한다 (본문 확보 기사 간 5점이 4점보다 우선)
+    4. 경남 관련 여부 우선 (scope=='gyeongnam'(2) > 'both'(1) > 'national'(0))
+    5. 본문 충실도 등급: 일반 매체 충분 본문(2) > 짧은 구글알리미 미리보기(1) > 본문 없음(0)
+    6. 대응 필요도: high(2) > medium(1) > none(0)
+    7. 200자 이상 넉넉한 본문을 우선한다
+    8. 마지막으로 요약문이 더 긴 기사를 우선한다
     """
     tier = _content_quality_tier(article)
     is_regular_news = 0 if _is_opinion_article(article, opinion_config) else 1
@@ -1497,8 +1527,10 @@ def _primary_sort_key(
     return (
         tier > 0,
         is_regular_news,
-        tier,
         article.importance,
+        _primary_scope_rank(article),
+        tier,
+        _response_needed_rank(article),
         summary_len >= RICH_CONTENT_LENGTH,
         summary_len,
     )
@@ -2382,6 +2414,72 @@ def _is_justice_party_section(section_key) -> bool:
     return isinstance(section_key, int) and section_key in JUSTICE_PARTY_SECTION_NUMBERS
 
 
+def _is_regional_politics_or_sigun_section(section_key) -> bool:
+    """섹션 키가 경남 지역 정치(6번) 또는 경남 시군 소식(10번)인지 확인한다."""
+    if isinstance(section_key, tuple):
+        return int(section_key[0]) == SIGUN_SECTION_NUMBER
+    return int(section_key) == _REGIONAL_POLITICS_SECTION_NUMBER
+
+
+def _has_labor_union_actor_title(group: ArticleGroup) -> bool:
+    """묶음 내 기사 제목에 노조·노동계 주체 표현이 명시돼 있는지 확인한다."""
+    return any(
+        any(kw in (article.title or "") for kw in _LABOR_UNION_STANCE_ACTORS)
+        for article in group.all_articles
+    )
+
+
+# 노동(1번) 섹션의 노조·노동계 입장 기사가 일반 지역정치·시군 묶음과 교차 병합을 허용할 최소 직접 일치 기준
+_LABOR_REGIONAL_DIRECT_MERGE_MIN_SIM = 0.65
+_LABOR_REGIONAL_DIRECT_MERGE_MIN_SHARED = 3
+
+
+def _is_direct_labor_regional_overlap(a: Article, b: Article) -> bool:
+    """두 기사가 같은 경남 단일 사안을 직접 다룬 높은 유사도의 중복 보도인지 확인한다."""
+    if getattr(a, "scope", "national") != "gyeongnam" or getattr(b, "scope", "national") != "gyeongnam":
+        return False
+    norm_a = normalize_title_for_comparison(a.title)
+    norm_b = normalize_title_for_comparison(b.title)
+    if not norm_a or not norm_b:
+        return False
+    canon_a = canonicalize_title_for_matching(norm_a)
+    canon_b = canonicalize_title_for_matching(norm_b)
+    if SequenceMatcher(None, canon_a, canon_b).ratio() < _LABOR_REGIONAL_DIRECT_MERGE_MIN_SIM:
+        return False
+    shared = extract_event_tokens(canon_a) & extract_event_tokens(canon_b)
+    return len(shared) >= _LABOR_REGIONAL_DIRECT_MERGE_MIN_SHARED
+
+
+def _should_skip_labor_regional_merge(
+    sec_a,
+    group_a: ArticleGroup,
+    sec_b,
+    group_b: ArticleGroup,
+) -> bool:
+    """노동(1번) 섹션의 노조·노동계 입장 기사가 일반 지역정치(6번)·시군(10번) 묶음에 통째로 흡수되지 않도록 보호한다.
+
+    단, 아래 두 경우는 기존대로 교차 병합을 허용한다:
+    1) 지역정치·시군 묶음 쪽 제목에도 노조·노동계가 함께 명시된 경우 (예: 정치권·노동계 공동 반발)
+    2) 양쪽 모두 경남 범위이면서 제목 유사도(0.65+)와 사건 핵심어(3개+)가 직접 강하게 일치하는 동일 단일 사안
+    """
+    if sec_a == _LABOR_SECTION_NUMBER and _is_regional_politics_or_sigun_section(sec_b):
+        labor_group, regional_group = group_a, group_b
+    elif sec_b == _LABOR_SECTION_NUMBER and _is_regional_politics_or_sigun_section(sec_a):
+        labor_group, regional_group = group_b, group_a
+    else:
+        return False
+
+    if not _has_labor_union_actor_title(labor_group):
+        return False
+    if _has_labor_union_actor_title(regional_group):
+        return False
+    return not any(
+        _is_direct_labor_regional_overlap(a, b)
+        for a in labor_group.all_articles
+        for b in regional_group.all_articles
+    )
+
+
 def _section_priority(section_key) -> int:
     """섹션 간 병합 시 어느 섹션을 우선할지 정하는 순위 값 (작을수록 우선)."""
     if isinstance(section_key, tuple):
@@ -2435,6 +2533,11 @@ def _merge_groups_across_sections(
             # 정의당 전용 섹션(7·8번)의 성명·동향은 비정당 일반 보도 섹션으로 흡수되지 않도록 보호한다.
             # (정의당 섹션 내부 및 7↔8 정의당 섹션 간 중복 묶기는 정상 동작 유지)
             if is_jp_i != _is_justice_party_section(entries[j][0]):
+                continue
+            # 노동(1번) 섹션의 노조·노동계 입장 기사는 일반 지역정치(6번)·시군(10번) 묶음에 흡수되지 않게 분리한다.
+            if _should_skip_labor_regional_merge(
+                entries[i][0], entries[i][1], entries[j][0], entries[j][1]
+            ):
                 continue
             ri, rj = _find(i), _find(j)
             if ri == rj:
@@ -2506,8 +2609,8 @@ def _group_similar(
     """같은 이슈를 다룬 기사를 그룹으로 묶기
 
     제목이 닮은 기사를 같은 묶음으로 합친 뒤,
-    본문 확보 여부 → 일반 취재 보도 우선(사설·칼럼 후순위) → 본문 충실도 → 중요도 →
-    요약문 길이 순으로 대표 기사(primary)를 선정한다.
+    본문 확보 여부 → 일반 취재 보도 우선(사설·칼럼 후순위) → 중요도 → 경남 범위 우선 →
+    본문 충실도 → 대응 필요도 → 요약문 길이 순으로 대표 기사(primary)를 선정한다.
     """
     groups: list[ArticleGroup] = []
 

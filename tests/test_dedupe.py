@@ -703,3 +703,60 @@ def test_cross_run_duplicate_catches_1223_gimhae_branch_and_industrial_electrici
         assert not is_duplicate_of_sent_title(new_title, sent_title), (
             f"별개 사건 오탐: {new_title!r} vs {sent_title!r}"
         )
+
+
+def test_cross_run_duplicate_preserves_major_issue_actor_and_stance_shifts():
+    """68번 개선: 대형 현안에서 주체나 입장이 바뀐 후속 기사는 48시간 중복으로 삭제하지 않고 동일 주체·입장 중복만 차단한다."""
+    sent_mp = "'제2차 공공기관 이전'...민홍철 경남 김해甲 의원 \"허탈\""
+    sent_mp_ai = "민홍철 더불어민주당 의원이 정부의 제2차 공공기관 지방이전 발표에 허탈감을 표하며 재검토를 촉구했다."
+    sent_welcome = "[제2차 공공기관 이전 ‘경남 홀대’ 논란] 경남 외면 논란에도… 민주 도당은 ‘환영’"
+    sent_welcome_ai = "더불어민주당 경남도당이 정부의 제2차 공공기관 지방이전 발표에 환영 입장을 냈다."
+
+    # 1. 주체가 바뀐 후속 기사(민주노총 성명, 민주당 경남도당 입장, 문체부 노조 반발, 박완수 지사 1인 시위)는 통과
+    assert not is_duplicate_of_sent_title(
+        "민주노총 경남도본부, 2차 공공기관 이전 반대 성명",
+        sent_mp,
+        summary="민주노총 경남도본부가 제2차 공공기관 지방이전 계획에 반대 성명을 냈다.",
+        sent_ai_summary=sent_mp_ai,
+    )
+    assert not is_duplicate_of_sent_title(
+        "민주당 경남도당, 공공기관 2차 이전 전면 재검토 촉구",
+        sent_mp,
+        summary="더불어민주당 경남도당이 공공기관 2차 지방이전 계획의 전면 재검토를 촉구했다.",
+        sent_ai_summary=sent_mp_ai,
+    )
+    assert not is_duplicate_of_sent_title(
+        "문체부 산하 공공기관 노조들 “졸속·일방적 이전 전면 재검토하라”",
+        sent_mp,
+    )
+    assert not is_duplicate_of_sent_title(
+        "박완수 지사, 청와대 앞 '공공기관 이전 재검토' 촉구 1인 시위(종합) - 연합뉴스",
+        sent_mp,
+    )
+
+    # 2. 같은 주체라도 입장이 선회(환영 → 재검토·입장 선회)한 후속 기사는 통과
+    assert not is_duplicate_of_sent_title(
+        "민주당 경남도당, 공공기관 2차 이전 ‘환영’서 ‘재검토’로 입장 선회",
+        sent_welcome,
+        summary="더불어민주당 경남도당이 기존 환영 입장에서 선회해 공공기관 2차 지방이전 전면 재검토를 요구했다.",
+        sent_ai_summary=sent_welcome_ai,
+    )
+    assert not is_duplicate_of_sent_title(
+        "더불어민주당 경남도당 “공공기관 2차 이전 전면 재검토해야”",
+        sent_welcome,
+        sent_ai_summary=sent_welcome_ai,
+    )
+
+    # 3. 반대로 같은 주체·같은 입장의 타 매체 중복 보도는 계속 차단한다
+    assert is_duplicate_of_sent_title(
+        "박완수 경남지사, 청와대 앞 공공기관 이전 재검토 촉구 1인 시위",
+        "박완수 지사, 청와대 앞 '공공기관 이전 재검토' 촉구 1인 시위(종합) - 연합뉴스",
+    )
+    assert is_duplicate_of_sent_title(
+        "민주노총 경남본부 “공공기관 2차 이전 전면 재검토하라”",
+        "민주노총 경남도본부, 2차 공공기관 이전 반대 성명",
+    )
+    assert is_duplicate_of_sent_title(
+        "더불어민주당 경남도당, 공공기관 2차 지방이전 전면 재검토 촉구",
+        "민주당 경남도당, 공공기관 2차 이전 전면 재검토 촉구",
+    )

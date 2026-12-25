@@ -6,6 +6,7 @@ URL 해시 기반 DB 중복 체크 + 제목 유사도 기반 중복 제거(동�
 
 from difflib import SequenceMatcher
 from functools import lru_cache
+import re
 from typing import Optional
 
 from loguru import logger
@@ -112,6 +113,87 @@ _STALE_STAGE_STOPWORDS: frozenset[str] = frozenset({
     "예비차량", "예비버스", "앞두고", "초읽기", "기로",
     "수정의결", "원안가결", "극적", "전격", "정상", "정상화", "운행",
 })
+
+# 회차 간 중복 판정에서 대형 현안의 입장 선회·정반대 논조 후속 기사를 보호하기 위한 키워드
+_CROSS_RUN_STANCE_SHIFT_KEYWORDS: tuple[str, ...] = (
+    "입장 선회",
+    "입장선회",
+    "입장 바꿔",
+    "입장바꿔",
+    "입장 철회",
+    "입장철회",
+    "입장 번복",
+    "입장번복",
+    "태세 전환",
+    "태세전환",
+    "전격 선회",
+    "로 선회",
+    "으로 선회",
+)
+_CROSS_RUN_SUPPORT_KEYWORDS: tuple[str, ...] = (
+    "찬성",
+    "환영",
+    "지지",
+    "수용",
+    "동참",
+)
+_CROSS_RUN_OPPOSE_KEYWORDS: tuple[str, ...] = (
+    "반대",
+    "부결",
+    "철회",
+    "규탄",
+    "중단",
+    "폐기",
+    "재검토",
+    "백지화",
+    "결사반대",
+    "반발",
+    "거부",
+    "퇴진",
+)
+
+# 회차 간 중복 판정에서 대형 현안의 주체가 바뀐 후속 기사(예: 민주노총 성명, 민주당 경남도당 입장)를
+# 분류 전 과다 삭제하지 않도록 식별하는 주요 정당·노동·공공 주체 그룹
+_CROSS_RUN_STATEMENT_ACTOR_GROUPS: dict[str, tuple[str, ...]] = {
+    "민주노총": ("민주노총",),
+    "한국노총": ("한국노총",),
+    "노조": (
+        "노조",
+        "노동조합",
+        "노동계",
+        "총연맹",
+        "공공운수",
+        "공공연대",
+        "금속노조",
+        "전교조",
+        "공무원노조",
+        "노련",
+    ),
+    "정의당": ("정의당",),
+    "진보당": ("진보당",),
+    "노동당": ("노동당",),
+    "녹색당": ("녹색당",),
+    "민주당": ("더불어민주당", "민주당", "민주 도당", "민주도당"),
+    "국민의힘": ("국민의힘", "국힘"),
+    "조국혁신당": ("조국혁신당",),
+    "개혁신당": ("개혁신당",),
+}
+_CROSS_RUN_PUBLIC_ACTOR_GROUPS: dict[str, tuple[str, ...]] = {
+    "대통령": ("대통령",),
+    "도지사": ("도지사", "경남지사", "박완수", "박 지사"),
+    "도의회": ("도의회", "도의원"),
+    "시의회": ("시의회", "시의원"),
+}
+_CROSS_RUN_ALL_ACTOR_GROUPS: dict[str, tuple[str, ...]] = {
+    **_CROSS_RUN_STATEMENT_ACTOR_GROUPS,
+    **_CROSS_RUN_PUBLIC_ACTOR_GROUPS,
+}
+# '전통시장'·'노동시장' 오탐을 피하기 위해 지자체명이 붙은 시장 직함만 식별한다
+_MAYOR_ACTOR_RE = re.compile(
+    r"(?:양산|김해|진주|창원|거제|통영|밀양|사천|부산|울산|대구|광주|대전|인천|서울|세종)시장"
+)
+# 도의원·시의원·군의원이 아닌 국회의원 직함 식별 (예: '민홍철 ... 의원', '박대출 의원')
+_NATIONAL_LAWMAKER_RE = re.compile(r"(?<![도군시])의원")
 
 
 def filter_seen(articles: list[Article], storage: Storage) -> list[Article]:
@@ -261,6 +343,68 @@ def _is_stale_pre_event_of_resolved(
     return False
 
 
+def _has_cross_run_stance_shift(new_title: str, sent_title: str) -> bool:
+    """새 기사가 기발송 기사 대비 입장 선회 또는 정반대 논조(환영→재검토·반대 등)인지 판정한다."""
+    new_text = new_title or ""
+    sent_text = sent_title or ""
+    new_has_shift = any(kw in new_text for kw in _CROSS_RUN_STANCE_SHIFT_KEYWORDS)
+    sent_has_shift = any(kw in sent_text for kw in _CROSS_RUN_STANCE_SHIFT_KEYWORDS)
+    if new_has_shift and not sent_has_shift:
+        return True
+
+    new_sup = any(kw in new_text for kw in _CROSS_RUN_SUPPORT_KEYWORDS)
+    new_opp = any(kw in new_text for kw in _CROSS_RUN_OPPOSE_KEYWORDS)
+    sent_sup = any(kw in sent_text for kw in _CROSS_RUN_SUPPORT_KEYWORDS)
+    sent_opp = any(kw in sent_text for kw in _CROSS_RUN_OPPOSE_KEYWORDS)
+    return (
+        (new_sup and not new_opp and sent_opp and not sent_sup)
+        or (sent_sup and not sent_opp and new_opp and not new_sup)
+    )
+
+
+def _extract_cross_run_actors(canonical_text: str) -> set[str]:
+    """정규화 제목에서 대형 현안의 발언·행동 주체(노조·정당·행정·의회 등) 집합을 추출한다."""
+    actors: set[str] = set()
+    for group_name, keywords in _CROSS_RUN_ALL_ACTOR_GROUPS.items():
+        if any(kw in canonical_text for kw in keywords):
+            actors.add(group_name)
+    if _MAYOR_ACTOR_RE.search(canonical_text):
+        actors.add("시장")
+    if (
+        "도의회" not in actors
+        and "시의회" not in actors
+        and _NATIONAL_LAWMAKER_RE.search(canonical_text)
+    ):
+        actors.add("국회의원")
+    return actors
+
+
+def _has_cross_run_actor_shift(canon_new: str, canon_sent: str, best_sim: float) -> bool:
+    """대형 현안에서 기발송 기사와 다른 주체(민주노총·노조·정당·지사·의회 등)가 새 입장·행동을 낸 경우인지 판정한다.
+
+    - 제목 유사도가 0.70 이상이면 같은 기사의 재보도로 보아 보호하지 않는다.
+    - 양쪽 제목 모두 명시된 주체가 있는데 겹치는 주체가 전혀 없으면 다른 주체의 후속 기사로 보호한다.
+    - 기발송 기사에는 없는 정당·노조 주체가 새 기사에 등장하고 유사도가 낮으면(0.62 미만) 통과시킨다.
+    """
+    if best_sim >= CROSS_RUN_SIMILARITY_MEDIUM:
+        return False
+
+    actors_new = _extract_cross_run_actors(canon_new)
+    actors_sent = _extract_cross_run_actors(canon_sent)
+    if not actors_new:
+        return False
+
+    if actors_sent and not (actors_new & actors_sent):
+        return True
+
+    if best_sim < CROSS_RUN_SIMILARITY_MIN:
+        new_stmt_actors = actors_new & set(_CROSS_RUN_STATEMENT_ACTOR_GROUPS)
+        if new_stmt_actors and not (new_stmt_actors & actors_sent):
+            return True
+
+    return False
+
+
 def is_duplicate_of_sent_title(
     title: str,
     sent_title: str,
@@ -309,12 +453,20 @@ def is_duplicate_of_sent_title(
     if _has_stage_conflict(title, sent_title):
         return False
 
+    # 대형 현안에서 환영→재검토·반대 등 입장 선회·정반대 논조 후속 기사는 중복으로 삭제하지 않는다.
+    if _has_cross_run_stance_shift(title, sent_title):
+        return False
+
     sim = _title_similarity(canon_a, canon_b)
     sorted_a = " ".join(sorted(canon_a.split()))
     sorted_b = " ".join(sorted(canon_b.split()))
     sort_sim = _title_similarity(sorted_a, sorted_b)
     compact_sim = _title_similarity(canon_a.replace(" ", ""), canon_b.replace(" ", ""))
     best_sim = max(sim, sort_sim, compact_sim)
+
+    # 대형 현안에서 주체가 바뀐 후속 기사(예: 민주노총 성명, 민주당 경남도당 입장)는 과다 삭제하지 않는다.
+    if _has_cross_run_actor_shift(canon_a, canon_b, best_sim):
+        return False
 
     tokens_a = _extract_event_tokens(canon_a)
     tokens_b = _extract_event_tokens(canon_b)
