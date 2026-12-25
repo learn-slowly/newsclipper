@@ -28,6 +28,7 @@ from src.section_builder import (
     _extract_local_conflict_regions,
     _has_stage_conflict,
     _has_title_topic_bridge,
+    _is_editorial_title,
     _is_no_body_video_article,
     _matches_by_event_tokens,
     _normalize_body_for_fact_matching,
@@ -163,10 +164,12 @@ _CROSS_RUN_OPPOSE_KEYWORDS: tuple[str, ...] = (
 
 # 회차 간 중복 판정에서 대형 현안의 주체가 바뀐 후속 기사(예: 민주노총 성명, 민주당 경남도당 입장)를
 # 분류 전 과다 삭제하지 않도록 식별하는 주요 정당·노동·공공 주체 그룹
+# - '민주노총'·'한국노총'·'노조'·'노동계'처럼 서로 포함될 수 있는 노동 진영 명칭은
+#   같은 주체군('노동계')으로 묶어 동일 사안 재보도가 다른 주체로 오인되지 않게 한다.
 _CROSS_RUN_STATEMENT_ACTOR_GROUPS: dict[str, tuple[str, ...]] = {
-    "민주노총": ("민주노총",),
-    "한국노총": ("한국노총",),
-    "노조": (
+    "노동계": (
+        "민주노총",
+        "한국노총",
         "노조",
         "노동조합",
         "노동계",
@@ -197,6 +200,62 @@ _CROSS_RUN_ALL_ACTOR_GROUPS: dict[str, tuple[str, ...]] = {
     **_CROSS_RUN_STATEMENT_ACTOR_GROUPS,
     **_CROSS_RUN_PUBLIC_ACTOR_GROUPS,
 }
+# 주체 전환 후속 기사로 인정하려면 새 기사 제목에 명시적 입장·반발·행동 표현이 있어야 한다
+# ('참석'·'강조'·'환영' 같은 단일 행사·동일 입장 재보도는 예외 대상에서 제외)
+_ACTOR_FOLLOWUP_ACTION_KEYWORDS: tuple[str, ...] = (
+    "성명",
+    "논평",
+    "기자회견",
+    "1인 시위",
+    "1인시위",
+    "집회",
+    "시위",
+    "결의안",
+    "반대",
+    "반발",
+    "규탄",
+    "철회",
+    "중단",
+    "폐기",
+    "재검토",
+    "백지화",
+    "촉구",
+    "요구",
+    "비판",
+    "유감",
+    "퇴진",
+    "파업",
+    "전면전",
+    "결사반대",
+)
+# 착공식·협약식·사고 등 단일 행사·현장 재보도는 인물이 달라도 주체 전환 예외를 적용하지 않는다
+_SINGLE_EVENT_CEREMONY_RE = re.compile(
+    r"(?:착공|기공|준공|개통|개관|개장|개막|폐막|협약|출범|현판|발대|기념|추모|시무|취임|이취임)식"
+)
+_SINGLE_EVENT_KEYWORDS: tuple[str, ...] = (
+    "보고회",
+    "설명회",
+    "공청회",
+    "간담회",
+    "토론회",
+    "포럼",
+    "세미나",
+    "결의대회",
+    "압수수색",
+    "구속영장",
+    "구속",
+    "선고",
+    "판결",
+    "추락",
+    "붕괴",
+    "화재",
+    "폭발",
+    "매몰",
+    "사망사고",
+    "산재",
+)
+# 저유사도 2단어 겹침(예: 공공기관+이전) 수준의 느슨한 매칭에만 주체 전환 예외를 제한한다
+_ACTOR_SHIFT_MAX_EXACT_SHARED = 2
 # '전통시장'·'노동시장' 오탐을 피하기 위해 지자체명이 붙은 시장 직함만 식별한다
 _MAYOR_ACTOR_RE = re.compile(
     r"(?:양산|김해|진주|창원|거제|통영|밀양|사천|부산|울산|대구|광주|대전|인천|서울|세종)시장"
@@ -395,14 +454,35 @@ def _extract_cross_run_actors(canonical_text: str) -> set[str]:
     return actors
 
 
-def _has_cross_run_actor_shift(canon_new: str, canon_sent: str, best_sim: float) -> bool:
-    """대형 현안에서 기발송 기사와 다른 주체(민주노총·노조·정당·지사·의회 등)가 새 입장·행동을 낸 경우인지 판정한다.
+def _shares_single_concrete_event(canon_new: str, canon_sent: str) -> bool:
+    """두 제목이 착공식·협약식·사고 등 같은 단일 행사·현장 사건을 함께 가리키는지 확인한다."""
+    if _SINGLE_EVENT_CEREMONY_RE.search(canon_new) and _SINGLE_EVENT_CEREMONY_RE.search(canon_sent):
+        return True
+    return any(kw in canon_new and kw in canon_sent for kw in _SINGLE_EVENT_KEYWORDS)
 
-    - 제목 유사도가 0.70 이상이면 같은 기사의 재보도로 보아 보호하지 않는다.
-    - 양쪽 제목 모두 명시된 주체가 있는데 겹치는 주체가 전혀 없으면 다른 주체의 후속 기사로 보호한다.
-    - 기발송 기사에는 없는 정당·노조 주체가 새 기사에 등장하고 유사도가 낮으면(0.62 미만) 통과시킨다.
+
+def _has_cross_run_actor_shift(
+    new_title: str,
+    canon_new: str,
+    canon_sent: str,
+    best_sim: float,
+    exact_shared_count: int,
+) -> bool:
+    """저유사도·소수 핵심어 겹침(Rule 5·6) 단계에서 대형 현안의 주체가 바뀐 입장·반발 후속 기사인지 보수적으로 판정한다.
+
+    중복 재보도 누락을 막기 위한 제한 조건:
+    1. 이미 높은 제목 유사도(0.62+)나 3개 이상 정확 핵심어 일치(Rule 1~4)에 해당하는 사건은 보호하지 않는다.
+    2. 착공식·협약식·사고 등 단일 행사·현장 키워드를 양쪽이 공유하면 인물이 달라도 같은 사건으로 본다.
+    3. 새 기사 제목에 성명·반대·재검토·촉구·1인 시위 등 명시적 입장·행동 표현이 있어야 한다.
+    4. '민주노총'·'한국노총'·'노조'·'노동계'는 같은 노동 진영('노동계')으로 묶어 다른 주체로 보지 않는다.
     """
-    if best_sim >= CROSS_RUN_SIMILARITY_MEDIUM:
+    if best_sim >= CROSS_RUN_SIMILARITY_MIN:
+        return False
+    if exact_shared_count > _ACTOR_SHIFT_MAX_EXACT_SHARED:
+        return False
+    if _shares_single_concrete_event(canon_new, canon_sent):
+        return False
+    if not any(kw in (new_title or "") for kw in _ACTOR_FOLLOWUP_ACTION_KEYWORDS):
         return False
 
     actors_new = _extract_cross_run_actors(canon_new)
@@ -413,10 +493,9 @@ def _has_cross_run_actor_shift(canon_new: str, canon_sent: str, best_sim: float)
     if actors_sent and not (actors_new & actors_sent):
         return True
 
-    if best_sim < CROSS_RUN_SIMILARITY_MIN:
-        new_stmt_actors = actors_new & set(_CROSS_RUN_STATEMENT_ACTOR_GROUPS)
-        if new_stmt_actors and not (new_stmt_actors & actors_sent):
-            return True
+    new_stmt_actors = actors_new & set(_CROSS_RUN_STATEMENT_ACTOR_GROUPS)
+    if new_stmt_actors and not (new_stmt_actors & actors_sent):
+        return True
 
     return False
 
@@ -480,10 +559,6 @@ def is_duplicate_of_sent_title(
     compact_sim = _title_similarity(canon_a.replace(" ", ""), canon_b.replace(" ", ""))
     best_sim = max(sim, sort_sim, compact_sim)
 
-    # 대형 현안에서 주체가 바뀐 후속 기사(예: 민주노총 성명, 민주당 경남도당 입장)는 과다 삭제하지 않는다.
-    if _has_cross_run_actor_shift(canon_a, canon_b, best_sim):
-        return False
-
     tokens_a = _extract_event_tokens(canon_a)
     tokens_b = _extract_event_tokens(canon_b)
     if not tokens_a or not tokens_b:
@@ -529,12 +604,19 @@ def is_duplicate_of_sent_title(
             return True
 
     # 4. 지역 충돌 없음 + 정확 사건 핵심어 3개 이상 & 겹침 비율 50% 이상 & 유사도 0.45+
+    #    (사설·칼럼과 일반 취재·성명 간 저유사도 오삭제를 막기 위해 사설 여부 일치 확인)
     if (
         len(exact_shared) >= CROSS_RUN_MIN_SHARED_STRICT
         and overlap_ratio >= CROSS_RUN_TOKEN_MIN_OVERLAP
         and best_sim >= CROSS_RUN_TOKEN_SIMILARITY_MIN
+        and _is_editorial_title(title) == _is_editorial_title(sent_title)
     ):
         return True
+
+    # 저유사도 2단어 겹침(Rule 5)·본문 사실 겹침(Rule 6)에서만
+    # 대형 현안의 주체가 바뀐 입장·반발 후속 기사(예: 민주노총 성명, 민주당 경남도당 재검토)를 보호한다.
+    if _has_cross_run_actor_shift(title, canon_a, canon_b, best_sim, len(exact_shared)):
+        return False
 
     # 5. 저유사도(0.15+)에서도 지역 충돌·범위 불일치·사설 혼동 없이 고유 사건 핵심어가 충분히 일치할 때
     #    48시간 사전 삭제는 같은 회차 묶기보다 보수적(strict=True)으로 판정해 과다 삭제를 막는다.
