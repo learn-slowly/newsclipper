@@ -760,3 +760,61 @@ def test_cross_run_duplicate_preserves_major_issue_actor_and_stance_shifts():
         "더불어민주당 경남도당, 공공기관 2차 지방이전 전면 재검토 촉구",
         "민주당 경남도당, 공공기관 2차 이전 전면 재검토 촉구",
     )
+
+
+def test_no_body_video_duplicate_of_sent_text_article_is_excluded_while_fresh_video_kept():
+    """70번 개선: 48시간 내 글 기사로 기발송된 사안의 본문 없는 영상 링크만 제외하고 첫 보도 영상·원고 있는 영상은 유지한다."""
+    sent_news1_title = '정의당 "시민 반응 혹독…與, 당장 조희대 탄핵 중단·철회해야" - 뉴스1'
+    sent_news1_ai = (
+        "정의당은 2026년 12월 23일 민주당을 향해 조희대 대법원장 탄핵 추진을 중단하고 철회하라고 촉구했다. "
+        '정의당은 탄핵소추안 의결 2주째를 맞아 "시민 반응이 혹독하다"고 밝혔다.'
+    )
+
+    # 1. 12/25 아침 실사례: 기발송 글 기사와 겹치는 [핫라인] 본문 없는 유튜브 링크 → 제외
+    hotline_dup_video = Article(
+        title='[핫라인] 정의당 "대법원장 탄핵 당장 철회"···與 김용남 "전남대 탄핵 규탄 91%면 끝난 것"',
+        url=_google_redirect("https://www.youtube.com/watch?v=6zgzrYScwys"),
+        source="구글알리미-정의당",
+        summary="정의당이 23일 더불어민주당에 조희대 대법원장 탄핵소추를 철회하라고 요구했다. 진보 성향 정당에서 나온 첫 탄핵 철회 요구했습니다.",
+    )
+    # 2. 같은 주제의 첫 보도 본문 없는 영상(기발송 글 없음) → 유지
+    fresh_video = Article(
+        title="[짧은뉴스] 544억 쏟고 3년에 48억 적자···“함안승마공원 폐지 검토”",
+        url="https://www.youtube.com/shorts/2hpe1bVAzBE",
+        source="KBS경남",
+        summary="",
+    )
+    # 3. 다른 주체(창원지법)의 본문 없는 [핫라인] 영상 → 정의당 성명과 주체가 다르므로 유지
+    other_actor_video = Article(
+        title="[핫라인] 창원지법, '조희대 탄핵'에 집단 반발···\"사법제도 근간 흔드는 것\" - YouTube",
+        url="https://www.youtube.com/watch?v=otherActor99",
+        source="구글알리미-창원",
+        summary="",
+    )
+    # 4. KBS경남처럼 80자 이상 방송 원고가 확보된 영상 기사는 본문 없는 영상 제외 대상이 아님
+    kbs_script_video = Article(
+        title='[핫라인] 정의당 "대법원장 탄핵 당장 철회" 현장 취재',
+        url="https://www.youtube.com/watch?v=kbsScript123",
+        source="KBS경남",
+        summary=(
+            "[앵커] 정의당이 더불어민주당의 조희대 대법원장 탄핵 추진에 대해 중단과 철회를 촉구했습니다. "
+            "시민 여론과 사법개혁 과제를 함께 짚어봅니다. [리포트] 정의당은 국회 브리핑에서 입장을 밝혔습니다."
+        ),
+    )
+
+    kept = deduplicate_similar(
+        [hotline_dup_video, fresh_video, other_actor_video, kbs_script_video],
+        recent_articles=[(sent_news1_title, sent_news1_ai)],
+    )
+    kept_urls = [a.url for a in kept]
+    assert hotline_dup_video.url not in kept_urls
+    assert fresh_video.url in kept_urls
+    assert other_actor_video.url in kept_urls
+    assert kbs_script_video.url in kept_urls
+
+    # 5. 기발송 기록이 본문 있는 글 기사가 아니라 빈 영상 카드('🎬 영상 보도입니다...')뿐이면 중복 제외하지 않는다
+    kept_vs_empty_video = deduplicate_similar(
+        [hotline_dup_video],
+        recent_articles=[(sent_news1_title, "🎬 영상 보도입니다. 원문 링크에서 영상을 확인해 주세요.")],
+    )
+    assert [a.url for a in kept_vs_empty_video] == [hotline_dup_video.url]

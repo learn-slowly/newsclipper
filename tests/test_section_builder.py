@@ -2848,3 +2848,27 @@ def test_경남관련_other_4점이상_대응보통_기사는_6번섹션으로_�
         yun_both_medium.url,
         gn_medium.url,
     }
+
+
+def test_방송_코너_머리말과_전각파이프_꼬리표가_비교용_정규화에서_제거된다():
+    """70번 개선: [핫라인]·【핫라인】·'핫라인 | '·[LIVE] 및 전각 '｜생중계' 꼬리표를 걷어내고 비교한다."""
+    assert (
+        normalize_title_for_comparison(
+            '[핫라인] 정의당 "대법원장 탄핵 당장 철회"···與 김용남 "전남대 탄핵 규탄 91%면 끝난 것"'
+        )
+        == "정의당 대법원장 탄핵 당장 철회 與 김용남 전남대 탄핵 규탄 91%면 끝난 것"
+    )
+    assert (
+        normalize_title_for_comparison("【핫라인】 정의당 대법원장 탄핵 철회 촉구")
+        == "정의당 대법원장 탄핵 철회 촉구"
+    )
+    assert (
+        normalize_title_for_comparison("핫라인 | 정의당 대법원장 탄핵 철회 촉구")
+        == "정의당 대법원장 탄핵 철회 촉구"
+    )
+    assert (
+        normalize_title_for_comparison(
+            "[LIVE] 경남엔 공공기관 6곳뿐…정부 배치 결과에 경남도 유감 입장 발표｜오후 4시 생중계"
+        )
+        == "경남엔 공공기관 6곳뿐 정부 배치 결과에 경남도 유감 입장 발표"
+    )

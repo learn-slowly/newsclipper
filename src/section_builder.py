@@ -98,11 +98,21 @@ RESPONSE_NEEDED_PRIORITY: dict[str, int] = {
 # 비교용 제목 정규화 패턴 (화면 표시용 article.title은 절대 수정하지 않음)
 # 다단 경로·매체 꼬리표(예: " - NEWS > 상세 | MBC경남", " | 뉴스 > 사회 | OO일보") 선제 제거
 _TRAILING_BREADCRUMB_MEDIA_RE = re.compile(
-    r"\s+[-|ㅣ]\s+[^-|ㅣ]*>[^-|ㅣ]*(?:\s+[-|ㅣ]\s+[^-|ㅣ]+)*$"
+    r"\s+[-|ㅣ｜]\s+[^-|ㅣ｜]*>[^-|ㅣ｜]*(?:\s+[-|ㅣ｜]\s+[^-|ㅣ｜]+)*$"
 )
-_TRAILING_MEDIA_RE = re.compile(r"\s+[-|ㅣ]\s+[^-|ㅣ]+$")
-_TRAILING_PIPE_SEGMENT_RE = re.compile(r"\s+[|ㅣ]\s+[^-|ㅣ]{1,20}$")
-_LEADING_BRACKET_TAG_RE = re.compile(r"^(?:\[[^\]]+\]\s*)+")
+_TRAILING_MEDIA_RE = re.compile(r"\s+[-|ㅣ｜]\s+[^-|ㅣ｜]+$")
+_TRAILING_PIPE_SEGMENT_RE = re.compile(r"(?:\s+[|ㅣ]\s+|\s*｜\s*)[^-|ㅣ｜]{1,20}$")
+# 앞쪽 대괄호·겹낫표·꺾쇠 말머리([속보], [핫라인], 【핫라인】, <뉴스데스크>, 〈짧은뉴스〉 등) 제거
+_LEADING_BRACKET_TAG_RE = re.compile(
+    r"^(?:(?:\[[^\]]+\]|【[^】]+】|〈[^〉]+〉|《[^》]+》|<[^>]{1,20}>)\s*)+"
+)
+# 괄호 없이 구분자로 시작하는 방송·코너 머리말(예: "핫라인 | ...", "뉴스데스크｜...") 제거
+_LEADING_BROADCAST_CORNER_RE = re.compile(
+    r"^(?:핫라인|뉴스데스크|뉴스\s*\d+|이슈&현장|짧은뉴스|자막뉴스|풀영상|생중계|LIVE|뉴스특보|뉴스라인|뉴스룸|뉴스와이드|정치부회의)\s*[|ㅣ｜/:·]\s*",
+    re.IGNORECASE,
+)
+# 복합 방송·영상 제목의 절 분리 구분자(예: '[핫라인] A···B', 'A…B', 'A / B')
+_BROADCAST_CLAUSE_SPLIT_RE = re.compile(r"\s*(?:···|\.{3}|…|\s+/\s+|\s+[|ㅣ]\s+|\s*｜\s*)\s*")
 # 언론 제목 한자 약어 비교 전용 변환 규칙 (오치환 없는 대표 약어만 선별, _SHARED_SUFFIX_ABBREV_RE보다 먼저 적용)
 # 예: "부산·경남銀" → "부산·경남은행" → "부산은행 경남은행"
 _MEDIA_HANJA_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -1563,16 +1573,21 @@ def _normalize_korean_units(text: str) -> str:
     return _KOREAN_UNIT_NUM_RE.sub(_replace, text)
 
 
-def normalize_title_for_comparison(title: str) -> str:
-    """같은 사건 비교 전용으로 제목을 정규화한다 (원본 article.title은 변경하지 않음).
-
-    - 끝의 ` - 매체명`, ` | 매체명`, ` ㅣ 매체명` 꼬리표 제거
-    - 앞의 `[속보]`, `[단독]`, `[사설]`, `[노동부 개입했지만]` 등 대괄호 말머리 제거
-    - 숫자 쉼표(`7,866억` → `7866억`), 한글 단위 숫자(`7천8백억` → `7800억`),
-      금액 공백(`7866억 원` → `7866억원`) 정리
-    - 따옴표·가운뎃점·별표(`*`)·말줄임표 등 기호를 공백으로 정리
-    """
+def strip_leading_broadcast_tags(title: str) -> str:
+    """제목 앞의 대괄호·겹낫표·방송 코너 머리말([핫라인], 【핫라인】, '핫라인 | ' 등)을 반복 제거한다."""
     text = (title or "").strip()
+    while text:
+        cleaned = _LEADING_BRACKET_TAG_RE.sub("", text).strip()
+        cleaned = _LEADING_BROADCAST_CORNER_RE.sub("", cleaned).strip()
+        if cleaned == text or not cleaned:
+            break
+        text = cleaned
+    return text
+
+
+def split_broadcast_title_clauses(title: str) -> list[str]:
+    """방송·영상 제목에서 머리말·매체 꼬리표를 걷어낸 뒤 복합 구절('···', '…', ' / ', '｜')을 절 단위로 나눈다."""
+    text = strip_leading_broadcast_tags(title)
     text = _TRAILING_BREADCRUMB_MEDIA_RE.sub("", text).strip()
     text = _TRAILING_MEDIA_RE.sub("", text).strip()
     while _TRAILING_PIPE_SEGMENT_RE.search(text):
@@ -1580,7 +1595,31 @@ def normalize_title_for_comparison(title: str) -> str:
         if not stripped:
             break
         text = stripped
-    text = _LEADING_BRACKET_TAG_RE.sub("", text).strip()
+    text = strip_leading_broadcast_tags(text)
+    if not text:
+        return []
+    clauses = [part.strip() for part in _BROADCAST_CLAUSE_SPLIT_RE.split(text) if len(part.strip()) >= 6]
+    return clauses
+
+
+def normalize_title_for_comparison(title: str) -> str:
+    """같은 사건 비교 전용으로 제목을 정규화한다 (원본 article.title은 변경하지 않음).
+
+    - 앞의 `[속보]`, `[단독]`, `[핫라인]`, `【핫라인】`, `핫라인 | ` 등 말머리·방송 코너 머리말 제거
+    - 끝의 ` - 매체명`, ` | 매체명`, ` ㅣ 매체명`, `｜방송꼬리표` 제거
+    - 숫자 쉼표(`7,866억` → `7866억`), 한글 단위 숫자(`7천8백억` → `7800억`),
+      금액 공백(`7866억 원` → `7866억원`) 정리
+    - 따옴표·가운뎃점·별표(`*`)·말줄임표 등 기호를 공백으로 정리
+    """
+    text = strip_leading_broadcast_tags(title)
+    text = _TRAILING_BREADCRUMB_MEDIA_RE.sub("", text).strip()
+    text = _TRAILING_MEDIA_RE.sub("", text).strip()
+    while _TRAILING_PIPE_SEGMENT_RE.search(text):
+        stripped = _TRAILING_PIPE_SEGMENT_RE.sub("", text).strip()
+        if not stripped:
+            break
+        text = stripped
+    text = strip_leading_broadcast_tags(text)
     for pattern, replacement in _MEDIA_HANJA_RULES:
         text = pattern.sub(replacement, text)
     text = _SHARED_SUFFIX_ABBREV_RE.sub(r"\1\3 \2\3", text)
