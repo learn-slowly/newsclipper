@@ -473,10 +473,13 @@ _LABOR_UNION_STANCE_ACTORS: tuple[str, ...] = (
     "노련",
 )
 
-# other 카테고리라도 중요도 4점 이상 + 대응 필요도 high인 핵심 사건이 누락되지 않도록
-# 정치·현안 섹션(6번)으로 구제하는 안전망 기준 (medium/none 일반 other 기사는 미구제)
+# other 카테고리 구제 안전망 기준 (6번 경남 지역 정치·선거 섹션으로 배치):
+# - 전국 포함: importance >= 4 이고 response_needed == "high"
+# - 경남 관련(scope in {"gyeongnam", "both"}): importance >= 4 이고 response_needed in {"high", "medium"}
+# (response_needed == "none", 3점 이하, 전국(national) medium 기사는 잡기사 유입 방지를 위해 미구제)
 CRITICAL_OTHER_MIN_IMPORTANCE = 4
 CRITICAL_OTHER_REQUIRED_RESPONSE = "high"
+CRITICAL_OTHER_GYEONGNAM_RESPONSES: frozenset[str] = frozenset({"high", "medium"})
 CRITICAL_OTHER_FALLBACK_CATEGORY = "regional_politics"
 
 
@@ -657,12 +660,18 @@ def find_sigun_section_region(
 
 
 def _is_critical_other_article(article: Article) -> bool:
-    """other 분류라도 중요도 4점 이상·대응 필요도 high인 핵심 기사인지 판정한다."""
-    return (
-        article.category == "other"
-        and article.importance >= CRITICAL_OTHER_MIN_IMPORTANCE
-        and getattr(article, "response_needed", "none") == CRITICAL_OTHER_REQUIRED_RESPONSE
-    )
+    """other 분류라도 핵심 사건이 누락되지 않도록 6번 섹션 구제 대상인지 판정한다.
+
+    - importance >= 4 이고 response_needed == 'high'인 기사 (전국·경남·both 모두)
+    - importance >= 4 이고 scope가 gyeongnam 또는 both이며 response_needed가 'medium'인 기사
+    - response_needed == 'none', 3점 이하, 전국(national) medium 기사는 구제하지 않는다.
+    """
+    if article.category != "other" or article.importance < CRITICAL_OTHER_MIN_IMPORTANCE:
+        return False
+    response = getattr(article, "response_needed", "none")
+    if response == CRITICAL_OTHER_REQUIRED_RESPONSE:
+        return True
+    return _is_gyeongnam_scope(article) and response in CRITICAL_OTHER_GYEONGNAM_RESPONSES
 
 
 def _matches_topic_section(
@@ -673,9 +682,10 @@ def _matches_topic_section(
     """기사가 주제 섹션(1~9)에 들어가는지 판정 (카테고리 + 지역 범위)
 
     시군 섹션으로 가는 기사는 build_sections에서 미리 빼고 이 함수를 부른다.
-    category='other'라도 중요도 4점 이상·대응 필요도 high인 핵심 기사는
-    발송 대상에서 통째로 버려지지 않도록 6번(경남 지역 정치·선거) 섹션에 예외 배치한다.
-    (response_needed가 medium/none인 일반 other 4점 기사는 잡기사 유입 방지를 위해 구제하지 않는다.)
+    category='other'라도 중요도 4점 이상 + 대응 필요도 high이거나,
+    경남 관련(gyeongnam/both) + 중요도 4점 이상 + 대응 필요도 medium인 핵심 기사는
+    발송 대상에서 누락되지 않도록 6번(경남 지역 정치·선거) 섹션에 예외 배치한다.
+    (response_needed가 none이거나 3점 이하, 전국 medium 기사는 구제하지 않는다.)
     """
     if category == CRITICAL_OTHER_FALLBACK_CATEGORY and _is_critical_other_article(article):
         return True

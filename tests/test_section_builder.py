@@ -2768,3 +2768,83 @@ def test_섹션간_병합에서_노동섹션_노조반발_기사는_일반_지�
         park_protest.url,
         gn_assembly.url,
     }
+
+
+def test_경남관련_other_4점이상_대응보통_기사는_6번섹션으로_구제하고_전국보통과_없음은_제외한다():
+    """69번 개선: 12/24 저녁 실사례 — 통영 출신 윤이상 재심 무죄(other·4점·both·medium) 등이 6번 섹션으로 구제된다."""
+    yun_both_medium = Article(
+        title="통영 출신 故 윤이상 작곡가 '동백림 사건' 59년 만에 재심서 무죄",
+        url="https://www.knnews.co.kr/news/articleView.php?idxno=1500001",
+        source="경남신문",
+        summary="통영 출신 고 윤이상 작곡가가 동백림 사건 발생 59년 만에 재심에서 무죄를 선고받았다. " * 3,
+        category="other",
+        importance=4,
+        scope="both",
+        response_needed="medium",
+    )
+    gn_medium = Article(
+        title="통영 해양수산 물류 거점 지정…남해안 어업권 갈등 해법 주목",
+        url="https://www.idomin.com/news/articleView.html?idxno=1500002",
+        source="경남도민일보",
+        summary="통영 지역 해양수산 물류 거점 지정과 맞물려 어업권 조정 논의가 본격화되고 있다. " * 3,
+        category="other",
+        importance=4,
+        scope="gyeongnam",
+        response_needed="medium",
+    )
+    # 제외 대상 1: 전국(national) medium
+    nat_medium = Article(
+        title="검찰미래위 “공소취소 기준, 모든 사건에 적용할 수 있게 만들라는 것”",
+        url="https://www.hani.co.kr/arti/society/1500003.html",
+        source="한겨레",
+        summary="검찰미래위원회가 공소취소 기준 적용 범위에 대한 의견을 밝혔다. " * 3,
+        category="other",
+        importance=4,
+        scope="national",
+        response_needed="medium",
+    )
+    # 제외 대상 2: 경남·both라도 response_needed == 'none'
+    gn_none = Article(
+        title="합천 문화축제 방문객 10만 명 돌파",
+        url="https://www.knnews.co.kr/news/articleView.php?idxno=1500004",
+        source="경남신문",
+        summary="합천 지역 문화축제에 방문객 10만 명이 다녀갔다. " * 3,
+        category="other",
+        importance=4,
+        scope="gyeongnam",
+        response_needed="none",
+    )
+    both_none = Article(
+        title="남해안 관광 도로 개통 기념 행사 열려",
+        url="https://www.knnews.co.kr/news/articleView.php?idxno=1500005",
+        source="경남신문",
+        summary="남해안 관광 도로 개통을 기념하는 행사가 열렸다. " * 3,
+        category="other",
+        importance=4,
+        scope="both",
+        response_needed="none",
+    )
+    # 제외 대상 3: 경남·medium이라도 3점 이하
+    gn_3_medium = Article(
+        title="고성군, 소규모 어촌 체험 프로그램 확대 운영",
+        url="https://www.knnews.co.kr/news/articleView.php?idxno=1500006",
+        source="경남신문",
+        summary="고성군이 어촌 체험 프로그램을 확대 운영하기로 했다. " * 3,
+        category="other",
+        importance=3,
+        scope="gyeongnam",
+        response_needed="medium",
+    )
+
+    sections = build_sections(
+        [yun_both_medium, gn_medium, nat_medium, gn_none, both_none, gn_3_medium],
+        active_sections=PHASE1_ACTIVE,
+        min_importance=3,
+        max_items=None,
+    )
+    by_num = {s.number: s for s in sections}
+    assert set(by_num.keys()) == {6}
+    assert {g.primary.url for g in by_num[6].groups} == {
+        yun_both_medium.url,
+        gn_medium.url,
+    }
