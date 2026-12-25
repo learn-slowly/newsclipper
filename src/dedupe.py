@@ -6,6 +6,7 @@ URL 해시 기반 DB 중복 체크 + 제목 유사도 기반 중복 제거(동�
 
 from difflib import SequenceMatcher
 from functools import lru_cache
+import re
 from typing import Optional
 
 from loguru import logger
@@ -17,13 +18,21 @@ from src.collect import (
     load_feeds,
 )
 from src.section_builder import (
+    BODY_FACT_MIN_BODY_CHARS,
+    _BROAD_BODY_WORDS,
     _DATE_OR_NUM_TOKEN_RE,
+    _GENERIC_TITLE_WORDS,
     _STAGE_PRE_EVENT_KEYWORDS,
     _STAGE_RESOLUTION_KEYWORDS,
     _content_quality_tier,
     _extract_local_conflict_regions,
     _has_stage_conflict,
+    _has_title_topic_bridge,
+    _is_editorial_title,
+    _is_no_body_video_article,
     _matches_by_event_tokens,
+    _normalize_body_for_fact_matching,
+    _strip_korean_particle,
     canonicalize_title_for_matching,
     extract_event_tokens,
     find_spacing_matched_compounds,
@@ -32,8 +41,10 @@ from src.section_builder import (
     match_event_tokens,
     matches_by_body_facts,
     normalize_title_for_comparison,
+    split_broadcast_title_clauses,
 )
 from src.storage import Storage
+from src.summarize import LOW_CONTENT_SUMMARY, VIDEO_CONTENT_SUMMARY
 
 
 # 동일 회차 내 제목 유사도 임계값 (0.0 ~ 1.0)
@@ -112,6 +123,152 @@ _STALE_STAGE_STOPWORDS: frozenset[str] = frozenset({
     "예비차량", "예비버스", "앞두고", "초읽기", "기로",
     "수정의결", "원안가결", "극적", "전격", "정상", "정상화", "운행",
 })
+
+# 회차 간 중복 판정에서 대형 현안의 입장 선회·정반대 논조 후속 기사를 보호하기 위한 키워드
+_CROSS_RUN_STANCE_SHIFT_KEYWORDS: tuple[str, ...] = (
+    "입장 선회",
+    "입장선회",
+    "입장 바꿔",
+    "입장바꿔",
+    "입장 철회",
+    "입장철회",
+    "입장 번복",
+    "입장번복",
+    "태세 전환",
+    "태세전환",
+    "전격 선회",
+    "로 선회",
+    "으로 선회",
+)
+_CROSS_RUN_SUPPORT_KEYWORDS: tuple[str, ...] = (
+    "찬성",
+    "환영",
+    "지지",
+    "수용",
+    "동참",
+)
+_CROSS_RUN_OPPOSE_KEYWORDS: tuple[str, ...] = (
+    "반대",
+    "부결",
+    "철회",
+    "규탄",
+    "중단",
+    "폐기",
+    "재검토",
+    "백지화",
+    "결사반대",
+    "반발",
+    "거부",
+    "퇴진",
+)
+
+# 회차 간 중복 판정에서 대형 현안의 주체가 바뀐 후속 기사(예: 민주노총 성명, 민주당 경남도당 입장)를
+# 분류 전 과다 삭제하지 않도록 식별하는 주요 정당·노동·공공 주체 그룹
+# - '민주노총'·'한국노총'·'노조'·'노동계'처럼 서로 포함될 수 있는 노동 진영 명칭은
+#   같은 주체군('노동계')으로 묶어 동일 사안 재보도가 다른 주체로 오인되지 않게 한다.
+_CROSS_RUN_STATEMENT_ACTOR_GROUPS: dict[str, tuple[str, ...]] = {
+    "노동계": (
+        "민주노총",
+        "한국노총",
+        "노조",
+        "노동조합",
+        "노동계",
+        "총연맹",
+        "공공운수",
+        "공공연대",
+        "금속노조",
+        "전교조",
+        "공무원노조",
+        "노련",
+    ),
+    "정의당": ("정의당",),
+    "진보당": ("진보당",),
+    "노동당": ("노동당",),
+    "녹색당": ("녹색당",),
+    "민주당": ("더불어민주당", "민주당", "민주 도당", "민주도당"),
+    "국민의힘": ("국민의힘", "국힘"),
+    "조국혁신당": ("조국혁신당",),
+    "개혁신당": ("개혁신당",),
+}
+_CROSS_RUN_PUBLIC_ACTOR_GROUPS: dict[str, tuple[str, ...]] = {
+    "대통령": ("대통령",),
+    "도지사": ("도지사", "경남지사", "박완수", "박 지사"),
+    "도의회": ("도의회", "도의원"),
+    "시의회": ("시의회", "시의원"),
+}
+_CROSS_RUN_ALL_ACTOR_GROUPS: dict[str, tuple[str, ...]] = {
+    **_CROSS_RUN_STATEMENT_ACTOR_GROUPS,
+    **_CROSS_RUN_PUBLIC_ACTOR_GROUPS,
+}
+# 주체 전환 후속 기사로 인정하려면 새 기사 제목에 명시적 입장·반발·행동 표현이 있어야 한다
+# ('참석'·'강조'·'환영' 같은 단일 행사·동일 입장 재보도는 예외 대상에서 제외)
+_ACTOR_FOLLOWUP_ACTION_KEYWORDS: tuple[str, ...] = (
+    "성명",
+    "논평",
+    "기자회견",
+    "1인 시위",
+    "1인시위",
+    "집회",
+    "시위",
+    "결의안",
+    "반대",
+    "반발",
+    "규탄",
+    "철회",
+    "중단",
+    "폐기",
+    "재검토",
+    "백지화",
+    "촉구",
+    "요구",
+    "비판",
+    "유감",
+    "퇴진",
+    "파업",
+    "전면전",
+    "결사반대",
+)
+# 착공식·협약식·사고 등 단일 행사·현장 재보도는 인물이 달라도 주체 전환 예외를 적용하지 않는다
+_SINGLE_EVENT_CEREMONY_RE = re.compile(
+    r"(?:착공|기공|준공|개통|개관|개장|개막|폐막|협약|출범|현판|발대|기념|추모|시무|취임|이취임)식"
+)
+_SINGLE_EVENT_KEYWORDS: tuple[str, ...] = (
+    "보고회",
+    "설명회",
+    "공청회",
+    "간담회",
+    "토론회",
+    "포럼",
+    "세미나",
+    "결의대회",
+    "압수수색",
+    "구속영장",
+    "구속",
+    "선고",
+    "판결",
+    "추락",
+    "붕괴",
+    "화재",
+    "폭발",
+    "매몰",
+    "사망사고",
+    "산재",
+)
+# 저유사도 2단어 겹침(예: 공공기관+이전) 수준의 느슨한 매칭에만 주체 전환 예외를 제한한다
+_ACTOR_SHIFT_MAX_EXACT_SHARED = 2
+# '전통시장'·'노동시장' 오탐을 피하기 위해 지자체명이 붙은 시장 직함만 식별한다
+_MAYOR_ACTOR_RE = re.compile(
+    r"(?:양산|김해|진주|창원|거제|통영|밀양|사천|부산|울산|대구|광주|대전|인천|서울|세종)시장"
+)
+# 도의원·시의원·군의원이 아닌 국회의원 직함 식별 (예: '민홍철 ... 의원', '박대출 의원')
+_NATIONAL_LAWMAKER_RE = re.compile(r"(?<![도군시])의원")
+
+# 본문 없는 영상 링크와 기발송 글 기사 비교 시 어미 정규화 및 상수
+_VIDEO_VERB_SUFFIX_RE = re.compile(r"(?:해야|하라|하라고|하자|했다|됐다|한다|된다|하며|하고)$")
+_VIDEO_MIN_CLAUSE_TOKENS = 3
+_VIDEO_MIN_COVERAGE_RATIO = 0.60
+_VIDEO_MIN_ANCHOR_LENGTH = 3
+_VIDEO_MIN_TOPIC_MATCHES = 2
 
 
 def filter_seen(articles: list[Article], storage: Storage) -> list[Article]:
@@ -261,6 +418,88 @@ def _is_stale_pre_event_of_resolved(
     return False
 
 
+def _has_cross_run_stance_shift(new_title: str, sent_title: str) -> bool:
+    """새 기사가 기발송 기사 대비 입장 선회 또는 정반대 논조(환영→재검토·반대 등)인지 판정한다."""
+    new_text = new_title or ""
+    sent_text = sent_title or ""
+    new_has_shift = any(kw in new_text for kw in _CROSS_RUN_STANCE_SHIFT_KEYWORDS)
+    sent_has_shift = any(kw in sent_text for kw in _CROSS_RUN_STANCE_SHIFT_KEYWORDS)
+    if new_has_shift and not sent_has_shift:
+        return True
+
+    new_sup = any(kw in new_text for kw in _CROSS_RUN_SUPPORT_KEYWORDS)
+    new_opp = any(kw in new_text for kw in _CROSS_RUN_OPPOSE_KEYWORDS)
+    sent_sup = any(kw in sent_text for kw in _CROSS_RUN_SUPPORT_KEYWORDS)
+    sent_opp = any(kw in sent_text for kw in _CROSS_RUN_OPPOSE_KEYWORDS)
+    return (
+        (new_sup and not new_opp and sent_opp and not sent_sup)
+        or (sent_sup and not sent_opp and new_opp and not new_sup)
+    )
+
+
+def _extract_cross_run_actors(canonical_text: str) -> set[str]:
+    """정규화 제목에서 대형 현안의 발언·행동 주체(노조·정당·행정·의회 등) 집합을 추출한다."""
+    actors: set[str] = set()
+    for group_name, keywords in _CROSS_RUN_ALL_ACTOR_GROUPS.items():
+        if any(kw in canonical_text for kw in keywords):
+            actors.add(group_name)
+    if _MAYOR_ACTOR_RE.search(canonical_text):
+        actors.add("시장")
+    if (
+        "도의회" not in actors
+        and "시의회" not in actors
+        and _NATIONAL_LAWMAKER_RE.search(canonical_text)
+    ):
+        actors.add("국회의원")
+    return actors
+
+
+def _shares_single_concrete_event(canon_new: str, canon_sent: str) -> bool:
+    """두 제목이 착공식·협약식·사고 등 같은 단일 행사·현장 사건을 함께 가리키는지 확인한다."""
+    if _SINGLE_EVENT_CEREMONY_RE.search(canon_new) and _SINGLE_EVENT_CEREMONY_RE.search(canon_sent):
+        return True
+    return any(kw in canon_new and kw in canon_sent for kw in _SINGLE_EVENT_KEYWORDS)
+
+
+def _has_cross_run_actor_shift(
+    new_title: str,
+    canon_new: str,
+    canon_sent: str,
+    best_sim: float,
+    exact_shared_count: int,
+) -> bool:
+    """저유사도·소수 핵심어 겹침(Rule 5·6) 단계에서 대형 현안의 주체가 바뀐 입장·반발 후속 기사인지 보수적으로 판정한다.
+
+    중복 재보도 누락을 막기 위한 제한 조건:
+    1. 이미 높은 제목 유사도(0.62+)나 3개 이상 정확 핵심어 일치(Rule 1~4)에 해당하는 사건은 보호하지 않는다.
+    2. 착공식·협약식·사고 등 단일 행사·현장 키워드를 양쪽이 공유하면 인물이 달라도 같은 사건으로 본다.
+    3. 새 기사 제목에 성명·반대·재검토·촉구·1인 시위 등 명시적 입장·행동 표현이 있어야 한다.
+    4. '민주노총'·'한국노총'·'노조'·'노동계'는 같은 노동 진영('노동계')으로 묶어 다른 주체로 보지 않는다.
+    """
+    if best_sim >= CROSS_RUN_SIMILARITY_MIN:
+        return False
+    if exact_shared_count > _ACTOR_SHIFT_MAX_EXACT_SHARED:
+        return False
+    if _shares_single_concrete_event(canon_new, canon_sent):
+        return False
+    if not any(kw in (new_title or "") for kw in _ACTOR_FOLLOWUP_ACTION_KEYWORDS):
+        return False
+
+    actors_new = _extract_cross_run_actors(canon_new)
+    actors_sent = _extract_cross_run_actors(canon_sent)
+    if not actors_new:
+        return False
+
+    if actors_sent and not (actors_new & actors_sent):
+        return True
+
+    new_stmt_actors = actors_new & set(_CROSS_RUN_STATEMENT_ACTOR_GROUPS)
+    if new_stmt_actors and not (new_stmt_actors & actors_sent):
+        return True
+
+    return False
+
+
 def is_duplicate_of_sent_title(
     title: str,
     sent_title: str,
@@ -307,6 +546,10 @@ def is_duplicate_of_sent_title(
         return True
 
     if _has_stage_conflict(title, sent_title):
+        return False
+
+    # 대형 현안에서 환영→재검토·반대 등 입장 선회·정반대 논조 후속 기사는 중복으로 삭제하지 않는다.
+    if _has_cross_run_stance_shift(title, sent_title):
         return False
 
     sim = _title_similarity(canon_a, canon_b)
@@ -361,12 +604,19 @@ def is_duplicate_of_sent_title(
             return True
 
     # 4. 지역 충돌 없음 + 정확 사건 핵심어 3개 이상 & 겹침 비율 50% 이상 & 유사도 0.45+
+    #    (사설·칼럼과 일반 취재·성명 간 저유사도 오삭제를 막기 위해 사설 여부 일치 확인)
     if (
         len(exact_shared) >= CROSS_RUN_MIN_SHARED_STRICT
         and overlap_ratio >= CROSS_RUN_TOKEN_MIN_OVERLAP
         and best_sim >= CROSS_RUN_TOKEN_SIMILARITY_MIN
+        and _is_editorial_title(title) == _is_editorial_title(sent_title)
     ):
         return True
+
+    # 저유사도 2단어 겹침(Rule 5)·본문 사실 겹침(Rule 6)에서만
+    # 대형 현안의 주체가 바뀐 입장·반발 후속 기사(예: 민주노총 성명, 민주당 경남도당 재검토)를 보호한다.
+    if _has_cross_run_actor_shift(title, canon_a, canon_b, best_sim, len(exact_shared)):
+        return False
 
     # 5. 저유사도(0.15+)에서도 지역 충돌·범위 불일치·사설 혼동 없이 고유 사건 핵심어가 충분히 일치할 때
     #    48시간 사전 삭제는 같은 회차 묶기보다 보수적(strict=True)으로 판정해 과다 삭제를 막는다.
@@ -387,6 +637,151 @@ def is_duplicate_of_sent_title(
     # 6. 본문/AI 요약 앞부분 고유 사실 핵심어·금액 겹침 확인
     if matches_by_body_facts(title, summary, sent_title, sent_ai_summary):
         return True
+
+    return False
+
+
+def _is_sent_text_article_summary(sent_ai_summary: str) -> bool:
+    """기발송 기사의 AI 요약이 본문 없는 영상·미확인 안내 문구가 아닌 실제 글 기사 요약인지 확인한다."""
+    cleaned = (sent_ai_summary or "").strip()
+    if len(cleaned) < BODY_FACT_MIN_BODY_CHARS:
+        return False
+    if cleaned in (VIDEO_CONTENT_SUMMARY, LOW_CONTENT_SUMMARY):
+        return False
+    return not cleaned.startswith("🎬")
+
+
+def _extract_video_match_tokens(canonical_text: str) -> set[str]:
+    """영상 제목·기발송 글 요약 비교용 핵심 토큰을 추출한다 (정당·주체·주제어 보존, 어미·조사 정규화)."""
+    tokens: set[str] = set()
+    for word in canonical_text.split():
+        if len(word) < 2:
+            continue
+        stemmed = _strip_korean_particle(word)
+        if len(stemmed) >= 4:
+            trimmed = _VIDEO_VERB_SUFFIX_RE.sub("", stemmed)
+            if len(trimmed) >= 2:
+                stemmed = trimmed
+        if len(stemmed) < 2 or _DATE_OR_NUM_TOKEN_RE.match(stemmed):
+            continue
+        tokens.add(stemmed)
+    return tokens
+
+
+def is_no_body_video_duplicate_of_sent_text(
+    article: Article,
+    sent_title: str,
+    sent_ai_summary: str = "",
+) -> bool:
+    """본문 없는 영상 링크가 최근 48시간 내 이미 발송된 글 기사와 같은 사안인지 판정한다.
+
+    - 대상은 본문이 없는 영상 링크(_is_no_body_video_article=True)로 한정한다.
+      (KBS경남처럼 80자 이상 방송 원고가 확보된 영상 기사나 일반 글 기사는 제외하지 않는다.)
+    - 비교 대상 기발송 기사도 본문 기반 글 기사(_is_sent_text_article_summary=True)일 때만 동작한다.
+    - [핫라인] 같은 방송·코너 머리말을 제거하고 복합 제목('···'·'…' 등)의 절 단위로도 비교하되,
+      지역 충돌·전개 반전·입장 선회·주체 충돌이 있으면 절대 중복으로 제외하지 않는다.
+    - 처음 나온 소식의 영상 링크가 빠지지 않도록 기발송 글 기사의 제목과 핵심 주제 연결고리가
+      실제로 확인될 때만 중복으로 판정한다.
+    """
+    if not _is_no_body_video_article(article):
+        return False
+    if not _is_sent_text_article_summary(sent_ai_summary):
+        return False
+
+    norm_vid = normalize_title_for_comparison(article.title)
+    norm_sent = normalize_title_for_comparison(sent_title)
+    if not norm_vid or not norm_sent:
+        return False
+
+    if _has_region_conflict(norm_vid, norm_sent):
+        return False
+    if _is_forward_stage_progression(article.title, sent_title):
+        return False
+    if _has_stage_conflict(article.title, sent_title):
+        return False
+    if _has_cross_run_stance_shift(article.title, sent_title):
+        return False
+
+    canon_sent = canonicalize_title_for_matching(norm_sent)
+    canon_sent_body = _normalize_body_for_fact_matching(sent_ai_summary)
+    sent_combined = f"{canon_sent} {canon_sent_body}".strip()
+    sent_title_tokens = _extract_video_match_tokens(canon_sent)
+    sent_all_tokens = _extract_video_match_tokens(sent_combined)
+    sent_actors = _extract_cross_run_actors(canon_sent)
+    sent_regions = _extract_local_conflict_regions(norm_sent)
+    vid_sum_tokens = _extract_video_match_tokens(
+        _normalize_body_for_fact_matching(article.summary or "")
+    )
+
+    # 전체 제목과 복합 방송 제목의 각 절(예: '[핫라인] A···B' → A, B)을 순서대로 검사
+    candidate_segments: list[str] = [article.title]
+    for clause in split_broadcast_title_clauses(article.title):
+        if clause != article.title and clause not in candidate_segments:
+            candidate_segments.append(clause)
+
+    for segment in candidate_segments:
+        seg_norm = normalize_title_for_comparison(segment)
+        if not seg_norm:
+            continue
+        if _has_region_conflict(seg_norm, norm_sent):
+            continue
+
+        seg_canon = canonicalize_title_for_matching(seg_norm)
+        seg_actors = _extract_cross_run_actors(seg_canon)
+        # 절 자체의 명시적 주체가 기발송 기사 주체와 완전히 다르면 별개 사안으로 건너뛴다
+        if seg_actors and sent_actors and not (seg_actors & sent_actors):
+            continue
+
+        if segment != article.title and is_duplicate_of_sent_title(
+            segment,
+            sent_title,
+            summary=article.summary or "",
+            sent_ai_summary=sent_ai_summary,
+        ):
+            return True
+
+        seg_tokens = _extract_video_match_tokens(seg_canon)
+        if len(seg_tokens) < _VIDEO_MIN_CLAUSE_TOKENS:
+            continue
+
+        _, matched_all = match_event_tokens(seg_tokens, sent_all_tokens)
+        _, matched_title = match_event_tokens(seg_tokens, sent_title_tokens)
+        _, combined_matched = match_event_tokens(seg_tokens | vid_sum_tokens, sent_all_tokens)
+
+        topic_matched_all = {
+            t for t in matched_all
+            if t not in _GENERIC_TITLE_WORDS and t not in _BROAD_BODY_WORDS
+        }
+        topic_matched_title = {
+            t for t in matched_title
+            if t not in _GENERIC_TITLE_WORDS and t not in _BROAD_BODY_WORDS
+        }
+        combined_topic = {
+            t for t in combined_matched
+            if t not in _GENERIC_TITLE_WORDS and t not in _BROAD_BODY_WORDS
+        }
+
+        has_specific_anchor = any(len(t) >= _VIDEO_MIN_ANCHOR_LENGTH for t in combined_topic)
+        has_title_bridge = bool(topic_matched_title) or _has_title_topic_bridge(seg_canon, canon_sent)
+        if not (has_specific_anchor and has_title_bridge):
+            continue
+
+        shared_actor = bool(seg_actors & sent_actors)
+        seg_regions = _extract_local_conflict_regions(seg_norm)
+        same_local = bool(seg_regions & sent_regions)
+
+        # 1. 같은 주체(예: 정의당) 또는 같은 시군(예: 함양) + 핵심 주제어 2개 이상 일치
+        if (shared_actor or same_local) and len(combined_topic) >= _VIDEO_MIN_TOPIC_MATCHES:
+            return True
+
+        # 2. 절 핵심 토큰의 60% 이상이 기발송 글 기사에 포함되고 제목·본문 주제어가 2개 이상 일치
+        coverage = len(matched_all) / len(seg_tokens)
+        if (
+            coverage >= _VIDEO_MIN_COVERAGE_RATIO
+            and len(topic_matched_all) >= _VIDEO_MIN_TOPIC_MATCHES
+            and bool(topic_matched_title)
+        ):
+            return True
 
     return False
 
@@ -501,7 +896,7 @@ def deduplicate_similar(
     if sent_entries:
         filtered: list[Article] = []
         for article in articles:
-            if any(
+            matched_duplicate = any(
                 is_duplicate_of_sent_title(
                     article.title,
                     sent_title,
@@ -509,8 +904,24 @@ def deduplicate_similar(
                     sent_ai_summary=sent_summary,
                 )
                 for sent_title, sent_summary in sent_entries
-            ):
+            )
+            if not matched_duplicate:
+                matched_duplicate = any(
+                    is_no_body_video_duplicate_of_sent_text(
+                        article,
+                        sent_title,
+                        sent_ai_summary=sent_summary,
+                    )
+                    for sent_title, sent_summary in sent_entries
+                )
+                if matched_duplicate:
+                    logger.debug(
+                        f"기발송 글 기사와 중복되는 본문 없는 영상 제외: {article.title[:45]}"
+                    )
+            else:
                 logger.debug(f"최근 발송 기사와 유사 중복 제외: {article.title[:45]}")
+
+            if matched_duplicate:
                 continue
             filtered.append(article)
         cross_removed = len(articles) - len(filtered)

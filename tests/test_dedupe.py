@@ -703,3 +703,255 @@ def test_cross_run_duplicate_catches_1223_gimhae_branch_and_industrial_electrici
         assert not is_duplicate_of_sent_title(new_title, sent_title), (
             f"별개 사건 오탐: {new_title!r} vs {sent_title!r}"
         )
+
+
+def test_cross_run_duplicate_preserves_major_issue_actor_and_stance_shifts():
+    """68번 개선: 대형 현안에서 주체나 입장이 바뀐 후속 기사는 48시간 중복으로 삭제하지 않고 동일 주체·입장 중복만 차단한다."""
+    sent_mp = "'제2차 공공기관 이전'...민홍철 경남 김해甲 의원 \"허탈\""
+    sent_mp_ai = "민홍철 더불어민주당 의원이 정부의 제2차 공공기관 지방이전 발표에 허탈감을 표하며 재검토를 촉구했다."
+    sent_welcome = "[제2차 공공기관 이전 ‘경남 홀대’ 논란] 경남 외면 논란에도… 민주 도당은 ‘환영’"
+    sent_welcome_ai = "더불어민주당 경남도당이 정부의 제2차 공공기관 지방이전 발표에 환영 입장을 냈다."
+
+    # 1. 주체가 바뀐 후속 기사(민주노총 성명, 민주당 경남도당 입장, 문체부 노조 반발, 박완수 지사 1인 시위)는 통과
+    assert not is_duplicate_of_sent_title(
+        "민주노총 경남도본부, 2차 공공기관 이전 반대 성명",
+        sent_mp,
+        summary="민주노총 경남도본부가 제2차 공공기관 지방이전 계획에 반대 성명을 냈다.",
+        sent_ai_summary=sent_mp_ai,
+    )
+    assert not is_duplicate_of_sent_title(
+        "민주당 경남도당, 공공기관 2차 이전 전면 재검토 촉구",
+        sent_mp,
+        summary="더불어민주당 경남도당이 공공기관 2차 지방이전 계획의 전면 재검토를 촉구했다.",
+        sent_ai_summary=sent_mp_ai,
+    )
+    assert not is_duplicate_of_sent_title(
+        "문체부 산하 공공기관 노조들 “졸속·일방적 이전 전면 재검토하라”",
+        sent_mp,
+    )
+    assert not is_duplicate_of_sent_title(
+        "박완수 지사, 청와대 앞 '공공기관 이전 재검토' 촉구 1인 시위(종합) - 연합뉴스",
+        sent_mp,
+    )
+
+    # 2. 같은 주체라도 입장이 선회(환영 → 재검토·입장 선회)한 후속 기사는 통과
+    assert not is_duplicate_of_sent_title(
+        "민주당 경남도당, 공공기관 2차 이전 ‘환영’서 ‘재검토’로 입장 선회",
+        sent_welcome,
+        summary="더불어민주당 경남도당이 기존 환영 입장에서 선회해 공공기관 2차 지방이전 전면 재검토를 요구했다.",
+        sent_ai_summary=sent_welcome_ai,
+    )
+    assert not is_duplicate_of_sent_title(
+        "더불어민주당 경남도당 “공공기관 2차 이전 전면 재검토해야”",
+        sent_welcome,
+        sent_ai_summary=sent_welcome_ai,
+    )
+
+    # 3. 반대로 같은 주체·같은 입장의 타 매체 중복 보도는 계속 차단한다
+    assert is_duplicate_of_sent_title(
+        "박완수 경남지사, 청와대 앞 공공기관 이전 재검토 촉구 1인 시위",
+        "박완수 지사, 청와대 앞 '공공기관 이전 재검토' 촉구 1인 시위(종합) - 연합뉴스",
+    )
+    assert is_duplicate_of_sent_title(
+        "민주노총 경남본부 “공공기관 2차 이전 전면 재검토하라”",
+        "민주노총 경남도본부, 2차 공공기관 이전 반대 성명",
+    )
+    assert is_duplicate_of_sent_title(
+        "더불어민주당 경남도당, 공공기관 2차 지방이전 전면 재검토 촉구",
+        "민주당 경남도당, 공공기관 2차 이전 전면 재검토 촉구",
+    )
+
+
+def test_no_body_video_duplicate_of_sent_text_article_is_excluded_while_fresh_video_kept():
+    """70번 개선: 48시간 내 글 기사로 기발송된 사안의 본문 없는 영상 링크만 제외하고 첫 보도 영상·원고 있는 영상은 유지한다."""
+    sent_news1_title = '정의당 "시민 반응 혹독…與, 당장 조희대 탄핵 중단·철회해야" - 뉴스1'
+    sent_news1_ai = (
+        "정의당은 2026년 12월 23일 민주당을 향해 조희대 대법원장 탄핵 추진을 중단하고 철회하라고 촉구했다. "
+        '정의당은 탄핵소추안 의결 2주째를 맞아 "시민 반응이 혹독하다"고 밝혔다.'
+    )
+
+    # 1. 12/25 아침 실사례: 기발송 글 기사와 겹치는 [핫라인] 본문 없는 유튜브 링크 → 제외
+    hotline_dup_video = Article(
+        title='[핫라인] 정의당 "대법원장 탄핵 당장 철회"···與 김용남 "전남대 탄핵 규탄 91%면 끝난 것"',
+        url=_google_redirect("https://www.youtube.com/watch?v=6zgzrYScwys"),
+        source="구글알리미-정의당",
+        summary="정의당이 23일 더불어민주당에 조희대 대법원장 탄핵소추를 철회하라고 요구했다. 진보 성향 정당에서 나온 첫 탄핵 철회 요구했습니다.",
+    )
+    # 2. 같은 주제의 첫 보도 본문 없는 영상(기발송 글 없음) → 유지
+    fresh_video = Article(
+        title="[짧은뉴스] 544억 쏟고 3년에 48억 적자···“함안승마공원 폐지 검토”",
+        url="https://www.youtube.com/shorts/2hpe1bVAzBE",
+        source="KBS경남",
+        summary="",
+    )
+    # 3. 다른 주체(창원지법)의 본문 없는 [핫라인] 영상 → 정의당 성명과 주체가 다르므로 유지
+    other_actor_video = Article(
+        title="[핫라인] 창원지법, '조희대 탄핵'에 집단 반발···\"사법제도 근간 흔드는 것\" - YouTube",
+        url="https://www.youtube.com/watch?v=otherActor99",
+        source="구글알리미-창원",
+        summary="",
+    )
+    # 4. KBS경남처럼 80자 이상 방송 원고가 확보된 영상 기사는 본문 없는 영상 제외 대상이 아님
+    kbs_script_video = Article(
+        title='[핫라인] 정의당 "대법원장 탄핵 당장 철회" 현장 취재',
+        url="https://www.youtube.com/watch?v=kbsScript123",
+        source="KBS경남",
+        summary=(
+            "[앵커] 정의당이 더불어민주당의 조희대 대법원장 탄핵 추진에 대해 중단과 철회를 촉구했습니다. "
+            "시민 여론과 사법개혁 과제를 함께 짚어봅니다. [리포트] 정의당은 국회 브리핑에서 입장을 밝혔습니다."
+        ),
+    )
+
+    kept = deduplicate_similar(
+        [hotline_dup_video, fresh_video, other_actor_video, kbs_script_video],
+        recent_articles=[(sent_news1_title, sent_news1_ai)],
+    )
+    kept_urls = [a.url for a in kept]
+    assert hotline_dup_video.url not in kept_urls
+    assert fresh_video.url in kept_urls
+    assert other_actor_video.url in kept_urls
+    assert kbs_script_video.url in kept_urls
+
+    # 5. 기발송 기록이 본문 있는 글 기사가 아니라 빈 영상 카드('🎬 영상 보도입니다...')뿐이면 중복 제외하지 않는다
+    kept_vs_empty_video = deduplicate_similar(
+        [hotline_dup_video],
+        recent_articles=[(sent_news1_title, "🎬 영상 보도입니다. 원문 링크에서 영상을 확인해 주세요.")],
+    )
+    assert [a.url for a in kept_vs_empty_video] == [hotline_dup_video.url]
+
+
+def test_cross_run_actor_shift_narrowing_catches_labor_ceremony_and_same_stance_duplicates():
+    """주체 전환 예외 축소 검증: 노동 진영 통합·단일 행사·동일 환영 재보도는 양방향 중복 차단하고 대형 현안 주체·입장 전환은 통과한다."""
+    # 1. PR #33 리뷰 지적 4쌍 + 유사 일반 사례 → 양방향 모두 중복 차단
+    duplicate_pairs = [
+        # 사례 1: 노조 ↔ 민주노총 (같은 노동 진영 '노동계')
+        (
+            "거제 조선소 추락사고 노동자 사망…노조 원청 처벌 촉구",
+            '거제 조선소 추락 사망, 민주노총 "원청 책임자 처벌하라"',
+        ),
+        # 사례 2: 민주노총 ↔ 하청 노조 (같은 노동 진영 + 핵심어 5개 일치)
+        (
+            '민주노총 경남본부 "한화오션 하청 교섭 즉각 재개하라" 파업 돌입',
+            "한화오션 하청 노조, 교섭 결렬에 전면 파업 돌입",
+        ),
+        # 사례 3: 같은 단일 행사(착공식)에 여러 인물이 참석한 재보도
+        (
+            "박완수 지사, 남부내륙철도 착공식 참석",
+            "이 대통령, 남부내륙철도 착공식서 균형발전 강조",
+        ),
+        # 사례 4: 같은 법안 통과에 대한 동일 환영 입장·고유사도 재보도
+        (
+            "박완수 지사, 우주항공청 특별법 통과 환영",
+            "국민의힘 경남도당, 우주항공청 특별법 국회 통과 환영",
+        ),
+        # 유사 일반 사례 A: 한국노총 ↔ 노조 (같은 노동 진영)
+        (
+            "창원 공장 산재 사망…한국노총, 경영책임자 엄벌 촉구",
+            '창원 공장 산재 사망, 노조 "경영책임자 구속 처벌하라"',
+        ),
+        # 유사 일반 사례 B: 민주노총 ↔ 사업장 노조 파업
+        (
+            '민주노총 "대우버스 노사 교섭 재개 촉구" 총파업 돌입',
+            "대우버스 노조, 교섭 결렬에 전면 파업 돌입",
+        ),
+        # 유사 일반 사례 C: 다른 단일 행사(기공식) 재보도
+        (
+            "박완수 지사, 가덕도신공항 기공식 참석",
+            "국토부 장관, 가덕도신공항 기공식서 조기 개항 강조",
+        ),
+        # 유사 일반 사례 D: 착공식 기사에 '촉구'가 섞여도 단일 행사 공유 시 중복 차단
+        (
+            "박완수 지사, 남부내륙철도 착공식서 조기 개통 촉구",
+            "이 대통령, 남부내륙철도 착공식서 균형발전 강조",
+        ),
+        # 유사 일반 사례 E: 같은 시군 단일 개관식 재보도
+        (
+            "창원시장, 창원 스마트물류센터 개관식 참석",
+            "박완수 지사, 창원 스마트물류센터 개관식서 기업 유치 강조",
+        ),
+        # 유사 일반 사례 F: 다른 법안 통과 동일 환영 재보도
+        (
+            "박완수 지사, 남해안권 발전 특별법 통과 환영",
+            "국민의힘 경남도당, 남해안권 발전 특별법 국회 통과 환영",
+        ),
+    ]
+    for title_a, title_b in duplicate_pairs:
+        assert is_duplicate_of_sent_title(title_a, title_b), (
+            f"중복 미탐(A→B): {title_a!r} vs {title_b!r}"
+        )
+        assert is_duplicate_of_sent_title(title_b, title_a), (
+            f"중복 미탐(B→A): {title_b!r} vs {title_a!r}"
+        )
+
+    # 2. 68번 핵심 통과 사례 + 일반 대형 현안의 주체·입장 전환 후속 기사는 계속 통과한다
+    followup_pairs = [
+        # 68번: 민주노총 반대 성명 vs 민홍철 의원 / 경남신문 사설
+        (
+            "민주노총 경남도본부, 2차 공공기관 이전 반대 성명",
+            '\'제2차 공공기관 이전\'...민홍철 경남 김해甲 의원 "허탈"',
+        ),
+        (
+            "민주노총 경남도본부, 2차 공공기관 이전 반대 성명",
+            "[사설] 2차 공공기관 이전, 공직사회도 달라져야",
+        ),
+        # 68번: 민주당 경남도당 입장 선회 및 재검토 촉구
+        (
+            "민주당 경남도당, 공공기관 2차 이전 ‘환영’서 ‘재검토’로 입장 선회",
+            '\'제2차 공공기관 이전\'...민홍철 경남 김해甲 의원 "허탈"',
+        ),
+        (
+            "민주당 경남도당 “공공기관 2차 이전 전면 재검토해야”",
+            "[제2차 공공기관 이전 ‘경남 홀대’ 논란] 경남 외면 논란에도… 민주 도당은 ‘환영’",
+        ),
+        # 68번: 문체부 노조 반발 / 박완수 지사 1인 시위
+        (
+            "문체부 산하 공공기관 노조들 “졸속·일방적 이전 전면 재검토하라”",
+            '\'제2차 공공기관 이전\'...민홍철 경남 김해甲 의원 "허탈"',
+        ),
+        (
+            "박완수 지사 청와대 앞 1인 시위…“330만 경남도민의 염원 담았다”",
+            '조규일 진주시장 "제2차 공공기관 지방 이전 계획 납득하기 어려워" - 전국 - 더팩트',
+        ),
+        # 유사 일반 대형 현안 A: 부울경 행정통합 도지사 추진 vs 진보당 반대 성명
+        (
+            "진보당 경남도당, 부울경 행정통합 일방 추진 중단 촉구 성명",
+            '박완수 지사 "부울경 행정통합 속도 내겠다"',
+        ),
+        # 유사 일반 대형 현안 B: 우주항공청 특별법 박완수 환영 vs 정의당 비판(입장 대립 + 주체 전환)
+        (
+            "정의당 경남도당, 우주항공청 특별법 노동·지역 대책 미흡 비판",
+            "박완수 지사, 우주항공청 특별법 통과 환영",
+        ),
+    ]
+    for new_title, sent_title in followup_pairs:
+        assert not is_duplicate_of_sent_title(new_title, sent_title), (
+            f"후속 기사 과다 삭제: {new_title!r} vs {sent_title!r}"
+        )
+
+
+def test_no_body_video_dedupe_remains_accurate_with_unified_labor_actor_group():
+    """70번 영향 확인: 노동 진영 통합('노동계') 후에도 빈 영상 중복 제외와 첫 보도 영상 유지가 정확히 동작한다."""
+    # 1. 노조 기발송 글 기사와 겹치는 민주노총 [핫라인] 빈 영상 → 같은 노동 진영으로 인식해 제외
+    labor_dup_video = Article(
+        title='[핫라인] 민주노총 "거제 조선소 추락 원청 책임자 처벌하라"···조선업 안전 대책은',
+        url="https://www.youtube.com/watch?v=laborUnified1",
+        source="구글알리미-경남노동",
+        summary="",
+    )
+    # 2. 기발송 글이 없는 첫 보도 민주노총 빈 영상 → 유지
+    labor_fresh_video = Article(
+        title="민주노총, 맨홀 사망사고 원청업체 공공사업 수주 규탄",
+        url="https://www.youtube.com/watch?v=PrJ_LStRSq0",
+        source="MBC경남",
+        summary="",
+    )
+    sent_labor_text = (
+        "거제 조선소 추락사고 노동자 사망…노조 원청 처벌 촉구",
+        "거제 조선소에서 작업 중이던 노동자가 추락해 사망하자 노조가 원청 책임자 처벌과 안전 대책을 촉구했다.",
+    )
+
+    kept = deduplicate_similar(
+        [labor_dup_video, labor_fresh_video],
+        recent_articles=[sent_labor_text],
+    )
+    assert [a.url for a in kept] == [labor_fresh_video.url]

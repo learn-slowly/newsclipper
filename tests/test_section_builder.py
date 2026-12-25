@@ -16,6 +16,7 @@ from src.section_builder import (
     ArticleGroup,
     Section,
     _is_same_issue,
+    _primary_sort_key,
     build_sections,
     find_region,
     find_sigun_section_region,
@@ -2629,3 +2630,245 @@ def test_Step5b_본문보완_후_울산단독_정치기사는_제외하고_경�
     assert len(updated) == 1
     assert [g.primary.url for g in updated[0].groups] == [bnk_merge.url, gwangyeok_airport.url]
     assert [a.url for a in dropped] == [ulsan_solo.url]
+
+
+def test_대표기사_선정에서_본문확보_5점_경남기사가_4점_전국기사보다_우선하고_본문없음은_후순위():
+    """68번 개선: 본문이 확보된 기사 간에는 중요도와 경남 범위가 본문 충실도(일반매체 vs 짧은 구글알리미)보다 우선한다."""
+    # 1. 12/25 아침 실사례: 5점·경남·high(짧은 구글알리미 100자 tier=1) vs 4점·both·medium(한겨레 tier=2)
+    park_protest = Article(
+        title="박완수 지사 청와대 앞 1인 시위…“330만 경남도민의 염원 담았다”",
+        url="https://www.google.com/url?rct=j&sa=t&url=https://example.com/park-protest&ct=ga",
+        source="구글알리미-경남도의회",
+        summary=(
+            "박완수 경남도지사가 24일 청와대 앞에서 정부의 제2차 공공기관 지방이전 계획 전면 재검토를 "
+            "촉구하며 1인 시위를 벌였다고 경남도가 밝혔으며 330만 도민의 뜻을 전달했다."
+        ),
+        category="regional_politics",
+        importance=5,
+        scope="gyeongnam",
+        response_needed="high",
+    )
+    president_hani = Article(
+        title="이 대통령 “공공기관, 국가발전 동참을”…당·정, 후속조처 속도",
+        url="https://www.hani.co.kr/arti/politics/12345.html",
+        source="한겨레",
+        summary="이재명 대통령이 청와대 회의에서 공공기관 지방이전 계획 추진 의지를 거듭 밝히며 국가균형발전에 동참을 당부했다. " * 4,
+        category="regional_politics",
+        importance=4,
+        scope="both",
+        response_needed="medium",
+        body_fetched=True,
+    )
+    # 같은 사건 묶음에 직접 넣고 대표 선정을 검증
+    assert _primary_sort_key(park_protest) > _primary_sort_key(president_hani)
+
+    # 2. 같은 4점이더라도 경남 전용(gyeongnam·tier=1)이 both/national(tier=2)보다 대표로 우선한다
+    gn_alert_4 = Article(
+        title="박완수 지사, 청와대 앞 '공공기관 이전 재검토' 촉구 1인 시위(종합) - 연합뉴스",
+        url="https://www.google.com/url?rct=j&sa=t&url=https://example.com/gn-4&ct=ga",
+        source="구글알리미-경남도의회",
+        summary=(
+            "박완수 경남도지사가 24일 청와대 앞에서 제2차 공공기관 지방이전 계획 전면 재검토를 촉구하는 "
+            "1인 시위를 벌이며 정부의 균형발전 원칙과 경남 홀대 배경에 대한 설명을 요구했다."
+        ),
+        category="regional_politics",
+        importance=4,
+        scope="gyeongnam",
+        response_needed="high",
+    )
+    assert _primary_sort_key(gn_alert_4) > _primary_sort_key(president_hani)
+
+    # 3. 단, 본문이 전혀 없는 기사(tier=0)는 5점·경남이더라도 본문 확보 기사(tier>=1)보다 뒤로 둔다
+    no_body_5 = Article(
+        title="“이전 계획 전면 재검토” 청와대 1인 시위 나선 경남도지사",
+        url="https://news.google.com/rss/articles/CBMiNoBodyTest",
+        source="구글뉴스-경남도",
+        summary="",
+        category="regional_politics",
+        importance=5,
+        scope="gyeongnam",
+        response_needed="high",
+    )
+    assert _primary_sort_key(president_hani) > _primary_sort_key(no_body_5)
+    assert _primary_sort_key(park_protest) > _primary_sort_key(no_body_5)
+
+    # 4. 같은 중요도·같은 경남 범위 안에서는 본문 충실도 높은 일반 매체(tier=2)가 짧은 구글알리미(tier=1)보다 우선한다
+    gn_paper_4 = Article(
+        title="박완수 도지사 청와대 앞 1인 시위…공공기관 이전 재검토 촉구",
+        url="https://www.idomin.com/news/999",
+        source="경남도민일보",
+        summary="박완수 경남도지사가 청와대 앞에서 정부의 제2차 공공기관 지방이전 계획 전면 재검토를 촉구하며 1인 시위를 벌였다. " * 4,
+        category="regional_politics",
+        importance=4,
+        scope="gyeongnam",
+        response_needed="medium",
+    )
+    assert _primary_sort_key(gn_paper_4) > _primary_sort_key(gn_alert_4)
+
+
+def test_섹션간_병합에서_노동섹션_노조반발_기사는_일반_지역정치_묶음에_흡수되지_않는다():
+    """68번 개선: 12/24 저녁 실사례 — 문체부 산하 공공기관 노조 반발(labor)이 경남 지역정치 묶음과 분리 유지된다."""
+    union_labor = Article(
+        title="문체부 산하 공공기관 노조들 “졸속·일방적 이전 전면 재검토하라”",
+        url="https://www.khan.co.kr/national/labor/article/20261224",
+        source="경향신문",
+        summary="문화체육관광부 산하 공공기관 노동조합들이 정부의 공공기관 2차 지방이전 계획에 반대하며 전면 재검토를 촉구했다. " * 3,
+        category="labor",
+        importance=4,
+        scope="national",
+        response_needed="medium",
+    )
+    changwon_council = Article(
+        title="창원시의회 “정부, 공공기관 2차 지방이전 전면 재검토해야”",
+        url="https://www.idomin.com/news/articleView.html?idxno=999001",
+        source="경남도민일보",
+        summary="정부가 발표한 공공기관 2차 지방이전 결과를 두고 지역 정치권 반발이 커지는 가운데 창원시의회도 전면 재검토를 촉구했다. " * 3,
+        category="regional_politics",
+        importance=4,
+        scope="gyeongnam",
+        response_needed="high",
+    )
+    park_protest = Article(
+        title="박완수 경남지사 “공공기관 이전, 원점서 재검토해야” - 매일경제",
+        url="https://www.mk.co.kr/news/999002",
+        source="구글알리미-경남도의회",
+        summary="박완수 경남도지사가 경남 6곳 배정 결과에 반발해 청와대 앞에서 제2차 공공기관 지방이전 계획 전면 재검토 1인 시위를 벌였다. " * 3,
+        category="regional_politics",
+        importance=4,
+        scope="gyeongnam",
+        response_needed="medium",
+    )
+    gn_assembly = Article(
+        title="경남도의회, 공공기관 2차 이전 '경남 6곳'에 규탄 결의안 의결",
+        url="https://www.knnews.co.kr/news/999003",
+        source="경남신문",
+        summary="경남도의회가 정부의 제2차 공공기관 지방이전 경남 6곳 배정을 규탄하며 전면 재검토 결의안을 의결했다. " * 3,
+        category="regional_politics",
+        importance=4,
+        scope="gyeongnam",
+        response_needed="medium",
+    )
+
+    sections = build_sections(
+        [union_labor, changwon_council, park_protest, gn_assembly],
+        active_sections=PHASE1_ACTIVE,
+        min_importance=4,
+        max_items=None,
+    )
+    by_num = {s.number: s for s in sections}
+
+    # 노동(1번) 섹션에 문체부 노조 기사가 독립 유지되고, 지역정치/시군 묶음은 노동 섹션으로 끌려가지 않는다
+    assert 1 in by_num
+    assert [g.primary.url for g in by_num[1].groups] == [union_labor.url]
+    # 경남 지역정치 3건은 노조 기사와 분리된 채 6번 섹션 1개 묶음으로 모여 흩어지지 않는다
+    assert 6 in by_num
+    assert len(by_num[6].groups) == 1
+    assert {a.url for a in by_num[6].groups[0].all_articles} == {
+        changwon_council.url,
+        park_protest.url,
+        gn_assembly.url,
+    }
+
+
+def test_경남관련_other_4점이상_대응보통_기사는_6번섹션으로_구제하고_전국보통과_없음은_제외한다():
+    """69번 개선: 12/24 저녁 실사례 — 통영 출신 윤이상 재심 무죄(other·4점·both·medium) 등이 6번 섹션으로 구제된다."""
+    yun_both_medium = Article(
+        title="통영 출신 故 윤이상 작곡가 '동백림 사건' 59년 만에 재심서 무죄",
+        url="https://www.knnews.co.kr/news/articleView.php?idxno=1500001",
+        source="경남신문",
+        summary="통영 출신 고 윤이상 작곡가가 동백림 사건 발생 59년 만에 재심에서 무죄를 선고받았다. " * 3,
+        category="other",
+        importance=4,
+        scope="both",
+        response_needed="medium",
+    )
+    gn_medium = Article(
+        title="통영 해양수산 물류 거점 지정…남해안 어업권 갈등 해법 주목",
+        url="https://www.idomin.com/news/articleView.html?idxno=1500002",
+        source="경남도민일보",
+        summary="통영 지역 해양수산 물류 거점 지정과 맞물려 어업권 조정 논의가 본격화되고 있다. " * 3,
+        category="other",
+        importance=4,
+        scope="gyeongnam",
+        response_needed="medium",
+    )
+    # 제외 대상 1: 전국(national) medium
+    nat_medium = Article(
+        title="검찰미래위 “공소취소 기준, 모든 사건에 적용할 수 있게 만들라는 것”",
+        url="https://www.hani.co.kr/arti/society/1500003.html",
+        source="한겨레",
+        summary="검찰미래위원회가 공소취소 기준 적용 범위에 대한 의견을 밝혔다. " * 3,
+        category="other",
+        importance=4,
+        scope="national",
+        response_needed="medium",
+    )
+    # 제외 대상 2: 경남·both라도 response_needed == 'none'
+    gn_none = Article(
+        title="합천 문화축제 방문객 10만 명 돌파",
+        url="https://www.knnews.co.kr/news/articleView.php?idxno=1500004",
+        source="경남신문",
+        summary="합천 지역 문화축제에 방문객 10만 명이 다녀갔다. " * 3,
+        category="other",
+        importance=4,
+        scope="gyeongnam",
+        response_needed="none",
+    )
+    both_none = Article(
+        title="남해안 관광 도로 개통 기념 행사 열려",
+        url="https://www.knnews.co.kr/news/articleView.php?idxno=1500005",
+        source="경남신문",
+        summary="남해안 관광 도로 개통을 기념하는 행사가 열렸다. " * 3,
+        category="other",
+        importance=4,
+        scope="both",
+        response_needed="none",
+    )
+    # 제외 대상 3: 경남·medium이라도 3점 이하
+    gn_3_medium = Article(
+        title="고성군, 소규모 어촌 체험 프로그램 확대 운영",
+        url="https://www.knnews.co.kr/news/articleView.php?idxno=1500006",
+        source="경남신문",
+        summary="고성군이 어촌 체험 프로그램을 확대 운영하기로 했다. " * 3,
+        category="other",
+        importance=3,
+        scope="gyeongnam",
+        response_needed="medium",
+    )
+
+    sections = build_sections(
+        [yun_both_medium, gn_medium, nat_medium, gn_none, both_none, gn_3_medium],
+        active_sections=PHASE1_ACTIVE,
+        min_importance=3,
+        max_items=None,
+    )
+    by_num = {s.number: s for s in sections}
+    assert set(by_num.keys()) == {6}
+    assert {g.primary.url for g in by_num[6].groups} == {
+        yun_both_medium.url,
+        gn_medium.url,
+    }
+
+
+def test_방송_코너_머리말과_전각파이프_꼬리표가_비교용_정규화에서_제거된다():
+    """70번 개선: [핫라인]·【핫라인】·'핫라인 | '·[LIVE] 및 전각 '｜생중계' 꼬리표를 걷어내고 비교한다."""
+    assert (
+        normalize_title_for_comparison(
+            '[핫라인] 정의당 "대법원장 탄핵 당장 철회"···與 김용남 "전남대 탄핵 규탄 91%면 끝난 것"'
+        )
+        == "정의당 대법원장 탄핵 당장 철회 與 김용남 전남대 탄핵 규탄 91%면 끝난 것"
+    )
+    assert (
+        normalize_title_for_comparison("【핫라인】 정의당 대법원장 탄핵 철회 촉구")
+        == "정의당 대법원장 탄핵 철회 촉구"
+    )
+    assert (
+        normalize_title_for_comparison("핫라인 | 정의당 대법원장 탄핵 철회 촉구")
+        == "정의당 대법원장 탄핵 철회 촉구"
+    )
+    assert (
+        normalize_title_for_comparison(
+            "[LIVE] 경남엔 공공기관 6곳뿐…정부 배치 결과에 경남도 유감 입장 발표｜오후 4시 생중계"
+        )
+        == "경남엔 공공기관 6곳뿐 정부 배치 결과에 경남도 유감 입장 발표"
+    )
