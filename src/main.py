@@ -41,7 +41,12 @@ from src.scrape import (
     load_jina_alert_config,
     scrape_all,
 )
-from src.dedupe import deduplicate_similar, filter_seen, is_duplicate_of_sent_title
+from src.dedupe import (
+    deduplicate_similar,
+    filter_seen,
+    is_duplicate_of_sent_title,
+    is_forward_stage_progression,
+)
 from src.section_builder import (
     DEFAULT_MAX_ITEMS,
     DEFAULT_MAX_OPINION_ITEMS,
@@ -259,12 +264,16 @@ def is_alert_quiet_hour(now_kst: datetime, quiet_hours: dict | None) -> bool:
 
 
 def _is_same_alert_topic(article: Article, sent_title: str) -> bool:
-    """속보 후보 기사가 이미 발송된 속보(또는 같은 회차 대표 속보)와 같은 사건·주제인지 판정한다.
+    """속보 후보 기사가 이미 발송된 속보·정기 브리핑(또는 같은 회차 대표 속보)과 같은 사건·주제인지 판정한다.
 
-    이미 발송된 속보가 예비 단계(발의·예고·청구 등)이고 새 속보가 결과 확정 단계
-    (통과·가결·직무정지·인용·기각·타결·유보·구속 등)로 전환된 경우는 중복 차단하지 않는다.
+    - 이미 발송된 기사가 예비 단계(발의·예고·청구 등)이고 새 속보가 결과 확정 단계
+      (통과·가결·직무정지·인용·기각·타결·유보·구속 등)로 전환된 경우는 중복 차단하지 않는다.
+    - 이미 발송된 기사가 중대재해·사고 진행/구조 단계(고립·실종·매몰·구조)이고 새 속보가
+      사망 확인·행정조치(사망·숨져·추락사·시신·특별감독·작업중지)로 전환된 경우도 중복 차단하지 않는다.
     """
     if _is_preliminary_to_confirmed_transition(article.title, sent_title):
+        return False
+    if is_forward_stage_progression(article.title, sent_title):
         return False
     if is_duplicate_of_sent_title(article.title, sent_title):
         return True
@@ -275,12 +284,14 @@ def _is_same_alert_topic(article: Article, sent_title: str) -> bool:
 def filter_duplicate_urgent_articles(
     urgent_articles: list[Article],
     recent_alert_titles: list[str],
+    recent_briefing_titles: list[str] | None = None,
 ) -> tuple[list[Article], list[Article]]:
-    """속보 후보 중 최근 48시간 이미 발송된 주제 및 같은 회차 내 중복 사건을 걸러낸다.
+    """속보 후보 중 최근 48시간 이미 발송된 속보·정기 브리핑 주제 및 같은 회차 내 중복 사건을 걸러낸다.
 
     - 같은 회차 안에 같은 사건 후보가 여러 건 잡히면 중요도 → 결과 확정 단계(통과·가결·직무정지 등) →
       요약 길이 순으로 대표 1건을 우선 채택한다.
-    - 이미 발송된 속보가 예비 단계이고 새 속보가 결과 확정 단계로 전환된 경우 발송을 허용하며,
+    - 이미 발송된 기사가 예비 단계이고 새 속보가 결과 확정 단계로 전환된 경우,
+      또는 중대재해·사고 진행/구조 단계에서 사망 확인·행정조치 단계로 전환된 경우 발송을 허용하며,
       확정 단계가 이미 발송된 뒤의 예비·중복 확정 보도는 기존처럼 중복 차단한다.
 
     Returns:
@@ -303,6 +314,8 @@ def filter_duplicate_urgent_articles(
     to_send: list[Article] = []
     skipped_duplicates: list[Article] = []
     seen_titles: list[str] = list(recent_alert_titles)
+    if recent_briefing_titles:
+        seen_titles.extend(recent_briefing_titles)
 
     for article in ordered:
         if any(_is_same_alert_topic(article, prev_title) for prev_title in seen_titles):
@@ -1032,10 +1045,13 @@ async def run_alert_pipeline():
             logger.info("속보 대상 기사가 없습니다")
             return
 
-        # 최근 48시간 이미 발송된 속보 주제 및 같은 회차 내 중복 사건 차단 (대표 1건만 발송)
+        # 최근 48시간 이미 발송된 속보·정기 브리핑 주제 및 같은 회차 내 중복 사건 차단 (대표 1건만 발송)
         recent_alert_titles = storage.get_recent_sent_alert_titles(hours=alert_dedupe_hours)
+        recent_briefing_titles = storage.get_recent_sent_titles(hours=alert_dedupe_hours)
         urgent_articles, duplicate_urgent = filter_duplicate_urgent_articles(
-            urgent_candidates, recent_alert_titles
+            urgent_candidates,
+            recent_alert_titles,
+            recent_briefing_titles=recent_briefing_titles,
         )
         for dup in duplicate_urgent:
             storage.mark_alert_processed(
@@ -1044,7 +1060,7 @@ async def run_alert_pipeline():
         if duplicate_urgent:
             logger.info(
                 f"🔁 중복 속보 {len(duplicate_urgent)}건 발송 제외 "
-                f"(최근 {alert_dedupe_hours}시간 발송·동일 회차 중복, alert_seen 미발송 기록)"
+                f"(최근 {alert_dedupe_hours}시간 속보·브리핑 발송·동일 회차 중복, alert_seen 미발송 기록)"
             )
         if not urgent_articles:
             logger.info("중복 속보 제외 후 발송할 속보 기사가 없습니다")

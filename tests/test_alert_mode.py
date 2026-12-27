@@ -951,3 +951,173 @@ async def test_run_alert_pipeline이_산업현장_사망_교차조건_속보를_
     assert accident.url_hash in storage.get_seen_hashes()
     assert non_accident.url_hash not in storage.get_seen_hashes()
     assert non_accident.url_hash in storage.get_alert_seen_hashes()
+
+
+def test_filter_duplicate_urgent_checks_recent_briefing_titles_with_stage_exceptions():
+    """정기 브리핑 기발송 사건의 속보 재발송은 막되, 예비→확정 및 중대재해 전개 전환 예외는 유지한다."""
+    briefing_fatal = "성탄절 거제조선소 덮친 비극…한화오션서 40대 노동자 추락사"
+    briefing_ongoing = "평택 위험물 보관 창고서 높이 20m 선반이 ‘쿵’ 노동자 2명 고립···소방 당국, 대응 1단계 발령"
+    briefing_strike_preview = "철도노조 10일 총파업 돌입 예고"
+    briefing_impeach_proposal = "국회, 조희대 대법원장 탄핵안 발의…여야 충돌"
+
+    dup_alert_moneytoring = Article(
+        title="한화오션 거제사업장 추락사고 조사와 사망 - 머니터링",
+        url="https://moneytoring.ai/news/hanwha-fall",
+        source="구글알리미-거제",
+        importance=5,
+    )
+    dup_alert_kbs = Article(
+        title="거제 한화오션에서 노동자 1명 작업 중 추락해 숨져 - KBS 뉴스",
+        url="https://news.kbs.co.kr/news/hanwha-fall",
+        source="구글알리미-거제",
+        importance=5,
+    )
+    escalated_accident = Article(
+        title="평택 창고 선반 붕괴로 노동자 2명 사망, 노동부 특별감독",
+        url="https://example.com/pyeongtaek-fatal",
+        source="한겨레",
+        importance=5,
+    )
+    confirmed_strike = Article(
+        title="철도노조 오늘 총파업 돌입…전국 열차 감축",
+        url="https://example.com/rail-strike-now",
+        source="매일노동뉴스",
+        importance=5,
+    )
+    confirmed_impeach = Article(
+        title="[속보] 대법원장 탄핵안 국회 통과…조희대 즉시 직무정지",
+        url="https://example.com/impeach-pass-now",
+        source="경향신문",
+        importance=5,
+    )
+    distinct_accident = Article(
+        title="창원 공장서 중대재해 사망 사고 발생",
+        url="https://example.com/changwon-distinct",
+        source="경남도민일보",
+        importance=5,
+    )
+
+    to_send, skipped = filter_duplicate_urgent_articles(
+        [
+            dup_alert_moneytoring,
+            dup_alert_kbs,
+            escalated_accident,
+            confirmed_strike,
+            confirmed_impeach,
+            distinct_accident,
+        ],
+        recent_alert_titles=[],
+        recent_briefing_titles=[
+            briefing_fatal,
+            briefing_ongoing,
+            briefing_strike_preview,
+            briefing_impeach_proposal,
+        ],
+    )
+
+    assert {a.url for a in to_send} == {
+        escalated_accident.url,
+        confirmed_strike.url,
+        confirmed_impeach.url,
+        distinct_accident.url,
+    }
+    assert {a.url for a in skipped} == {dup_alert_moneytoring.url, dup_alert_kbs.url}
+
+    # 중대재해 진행/구조 중 → 추락사 확정 전환도 통과한다
+    fall_confirmed = Article(
+        title="성탄절 거제조선소 덮친 비극…한화오션서 40대 노동자 추락사",
+        url="https://example.com/hanwha-fall-confirmed",
+        source="거제신문",
+        importance=5,
+    )
+    to_send_fall, skipped_fall = filter_duplicate_urgent_articles(
+        [fall_confirmed],
+        recent_alert_titles=[],
+        recent_briefing_titles=["거제 한화오션서 작업자 1명 추락 고립…소방 구조 중"],
+    )
+    assert [a.url for a in to_send_fall] == [fall_confirmed.url]
+    assert skipped_fall == []
+
+
+@pytest.mark.asyncio
+async def test_run_alert_pipeline_blocks_duplicate_of_recent_briefing_but_allows_progression(
+    monkeypatch, tmp_path
+):
+    """12/26 실사례: 최근 48시간 정기 브리핑 기발송 사건의 속보 중복은 막고 미발송·전개 전환 건은 정상 발송한다."""
+    real_settings = load_keywords()
+    sent_batches: list[list[str]] = []
+
+    dup_of_briefing = Article(
+        title="한화오션 거제사업장 추락사고 조사와 사망 - 머니터링",
+        url="https://moneytoring.ai/news/hanwha-dup",
+        source="구글알리미-거제",
+        summary="한화오션 거제사업장 추락사고로 노동자가 사망해 조사가 진행 중이다.",
+        importance=5,
+        classified_ok=True,
+    )
+    accident_progression = Article(
+        title="평택 창고 선반 붕괴로 노동자 2명 사망, 노동부 특별감독",
+        url="https://example.com/pyeongtaek-fatal-2",
+        source="한겨레",
+        summary="고용노동부가 평택 창고 붕괴 중대재해 특별감독에 착수했다.",
+        importance=5,
+        classified_ok=True,
+    )
+    unsent_briefing_topic = Article(
+        title="창원 공장서 중대재해 사망 사고 발생",
+        url="https://example.com/changwon-unsent-topic",
+        source="경남도민일보",
+        summary="창원 공장 중대재해 발생.",
+        importance=5,
+        classified_ok=True,
+    )
+
+    storage = _patch_pipeline(
+        monkeypatch,
+        tmp_path,
+        [dup_of_briefing, accident_progression, unsent_briefing_topic],
+        _send_true,
+    )
+    monkeypatch.setattr(main_module, "load_keywords", lambda: real_settings)
+    monkeypatch.setattr(
+        main_module,
+        "format_alert_message",
+        lambda arts: (sent_batches.append([a.title for a in arts]), "alert")[1],
+    )
+
+    # 최근 정기 브리핑에서 실제 발송된(ai_summary 비어 있지 않음) 기사 2건 저장
+    briefing_fatal = Article(
+        title="성탄절 거제조선소 덮친 비극…한화오션서 40대 노동자 추락사",
+        url="https://www.geojenews.co.kr/news/hanwha-morning",
+        source="거제신문",
+        importance=5,
+        ai_summary="거제 한화오션 조선소에서 작업 중이던 40대 노동자가 추락해 숨졌다.",
+    )
+    briefing_ongoing = Article(
+        title="평택 위험물 보관 창고서 높이 20m 선반이 ‘쿵’ 노동자 2명 고립···소방 당국, 대응 1단계 발령",
+        url="https://example.com/pyeongtaek-ongoing",
+        source="경향신문",
+        importance=5,
+        ai_summary="평택 위험물 보관 창고에서 20m 선반이 무너져 노동자 2명이 고립돼 소방이 구조 중이다.",
+    )
+    # ai_summary가 비어 있는(정기 브리핑 미발송) 기사는 속보 차단 대상이 아님
+    briefing_unsent = Article(
+        title="창원 공장서 중대재해 사망 사고 발생",
+        url="https://example.com/changwon-not-sent",
+        source="경남신문",
+        importance=3,
+        ai_summary="",
+    )
+    storage.save_articles([briefing_fatal, briefing_ongoing, briefing_unsent], briefing_date="2026-12-26")
+
+    await run_alert_pipeline()
+
+    assert len(sent_batches) == 1
+    assert set(sent_batches[0]) == {accident_progression.title, unsent_briefing_topic.title}
+    assert dup_of_briefing.url_hash not in storage.get_seen_hashes()
+
+    with sqlite3.connect(storage.db_path) as conn:
+        rows = dict(conn.execute("SELECT url_hash, sent_alert FROM alert_seen").fetchall())
+    assert rows[dup_of_briefing.url_hash] == 0
+    assert rows[accident_progression.url_hash] == 1
+    assert rows[unsent_briefing_topic.url_hash] == 1
