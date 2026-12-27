@@ -1189,3 +1189,23 @@ def test_busan_ulsan_solo_politics_excluded_while_wide_area_and_gyeongnam_protec
         )
         is None
     )
+
+
+def test_ai_rewriter_domain_moneytoring_is_excluded():
+    """12/26 실사례: AI 뉴스 재가공 사이트 moneytoring.ai(하위 도메인·구글 리다이렉트 포함)는 수집에서 제외된다."""
+    rules = load_collect_exclude_rules()
+    assert "moneytoring.ai" in set(rules.get("domains", []))
+
+    for url in (
+        "https://moneytoring.ai/news/hanwha-ocean-fall",
+        "https://www.moneytoring.ai/article/12345",
+        _google_redirect("https://moneytoring.ai/news/hanwha-ocean-fall"),
+    ):
+        reason = get_collect_exclude_reason(
+            url,
+            "한화오션 거제사업장 추락사고 조사와 사망 - 머니터링",
+            rules,
+            scope="gyeongnam",
+            is_untrusted=True,
+        )
+        assert reason is not None, f"제외되어야 함: {url}"
