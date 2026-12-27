@@ -955,3 +955,71 @@ def test_no_body_video_dedupe_remains_accurate_with_unified_labor_actor_group():
         recent_articles=[sent_labor_text],
     )
     assert [a.url for a in kept] == [labor_fresh_video.url]
+
+
+def test_cross_run_duplicate_catches_1226_accident_and_council_announcement_resends():
+    """12/26~27 실사례: 산재 사망·사고 표현 차이와 같은 기관 규탄 발표(성명서↔결의안) 중복을 차단하고 오삭제는 막는다."""
+    # 1. 실사례 1: 한화오션 거제조선소 추락사 ↔ 추락해 숨져 ↔ 추락사고 조사와 사망 (모든 순서)
+    hanwha_morning = "성탄절 거제조선소 덮친 비극…한화오션서 40대 노동자 추락사"
+    hanwha_evening_kbs = "거제 한화오션에서 노동자 1명 작업 중 추락해 숨져 - KBS 뉴스"
+    hanwha_alert_ai = "한화오션 거제사업장 추락사고 조사와 사망 - 머니터링"
+
+    for new_t, sent_t in (
+        (hanwha_evening_kbs, hanwha_morning),
+        (hanwha_morning, hanwha_evening_kbs),
+        (hanwha_alert_ai, hanwha_morning),
+        (hanwha_morning, hanwha_alert_ai),
+        (hanwha_alert_ai, hanwha_evening_kbs),
+        (hanwha_evening_kbs, hanwha_alert_ai),
+    ):
+        assert is_duplicate_of_sent_title(new_t, sent_t), f"실사례 1 중복 미탐: {new_t!r} vs {sent_t!r}"
+
+    # 유사 사망·사고 표현 변형 (질식사·감전사·압사·떨어져 숨져)
+    for new_t, sent_t in (
+        ("거제 한화오션 작업장서 40대 노동자 떨어져 숨져", hanwha_morning),
+        ("거제 조선소 작업자 질식해 숨져", "거제 조선소 50대 노동자 질식사"),
+        ("창원 공장 노동자 감전돼 사망", "창원 공장서 30대 작업자 감전사"),
+        ("김해 공사장서 작업자 깔려 숨져", "김해 공사장 40대 노동자 압사"),
+    ):
+        assert is_duplicate_of_sent_title(new_t, sent_t), f"사망 표현 중복 미탐: {new_t!r} vs {sent_t!r}"
+
+    # 2. 실사례 2: 경남도의회 제2차 공공기관 지방이전 규탄 성명서 ↔ 건설소방위 이전계획 규탄 결의안
+    council_statement = "경남도의회, 제2차 공공기관 지방이전 '경남 홀대' 규탄 성명서 발표"
+    council_resolution = "“174개 중 경남은 6개뿐”… 경남도의회 건설소방위, 공공기관 이전계획 규탄 결의안 의결"
+
+    assert is_duplicate_of_sent_title(council_resolution, council_statement)
+    assert is_duplicate_of_sent_title(council_statement, council_resolution)
+
+    # 같은 기관의 다른 사안 규탄 발표(성명서 ↔ 결의안)
+    assert is_duplicate_of_sent_title(
+        "경남도의회 건설소방위, 남부내륙철도 규탄 결의안 의결",
+        "경남도의회, 남부내륙철도 지연 규탄 성명서 발표",
+    )
+
+    # 3. 오삭제 방지: 다른 회사·지역·사고유형, 전개 전환, 다른 주체·다른 사안·정반대 입장 발표는 통과
+    distinct_pairs = [
+        ("거제 삼성중공업 50대 작업자 추락사", hanwha_morning),
+        ("거제 한화오션 폭발사고 노동자 2명 중상", hanwha_morning),
+        ("창원 공사장 40대 노동자 추락해 숨져", hanwha_morning),
+        (hanwha_morning, "거제 한화오션서 작업자 1명 추락 고립…소방 구조 중"),
+        ("민주노총 경남도본부, 2차 공공기관 이전 반대 성명", council_statement),
+        ("민주당 경남도당, 공공기관 2차 이전 전면 재검토 촉구", council_statement),
+        ("박완수 지사, 청와대 앞 '공공기관 이전 재검토' 촉구 1인 시위(종합) - 연합뉴스", council_statement),
+        ("경남도의회 건설소방위, 남부내륙철도 조기 착공 촉구 결의안 의결", council_statement),
+        (
+            "경남도의회 교육위, 학교 급식 예산 삭감 규탄 결의안 의결",
+            "경남도의회, 내년도 국비 예산 삭감 규탄 성명서 발표",
+        ),
+        (
+            council_resolution,
+            "경남도의회, 제2차 공공기관 지방이전 환영 성명서 발표",
+        ),
+        (
+            "진주시의회, 공공기관 이전계획 규탄 결의안 의결",
+            "양산시의회, 제2차 공공기관 지방이전 규탄 성명서 발표",
+        ),
+    ]
+    for new_t, sent_t in distinct_pairs:
+        assert not is_duplicate_of_sent_title(new_t, sent_t), (
+            f"별개 사건 오삭제: {new_t!r} vs {sent_t!r}"
+        )
