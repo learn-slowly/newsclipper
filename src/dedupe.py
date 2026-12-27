@@ -29,7 +29,9 @@ from src.section_builder import (
     _has_stage_conflict,
     _has_title_topic_bridge,
     _is_editorial_title,
+    _is_gyeongnam_provincial_title,
     _is_no_body_video_article,
+    _is_specific_event_compound,
     _matches_by_event_tokens,
     _normalize_body_for_fact_matching,
     _strip_korean_particle,
@@ -263,6 +265,19 @@ _MAYOR_ACTOR_RE = re.compile(
 # 도의원·시의원·군의원이 아닌 국회의원 직함 식별 (예: '민홍철 ... 의원', '박대출 의원')
 _NATIONAL_LAWMAKER_RE = re.compile(r"(?<![도군시])의원")
 
+# 같은 기관의 같은 사안 규탄·입장 발표(성명서↔결의안·건의안·입장문·호소문) 중복 판정 상수
+_ANNOUNCEMENT_FORM_KEYWORDS: tuple[str, ...] = (
+    "성명",
+    "성명서",
+    "결의안",
+    "건의안",
+    "입장문",
+    "호소문",
+    "논평",
+    "기자회견",
+)
+_SAME_ACTOR_ANNOUNCEMENT_MIN_SIM = 0.35
+
 # 본문 없는 영상 링크와 기발송 글 기사 비교 시 어미 정규화 및 상수
 _VIDEO_VERB_SUFFIX_RE = re.compile(r"(?:해야|하라|하라고|하자|했다|됐다|한다|된다|하며|하고)$")
 _VIDEO_MIN_CLAUSE_TOKENS = 3
@@ -314,11 +329,11 @@ def _has_region_conflict(norm_a: str, norm_b: str) -> bool:
     return bool(regions_a and regions_b and not (regions_a & regions_b))
 
 
-def _is_forward_stage_progression(new_title: str, sent_title: str) -> bool:
+def is_forward_stage_progression(new_title: str, sent_title: str) -> bool:
     """이미 발송된 기사에서 새 기사로 핵심 전개 반전이 일어났는지 확인한다.
 
     1. 파업·심사 예고/대비 → 잠정합의·타결·파업유보·수정의결 전환
-    2. 중대재해·사고 진행/구조 단계(고립·실종·매몰·구조) → 사망 확인·행정조치(사망·숨져·시신·특별감독·작업중지) 전환
+    2. 중대재해·사고 진행/구조 단계(고립·실종·매몰·구조) → 사망 확인·행정조치(사망·숨져·추락사·시신·특별감독·작업중지) 전환
     """
     new_text = new_title or ""
     sent_text = sent_title or ""
@@ -332,6 +347,9 @@ def _is_forward_stage_progression(new_title: str, sent_title: str) -> bool:
     sent_is_accident_outcome = has_accident_outcome_keyword(sent_text)
     sent_is_accident_ongoing = has_accident_ongoing_keyword(sent_text)
     return new_is_accident_outcome and sent_is_accident_ongoing and not sent_is_accident_outcome
+
+
+_is_forward_stage_progression = is_forward_stage_progression
 
 
 def _extract_stale_subject_tokens(canonical_text: str) -> set[str]:
@@ -500,6 +518,47 @@ def _has_cross_run_actor_shift(
     return False
 
 
+def _matches_same_actor_announcement(
+    new_title: str,
+    sent_title: str,
+    norm_a: str,
+    norm_b: str,
+    canon_a: str,
+    canon_b: str,
+    regions_a: set[str],
+    regions_b: set[str],
+    exact_shared: set[str],
+    best_sim: float,
+) -> bool:
+    """같은 기관·주체가 같은 사안에 대해 낸 규탄·입장 발표(성명서↔결의안 등) 중복을 판정한다.
+
+    - 양쪽 모두 명시적 발표 형식(성명서·결의안·건의안·입장문·호소문 등)과 동일한 주체(도의회·시의회·정당·노동계 등)를 공유해야 한다.
+    - 단순 일반어·기관명/법안명/시설명 단독 일치는 제외하고, 6자 이상 고유 사안 복합명사 일치와
+      최소 유사도(0.35+)를 함께 만족할 때만 중복으로 본다.
+    """
+    if best_sim < _SAME_ACTOR_ANNOUNCEMENT_MIN_SIM:
+        return False
+    if _is_editorial_title(new_title) != _is_editorial_title(sent_title):
+        return False
+    if not any(kw in (new_title or "") for kw in _ANNOUNCEMENT_FORM_KEYWORDS):
+        return False
+    if not any(kw in (sent_title or "") for kw in _ANNOUNCEMENT_FORM_KEYWORDS):
+        return False
+
+    actors_a = _extract_cross_run_actors(canon_a)
+    actors_b = _extract_cross_run_actors(canon_b)
+    if not (actors_a & actors_b):
+        return False
+
+    same_local_region = bool(regions_a & regions_b)
+    same_scope = same_local_region or (not regions_a and not regions_b)
+    both_provincial = _is_gyeongnam_provincial_title(norm_a) and _is_gyeongnam_provincial_title(norm_b)
+    if not (same_scope or both_provincial):
+        return False
+
+    return any(_is_specific_event_compound(token) for token in exact_shared)
+
+
 def is_duplicate_of_sent_title(
     title: str,
     sent_title: str,
@@ -631,6 +690,21 @@ def is_duplicate_of_sent_title(
         matched_shared,
         best_sim,
         strict=True,
+    ):
+        return True
+
+    # 5-b. 같은 기관·주체의 같은 사안 규탄·입장 발표(성명서↔결의안 등) 보강 매칭
+    if _matches_same_actor_announcement(
+        title,
+        sent_title,
+        norm_a,
+        norm_b,
+        canon_a,
+        canon_b,
+        regions_a,
+        regions_b,
+        exact_shared,
+        best_sim,
     ):
         return True
 
