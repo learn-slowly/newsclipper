@@ -2872,3 +2872,121 @@ def test_방송_코너_머리말과_전각파이프_꼬리표가_비교용_정�
         )
         == "경남엔 공공기관 6곳뿐 정부 배치 결과에 경남도 유감 입장 발표"
     )
+
+
+def test_대괄호_없는_현장칼럼_사설_기자수첩도_의견기사_상한과_후순위정렬에_포함된다():
+    """12/27 실사례: '현장칼럼-...' 등 대괄호 없는 의견 말머리도 max_opinion_items=2 제한과 일반 보도 우선 정렬 대상이 된다."""
+    from src.keyword_boost import is_opinion_title, load_keywords
+    from src.section_builder import _is_editorial_title
+
+    opinion_cfg = load_keywords()["opinion_boost_cap"]
+
+    bracketless_opinions = [
+        Article(
+            title="현장칼럼-차트는 침묵하고 환자는 홀로 싸운다… 거대 병원의 오만, 무너지는 의료 신뢰",
+            url="https://example.com/no-bracket/op-1",
+            source="구글알리미-창원",
+            summary="대형 병원의 진료 기록 관리와 환자 권리 문제를 짚은 현장칼럼이다. 의료 신뢰 회복이 시급하다. " * 2,
+            category="welfare_care",
+            importance=4,
+            scope="gyeongnam",
+            response_needed="high",
+        ),
+        Article(
+            title="데스크칼럼-경남 제조업 하청 노동 안전망 재정비 시급",
+            url="https://example.com/no-bracket/op-2",
+            source="경남신문",
+            summary="창원·거제 제조업 현장의 하청 노동자 안전관리 실태를 점검한 데스크칼럼이다. " * 2,
+            category="labor",
+            importance=4,
+            scope="gyeongnam",
+            response_needed="high",
+        ),
+        Article(
+            title="기자수첩-공공기관 2차 이전 반발 정국의 진짜 쟁점",
+            url="https://example.com/no-bracket/op-3",
+            source="경남도민일보",
+            summary="공공기관 2차 지방이전 배치를 둘러싼 지역 반발과 중앙정부 대응을 짚은 기자수첩이다. " * 2,
+            category="regional_politics",
+            importance=4,
+            scope="gyeongnam",
+            response_needed="high",
+        ),
+        Article(
+            title="경남시론: 기후위기 시대 석탄화력 폐쇄와 정의로운 전환",
+            url="https://example.com/no-bracket/op-4",
+            source="경남일보",
+            summary="하동·삼천포 석탄화력발전소 폐쇄에 따른 노동자 전환 대책을 논한 시론이다. " * 2,
+            category="climate",
+            importance=4,
+            scope="gyeongnam",
+            response_needed="high",
+        ),
+    ]
+    regular_articles = [
+        Article(
+            title="사설 구급차 불법 운행 적발…경남경찰 집중 단속",
+            url="https://example.com/no-bracket/reg-1",
+            source="경남도민일보",
+            summary="경남경찰청이 무자격 사설 구급차 불법 운행 업체를 적발해 관계자들을 입건했다. " * 2,
+            category="welfare_care",
+            importance=4,
+            scope="gyeongnam",
+            response_needed="none",
+        ),
+        Article(
+            title="창원 국가산단 하청 노동자 임금체불 해결 촉구 집회",
+            url="https://example.com/no-bracket/reg-2",
+            source="경남도민일보",
+            summary="창원 국가산단 협력업체 노동자들이 임금체불 대책 마련을 촉구하며 시청 앞에서 집회를 열었다. " * 2,
+            category="labor",
+            importance=4,
+            scope="gyeongnam",
+            response_needed="none",
+        ),
+        Article(
+            title="경남도의회, 공공기관 2차 이전 계획 전면 재검토 결의안 채택",
+            url="https://example.com/no-bracket/reg-3",
+            source="경남신문",
+            summary="경남도의회가 제2차 공공기관 지방이전 계획의 재검토를 촉구하는 결의안을 본회의에서 의결했다. " * 2,
+            category="regional_politics",
+            importance=4,
+            scope="gyeongnam",
+            response_needed="none",
+        ),
+        Article(
+            title="쉬운 우리말 내세운 2027년 기자수첩, 넘기다 실망한 이유",
+            url="https://example.com/no-bracket/reg-4",
+            source="오마이뉴스",
+            summary="올해 발간된 우리말 안내 수첩의 표기 오류와 개선 과제를 취재한 기획 기사다. " * 2,
+            category="climate",
+            importance=4,
+            scope="gyeongnam",
+            response_needed="none",
+        ),
+    ]
+
+    for op in bracketless_opinions:
+        assert _is_editorial_title(op.title), f"사설·칼럼 말머리로 판별되어야 함: {op.title}"
+    for reg in regular_articles:
+        assert not _is_editorial_title(reg.title), f"일반 보도를 사설·칼럼으로 오탐하면 안 됨: {reg.title}"
+
+    sections = build_sections(
+        bracketless_opinions + regular_articles,
+        active_sections={1, 2, 5, 6},
+        min_importance=4,
+        max_items=6,
+        min_per_section=1,
+        max_per_section=5,
+        max_opinion_items=2,
+        opinion_config=opinion_cfg,
+    )
+
+    selected_primaries = [g.primary for s in sections for g in s.groups]
+    opinion_selected = [a for a in selected_primaries if is_opinion_title(a.title, opinion_cfg)]
+    regular_selected = [a for a in selected_primaries if not is_opinion_title(a.title, opinion_cfg)]
+
+    assert len(selected_primaries) == 6
+    assert len(opinion_selected) == 2
+    assert len(regular_selected) == 4
+    assert {a.url for a in regular_selected} == {a.url for a in regular_articles}
