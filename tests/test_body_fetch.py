@@ -11,7 +11,15 @@ import httpx
 from loguru import logger
 
 from src import scrape
-from src.body_fetch import decode_html_bytes, extract_body_from_html, fetch_body_directly
+from src.body_fetch import (
+    CODE_OR_ERROR_BODY_REASON,
+    EMPTY_SHELL_BODY_REASON,
+    decode_html_bytes,
+    extract_body_from_html,
+    fetch_body_directly,
+    is_code_or_error_body,
+    is_empty_shell_body,
+)
 from src.collect import Article
 from src.scrape import (
     BODY_TRUNCATE_LENGTH,
@@ -20,7 +28,9 @@ from src.scrape import (
     JINA_ERROR_CIRCUIT_THRESHOLD,
     _clean_jina_markdown,
     build_jina_failure_alert,
+    detect_invalid_body_reason,
     enrich_articles_with_body,
+    enrich_primary_articles_for_summary,
     enrich_rss_articles_with_body,
     fetch_body_via_jina,
     is_security_block_page,
@@ -954,3 +964,355 @@ def test_원문_HTML_작성일_추출_및_구기사_메타_기록():
     enrich_articles_with_body([old_art], _client(handler))
     assert old_art.origin_published_at == datetime(2023, 2, 13)
     assert is_stale_origin_article(old_art, max_age_days=365, now=datetime(2026, 12, 19)) is True
+
+
+# ── SQL·로그인 스크립트·서버 오류 및 빈 껍데기 본문 차단 ──────
+
+def test_로그인_스크립트_SQL_PHP_JSP_오류_본문을_판별하고_IT_기술기사는_오탐하지_않는다():
+    """urnews 사례 같은 로그인 JS·SQL 조각 및 PHP/JSP 오류는 차단하고, 일반 IT·보안 기사는 통과한다."""
+    # 1. 실제 발생 패턴(urnews): 로그인 API 스크립트 + document.location.href + SQL SELECT 조각
+    urnews_fragment = (
+        '<script type="text/javascript" src="http://m.urnews.co.kr/login_api.php"></script>\n'
+        '<script type="text/javascript">\n'
+        "  if(userid!='' && \"token123\"!=userid){\n"
+        '    document.location.href = "login_ok2.php?userid="+userid+"&login_go=%2Fdefault%2Fview.php";\n'
+        "  }\n"
+        "</script>\n"
+        "Select * from kb_part where idx="
+    )
+    # HTML 파서 단계에서도 <script> 블록을 제거해 정상 본문으로 통과시키지 않는다
+    assert extract_body_from_html(urnews_fragment) == ""
+    # 원시 문자열 자체가 본문으로 넘어온 경우에도 코드·오류 본문으로 판정한다
+    assert is_code_or_error_body(urnews_fragment) is True
+    assert detect_invalid_body_reason(urnews_fragment) == CODE_OR_ERROR_BODY_REASON
+
+    # 2. 다양한 SQL·JS·PHP·JSP·서버 오류 조각
+    assert is_code_or_error_body(
+        "SELECT id, title FROM news_board WHERE idx = 105093 ORDER BY idx DESC"
+    ) is True
+    assert is_code_or_error_body(
+        "You have an error in your SQL syntax; check the manual near "
+        "'INSERT INTO access_log (uid) VALUES (1)'"
+    ) is True
+    assert is_code_or_error_body(
+        "UPDATE board_news SET hit = hit + 1 WHERE idx = 10; DELETE FROM temp_sess WHERE id = 1;"
+    ) is True
+    assert is_code_or_error_body(
+        "function checkLogin(id) { var token = document.cookie; "
+        "if(token == '') { alert('로그인이 필요합니다'); window.location.href = '/login.php'; } }"
+    ) is True
+    assert is_code_or_error_body(
+        "alert('회원 전용 서비스입니다. 로그인 후 이용해 주세요.'); history.back(); location.href='/member/login.php';"
+    ) is True
+    assert is_code_or_error_body(
+        "Fatal error: Uncaught Error: Call to undefined function mysqli_query() "
+        "in /var/www/html/news/view.php on line 42 Stack trace: #0 /var/www/html/index.php(10): include()"
+    ) is True
+    assert is_code_or_error_body(
+        "HTTP Status 500 – Internal Server Error java.lang.NullPointerException "
+        "at org.apache.jsp.news.view_jsp._jspService(view_jsp.java:148)"
+    ) is True
+    assert is_code_or_error_body("502 Bad Gateway nginx/1.24.0") is True
+
+    # 3. 일반 IT·보안·개발 기사는 단어가 1~2회 스쳐 지나가도 오탐하지 않는다
+    it_sql_news = (
+        "최근 국내 지역 언론사 누리집에서 SQL 인젝션 보안 취약점이 잇따라 확인됐다. "
+        "보안 전문가들은 입력창에 SELECT * FROM users WHERE id=1 같은 구문을 넣어 "
+        "회원 정보를 빼내는 공격에 대비해 입력값 검증을 강화해야 한다고 조언했다. "
+        "관계 당국도 영세 매체를 대상으로 긴급 보안 점검을 지원할 계획이다."
+    )
+    assert is_code_or_error_body(it_sql_news) is False
+
+    it_js_news = (
+        "웹 표준화 기구가 자바스크립트 엔진의 브라우저 보안 정책을 강화한다. "
+        "기존 웹페이지에서 쓰이던 window 접근과 alert 알림창 남용을 줄이고 "
+        "function 선언 구조와 비동기 실행 효율을 개선하는 것이 핵심이다. "
+        "국내 개발 업계는 공공 포털 호환성 점검이 필요하다고 밝혔다."
+    )
+    assert is_code_or_error_body(it_js_news) is False
+
+    it_java_exception_news = (
+        "공공기관 차세대 행정망 접속 장애의 원인이 java.lang.NullPointerException 예외 처리 누락으로 밝혀졌다. "
+        "담당 부처는 장애 발생 두 시간 만에 긴급 패치를 적용해 서비스를 정상화했다. "
+        "감사 부서는 배포 전 자동 검증 절차를 강화하겠다고 설명했다."
+    )
+    assert is_code_or_error_body(it_java_exception_news) is False
+
+
+def test_KBS_빈_본문_껍데기_HTML과_메타_위젯_본문을_차단하고_정상_KBS_기사는_추출한다():
+    """KBS 뉴스 빈 본문 껍데기는 추출·검증 단계 모두에서 걸러내고, 실제 본문이 있는 KBS 기사는 정상 추출한다."""
+    title = "거제 조선소 노동자 작업 중 추락 사망"
+
+    def _kbs_shell_html(inner_body_html: str) -> str:
+        return (
+            "<!doctype html><html><head><meta charset='utf-8'></head><body>"
+            "<main id='contents'><div class='contents-layout'>"
+            "<div class='contents-main'>"
+            "<h2 class='blind'>기사 본문 영역</h2>"
+            "<div class='view-headline view-box'>"
+            f"<h4 class='headline-title'>{title}</h4>"
+            "<div class='dates'><em class='input-date'>입력 2026.12.25 (21:49)</em>"
+            "<em class='edit-date'>수정 2026.12.25 (22:03)</em></div></div>"
+            "<div class='view-article view-box'>"
+            "<div class='prev-next-links'>"
+            "<a class='prev-link' href='/1'>이전 경남 전역 한파주의보</a>"
+            "<a class='next-link' href='/2'>다음 공공기관 이전 재검토 촉구</a></div>"
+            f"<div class='detail-body font-size' id='cont_newstext'>{inner_body_html}</div>"
+            "<div class='artical-btm'>■ 제보하기 ▷ 카카오톡 : 'KBS제보' 검색, 채널 추가 "
+            "▷ 전화 : 02-781-1234 ▷ 이메일 : kbs1234@kbs.co.kr "
+            "▷ 유튜브, 네이버, 다음에서도 KBS뉴스를 구독해주세요!</div></div>"
+            "<div id='mailHtmlContentsTop' style='display: none'>"
+            f"<ul class='subjectArea_print'><li>{title} 입력 2026-12-25 21:49:19</li></ul></div>"
+            "<div class='view-article-like view-box'>"
+            "<h4 class='title'>이 기사가 좋으셨다면</h4>"
+            "<ul class='like-btns'><li>좋아요 0</li><li>응원해요 0</li><li>후속 원해요 0</li></ul></div>"
+            "<div class='view-hot-click view-box'><h4>오늘의 핫 클릭</h4>"
+            "<p class='sub-title'>실시간 뜨거운 관심을 받고 있는 뉴스</p></div>"
+            "</div>"
+            "<div class='contents-side'>"
+            "<div class='side-headline view-box'><h4>헤드라인</h4>"
+            "<a href='/h1'>타 지역 헤드라인 뉴스 제목 하나</a>"
+            "<a href='/h2'>타 지역 헤드라인 뉴스 제목 둘</a></div>"
+            "<div class='side-most-viewed view-box'><h4>많이 본 뉴스</h4>"
+            "<div>각 플랫폼에서 최근 1시간 동안 많이 본 KBS 기사를 제공합니다. "
+            "준비중입니다. 준비중입니다. 준비중입니다.</div></div>"
+            "</div></div></main></body></html>"
+        )
+
+    # 1. 본문 컨테이너가 비어 있는 KBS 기사 페이지 → HTML 추출 결과가 빈 문자열
+    empty_kbs_html = _kbs_shell_html("<!-- 서비스 기사 -->\n\n")
+    assert extract_body_from_html(empty_kbs_html) == ""
+
+    # 2. 본문 컨테이너에 실제 기사 문장이 있는 정상 KBS 페이지 → 잡글 없이 본문만 추출
+    real_kbs_html = _kbs_shell_html(
+        "25일 오후 거제 한 조선소 현장에서 협력업체 소속 50대 노동자가 작업 중 추락해 병원으로 옮겨졌으나 숨졌습니다."
+        "<br /><br />경찰과 고용노동부는 현장 안전 수칙 준수 여부와 정확한 사고 경위를 조사하고 있습니다."
+    )
+    extracted_real = extract_body_from_html(real_kbs_html)
+    assert "협력업체 소속 50대 노동자" in extracted_real
+    assert "제보하기" not in extracted_real
+    assert "준비중입니다" not in extracted_real
+    assert is_empty_shell_body(extracted_real, title=title) is False
+
+    # 3. 다른 포털이나 Jina를 통해 600자+ 빈 껍데기 텍스트가 그대로 넘어와도 실패 판정
+    raw_shell_text = (
+        f"기사 본문 영역 뉴스9(창원) {title} 입력 2026.12.25 (21:49) 수정 2026.12.25 (22:03) "
+        "이전 경남 전역 한파주의보…강풍 주의 공공기관 이전 재검토 촉구 다음 "
+        "■ 제보하기 ▷ 카카오톡 : 'KBS제보' 검색, 채널 추가 ▷ 전화 : 02-781-1234 "
+        "▷ 이메일 : kbs1234@kbs.co.kr ▷ 유튜브, 네이버, 다음에서도 KBS뉴스를 구독해주세요! "
+        f"{title} 입력 2026-12-25 21:49:19 수정 2026-12-25 22:03:34 뉴스9(창원) "
+        "이 기사가 좋으셨다면 좋아요 0 응원해요 0 후속 원해요 0 창원-주요뉴스 더보기 "
+        "오늘의 핫 클릭 실시간 뜨거운 관심을 받고 있는 뉴스 헤드라인 "
+        "수도권 눈 예보 제설 비상근무 암 사망률 최저 수준 "
+        "많이 본 뉴스 각 플랫폼에서 최근 1시간 동안 많이 본 KBS 기사를 제공합니다. "
+        "준비중입니다. 준비중입니다. 준비중입니다."
+    )
+    assert is_empty_shell_body(raw_shell_text, title=title) is True
+    assert detect_invalid_body_reason(raw_shell_text, title=title) == EMPTY_SHELL_BODY_REASON
+
+    # 4. 삭제·회원전용 안내 페이지는 차단하고, 정상 기사 본문+하단 제보 문구는 허용
+    assert is_empty_shell_body(
+        "삭제되었거나 존재하지 않는 기사입니다. 많이 본 뉴스 실시간 주요뉴스",
+        title="삭제된 기사",
+    ) is True
+    normal_with_footer = (
+        f"{SYNTHETIC_PARAGRAPH} "
+        "■ 제보하기 ▷ 카카오톡 : 'KBS제보' 검색, 채널 추가 ▷ 전화 : 02-781-1234 "
+        "▷ 유튜브, 네이버, 다음에서도 KBS뉴스를 구독해주세요!"
+    )
+    assert is_empty_shell_body(normal_with_footer, title="정상 기사 제목") is False
+
+
+def test_직접읽기_코드오류_및_빈껍데기시_Jina_보조시도후_실패하면_회로차단없이_미리보기를_보존한다(monkeypatch):
+    """직접 읽기가 코드·오류/빈 껍데기이면 Jina 보조를 시도하고, Jina도 동일하면 실패 처리하되 Jina 회로 차단기는 열지 않는다."""
+    monkeypatch.setattr(scrape, "JINA_RATE_LIMIT_SLEEP", 0)
+    monkeypatch.setattr(scrape, "DIRECT_FETCH_SLEEP", 0)
+
+    # 1. 직접 읽기 SQL/로그인 스크립트(div 안에 감싸진 형태) → Jina 보조가 정상 본문을 반환하면 성공
+    sql_wrapped_html = (
+        "<html><body><div class='article_body'>"
+        "if(userid!='') { document.location.href = 'login_ok2.php?userid='+userid; } "
+        "Select * from kb_part where idx=105093 and status='Y' order by idx desc"
+        "</div></body></html>"
+    )
+    jina_ok_md = f"Title: 정상 복구 기사\nMarkdown Content:\n{SYNTHETIC_PARAGRAPH}\n"
+    calls_1: list[str] = []
+
+    def handler_jina_recovers(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        calls_1.append(url)
+        if url.startswith(JINA_BASE_URL):
+            return httpx.Response(200, text=jina_ok_md)
+        return httpx.Response(200, text=sql_wrapped_html, headers={"content-type": "text/html; charset=utf-8"})
+
+    art_recover = _article("지역신문", 1, domain="www.urnews.co.kr")
+    stats_1 = enrich_articles_with_body([art_recover], _client(handler_jina_recovers))
+
+    assert len(calls_1) == 2
+    assert calls_1[1].startswith(JINA_BASE_URL)
+    assert stats_1.succeeded == 1
+    assert stats_1.direct_failed == 1
+    assert stats_1.jina_succeeded == 1
+    assert "합성 테스트 문장입니다." in art_recover.summary
+
+    # 2. 직접 읽기와 Jina 보조가 모두 코드·오류/빈 껍데기이면 최종 실패 + 기존 미리보기 보존 + Jina 회로 차단기 미작동
+    shell_jina_md = (
+        "Title: 거제 조선소 노동자 작업 중 추락 사망\n"
+        "URL Source: https://news.kbs.co.kr/news/view.do?ncd=8748636\n"
+        "Markdown Content:\n"
+        "기사 본문 영역 뉴스9(창원) 거제 조선소 노동자 작업 중 추락 사망 "
+        "입력 2026.12.25 (21:49) 수정 2026.12.25 (22:03)\n"
+        "■ 제보하기 ▷ 카카오톡 : 'KBS제보' 검색, 채널 추가 ▷ 전화 : 02-781-1234 "
+        "▷ 유튜브, 네이버, 다음에서도 KBS뉴스를 구독해주세요!\n"
+        "이 기사가 좋으셨다면 좋아요 0 응원해요 0 후속 원해요 0\n"
+        "많이 본 뉴스 각 플랫폼에서 최근 1시간 동안 많이 본 KBS 기사를 제공합니다. "
+        "준비중입니다. 준비중입니다. 준비중입니다.\n"
+    )
+    shell_html = f"<html><body><div class='article_body'>{shell_jina_md}</div></body></html>"
+
+    def handler_both_invalid(req: httpx.Request) -> httpx.Response:
+        if str(req.url).startswith(JINA_BASE_URL):
+            return httpx.Response(200, text=shell_jina_md)
+        return httpx.Response(200, text=shell_html, headers={"content-type": "text/html; charset=utf-8"})
+
+    client_invalid = _client(handler_both_invalid)
+    # fetch_body_via_jina 단독 호출도 빈 껍데기 본문으로 실패 반환
+    j_body, j_status, j_reason = fetch_body_via_jina(
+        "https://news.kbs.co.kr/news/view.do?ncd=8748636", client_invalid
+    )
+    assert j_body == ""
+    assert j_status == "error"
+    assert j_reason == EMPTY_SHELL_BODY_REASON
+
+    # 연속 6건이 대상 사이트 빈 껍데기여도 Jina 회로 차단기는 열리지 않는다
+    original_preview = "거제 조선소 노동자 추락 사고 속보..."
+    articles = [
+        Article(
+            title="거제 조선소 노동자 작업 중 추락 사망",
+            url=f"https://news.kbs.co.kr/news/view.do?ncd=874863{i}",
+            source="구글알리미-경남노동",
+            summary=original_preview,
+        )
+        for i in range(6)
+    ]
+    stats_2 = enrich_articles_with_body(articles, client_invalid, min_summary_length=400)
+    assert stats_2.attempted == 6
+    assert stats_2.failed == 6
+    assert stats_2.direct_failed == 6
+    assert stats_2.jina_failed == 6
+    assert stats_2.circuit_opened is False
+    assert stats_2.reasons[EMPTY_SHELL_BODY_REASON] == 6
+    assert all(a.summary == original_preview for a in articles)
+
+
+def test_본문_오류_및_빈껍데기_실패시_묶음_대표교체와_단독기사_발송제외가_연동된다(monkeypatch):
+    """Step 5-b 파이프라인에서 KBS 빈 껍데기는 묶음 내 정상 기사로 교체되고, urnews 오류 단독 기사는 제외된다."""
+    from src.section_builder import (
+        ArticleGroup,
+        Section,
+        filter_unusable_groups,
+        replace_failed_primary_articles,
+    )
+
+    monkeypatch.setattr(scrape, "JINA_RATE_LIMIT_SLEEP", 0)
+    monkeypatch.setattr(scrape, "DIRECT_FETCH_SLEEP", 0)
+
+    urnews_raw = (
+        '<script type="text/javascript" src="http://m.urnews.co.kr/login_api.php"></script>'
+        '<script type="text/javascript">if(userid!=""){document.location.href="login_ok2.php?userid="+userid;}</script>'
+        "Select * from kb_part where idx="
+    )
+    kbs_empty_html = (
+        "<html><body><main id='contents'>"
+        "<div class='detail-body' id='cont_newstext'></div>"
+        "<div class='artical-btm'>■ 제보하기 ▷ 카카오톡 : 'KBS제보' 검색, 채널 추가 "
+        "▷ 유튜브, 네이버, 다음에서도 KBS뉴스를 구독해주세요!</div>"
+        "<div class='side-most-viewed'>많이 본 뉴스 준비중입니다. 준비중입니다.</div>"
+        "</main></body></html>"
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if url.startswith(JINA_BASE_URL):
+            return httpx.Response(401, text="blocked")
+        if "urnews.co.kr" in url:
+            return httpx.Response(200, text=urnews_raw, headers={"content-type": "text/html; charset=utf-8"})
+        if "news.kbs.co.kr" in url:
+            return httpx.Response(200, text=kbs_empty_html, headers={"content-type": "text/html; charset=utf-8"})
+        return httpx.Response(
+            200,
+            text=_html_page(f"<div class='article_body'><p>{SYNTHETIC_PARAGRAPH}</p></div>"),
+            headers={"content-type": "text/html; charset=utf-8"},
+        )
+
+    client = _client(handler)
+
+    # 사례 1: KBS 빈 껍데기 대표 기사 + 같은 사건 정상 본문 관련 기사 묶음
+    kbs_primary = Article(
+        title="거제 조선소 노동자 작업 중 추락 사망",
+        url="https://news.kbs.co.kr/news/view.do?ncd=8748636",
+        source="구글알리미-경남노동",
+        summary="거제 조선소 노동자 작업 중 추락 사망...",
+        category="labor",
+        importance=5,
+        scope="gyeongnam",
+    )
+    good_related = Article(
+        title="거제 조선소서 하청 노동자 추락 숨져…노동부 조사 착수",
+        url="https://www.idomin.com/news/articleView.html?idxno=999001",
+        source="경남도민일보",
+        summary=SYNTHETIC_PARAGRAPH,
+        category="labor",
+        importance=4,
+        scope="gyeongnam",
+    )
+
+    # 사례 2: urnews 로그인/SQL 오류 단독 비신뢰 구글알리미 기사
+    urnews_solo = Article(
+        title="경남도의원 의정활동 보고",
+        url="http://www.urnews.co.kr/default/index_view_page.php?idx=105093",
+        source="구글알리미-경남도의회",
+        summary="경남도의원 의정활동 보고...",
+        category="regional_politics",
+        importance=4,
+        scope="gyeongnam",
+    )
+
+    group_kbs = ArticleGroup(primary=kbs_primary, related=[good_related])
+    group_urnews = ArticleGroup(primary=urnews_solo, related=[])
+    sections = [
+        Section(
+            number=1,
+            emoji="💼",
+            name="노동·파업·산재",
+            groups=[group_kbs],
+            articles=[kbs_primary, good_related],
+        ),
+        Section(
+            number=6,
+            emoji="🗳",
+            name="경남 지역 정치·선거",
+            groups=[group_urnews],
+            articles=[urnews_solo],
+        ),
+    ]
+
+    enrich_fn = lambda cands: enrich_primary_articles_for_summary(cands, client=client)
+    enrich_fn([g.primary for s in sections for g in s.groups])
+
+    # 둘 다 본문 보완 실패로 원문을 덮어쓰지 않음
+    assert kbs_primary.body_fetched is False
+    assert urnews_solo.body_fetched is False
+    assert "Select * from" not in urnews_solo.summary
+    assert "제보하기" not in kbs_primary.summary
+
+    # 묶음 내 정상 기사로 대표 교체
+    replaced = replace_failed_primary_articles(sections, enrich_fn=enrich_fn)
+    assert replaced == 1
+    assert group_kbs.primary is good_related
+
+    # 단독 본문 실패 비신뢰 구글 기사(urnews)는 발송 제외
+    updated_sections, dropped = filter_unusable_groups(sections, trusted_sources={"경남도민일보"})
+    assert len(updated_sections) == 1
+    assert updated_sections[0].groups[0].primary is good_related
+    assert urnews_solo in dropped

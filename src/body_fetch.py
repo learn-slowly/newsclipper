@@ -90,26 +90,34 @@ BLOCK_TAGS = {
 CANDIDATE_TAGS = {"article", "main", "section", "div", "td"}
 
 # 기사 본문 영역에 흔히 쓰이는 id·class 패턴 (한국 언론사·지자체 포털 포함)
+# 주의: view-article-like 등 좋아요/공유/하단 위젯은 본문으로 오인하지 않도록 제외한다.
 STRONG_BODY_RE = re.compile(
     r"(?:article[_-]?(?:body|text|txt|cont|content|view)"
-    r"|view[_-]?(?:cont|content|con|body|article|text|txt)"
+    r"|view[_-]?(?:cont|content|con|body|article(?![_-]?(?:like|btn|share|sns|comment|reaction|btm|bottom|footer|nav|menu))|text|txt)"
     r"|news[_-]?(?:body|cont|content|text|txt|area|view)"
     r"|(?:body|post|entry|story|detail|board|bbs)[_-]?(?:cont|content|body|text|view)"
-    r"|cont_cont|bod_view|vcontent|fontszarea|articlebody|articletext"
+    r"|cont_newstext|cont_cont|bod_view|vcontent|fontszarea|articlebody|articletext"
     r"|newsbody|newscontent|viewcont)",
     re.I,
 )
 
-# 메뉴·댓글·관련기사·광고 등 본문 밖 노이즈 영역을 가리키는 id·class 패턴
+# 메뉴·댓글·관련기사·광고·위젯 등 본문 밖 노이즈 영역을 가리키는 id·class 패턴
 NOISE_RE = re.compile(
     r"(?:^|[\s_-])(?:gnb|lnb|snb|nav|navbar|menu|sitemap|breadcrumb|footer|copyright|"
     r"sidebar|aside|comment|comments|reply|related|relation|recommend|ranking|popular|"
     r"share|sns|social|banner|ads|advert|popup|modal|login|byline|reporter|journalist|"
-    r"writer|caption|toolbar|paging|pagination|hashtag|taglist|prevnext)(?:$|[\s_-])"
+    r"writer|caption|toolbar|paging|pagination|hashtag|taglist|prevnext|blind|reaction)(?:$|[\s_-])"
     r"|ad[_-]|[_-]ad(?:$|[\s_-])|news[_-]?list|more[_-]?news|hot[_-]?news"
-    r"|best[_-]?news|photo[_-]?desc|img[_-]?desc",
+    r"|best[_-]?news|photo[_-]?desc|img[_-]?desc"
+    r"|prev[_-]?next|sr[_-]?only|screen[_-]?reader"
+    r"|contents?[_-]?side|side[_-]?(?:bar|headline|most|news|box|wrap|area|menu|list)"
+    r"|most[_-]?viewed|hot[_-]?click|like[_-]?btn|article[_-]?like"
+    r"|artic(?:le|al)[_-]?btm|region[_-]?news",
     re.I,
 )
+
+# 인라인 스타일로 화면에 숨겨진 요소(인쇄·메일용 숨김 영역, 팝업 등) 판별
+HIDDEN_STYLE_RE = re.compile(r"(?:^|;)\s*display\s*:\s*none\b", re.I)
 
 # 한국어·일반 문장 종결 신호 (메뉴 목록 대신 실제 기사 문장을 고르기 위한 가중치)
 SENTENCE_END_RE = re.compile(r"(?:[다요까죠]\.|[다요까죠][\"'”’]|\.\s)")
@@ -119,7 +127,176 @@ JSONLD_SCRIPT_RE = re.compile(
 )
 META_TAG_RE = re.compile(r"<meta\s+[^>]+>", re.I)
 ATTR_RE = re.compile(r"([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')")
-HTML_TAG_HINT_RE = re.compile(r"<(?:html|body|div|p|article|main|section|meta)\b", re.I)
+HTML_TAG_HINT_RE = re.compile(
+    r"<(?:html|head|title|body|div|p|article|main|section|meta|script|style|noscript|iframe|form|table)\b",
+    re.I,
+)
+
+# ── 비정상 본문(코드·오류·빈 껍데기) 판별 설정 ───────────────
+CODE_OR_ERROR_BODY_REASON = "코드·오류 본문"
+EMPTY_SHELL_BODY_REASON = "빈 껍데기 본문"
+
+# 코드/오류 본문 판정 임계값 (일반 IT·기술 기사 오탐 방지용 복합 조건)
+CODE_PROTECT_MIN_CHARS = 150           # 단건 기술 용어 인용을 보호할 한국어 기사 최소 길이
+CODE_PROTECT_MIN_SENTENCES = 2         # 단건 기술 용어 인용을 보호할 최소 서술 문장 수
+CODE_PROTECT_HANGUL_RATIO = 0.45       # 정상 한국어 기사 본문 보호용 한글 비율
+CODE_LOW_HANGUL_RATIO = 0.30           # 영문·코드 위주 응답 판별용 낮은 한글 비율
+CODE_SHORT_SQL_MAX_CHARS = 300         # 짧은 SQL 조각 단독 판별 상한 길이
+CODE_RAW_TAG_MAX_CHARS = 600           # 원시 <script>/<?php 태그 유출 시 짧은 페이지 판별 상한
+CODE_JS_PAIR_HANGUL_RATIO = 0.50       # JS 코드 신호 2개 이상일 때 허용할 한글 비율 상한
+CODE_MULTI_HANGUL_RATIO = 0.55         # 3개 이상 코드 신호일 때 허용할 한글 비율 상한
+CODE_STRONG_HIT_THRESHOLD = 4          # 서로 다른 코드·오류 신호가 이 이상이면 무조건 비정상 판정
+
+# 빈 껍데기(메타·메뉴·반복 안내 위주) 본문 판정 임계값
+SHELL_MIN_TITLE_STRIP_CHARS = 8        # 본문에서 제목 반복 문구를 걷어낼 최소 제목 길이
+SHELL_EMPTY_RESIDUAL_CHARS = 40        # 제목·날짜·안내 제거 후 남은 글자가 이 미만이면 빈 껍데기
+SHELL_LOW_RESIDUAL_CHARS = 60          # 안내/위젯 신호가 함께 있을 때 실질 내용 부족 기준
+SHELL_UNAVAILABLE_MAX_CHARS = 120      # 삭제·권한·로그인 안내 페이지의 잔여 텍스트 상한
+SHELL_HIGH_BOILERPLATE_RATIO = 0.60    # 안내·메타·제목이 차지하는 비율 상한 (신호 3개 이상일 때)
+SHELL_HIGH_BOILERPLATE_MAX_RESIDUAL = 150
+
+# SQL 구문 패턴 (실제 쿼리 구조만 매칭해 일반 단어 'select', 'update' 단독 등장 오탐 방지)
+SQL_STATEMENT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bSELECT\s+(?:\*|[\w.`\"',()\s]{1,80}?)\s+FROM\s+[a-zA-Z_][\w.`]*", re.I),
+    re.compile(r"\bINSERT\s+INTO\s+[a-zA-Z_][\w.`]*\s*(?:\([^)]*\))?\s*VALUES\b", re.I),
+    re.compile(r"\bUPDATE\s+[a-zA-Z_][\w.`]*\s+SET\s+[a-zA-Z_][\w.`]*\s*=", re.I),
+    re.compile(r"\bDELETE\s+FROM\s+[a-zA-Z_][\w.`]*(?:\s+WHERE\b)?", re.I),
+    re.compile(r"\b(?:CREATE|ALTER|DROP)\s+TABLE\s+[a-zA-Z_][\w.`]*", re.I),
+)
+SQL_ERROR_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"you have an error in your sql syntax", re.I),
+    re.compile(r"\bSQLSTATE\[[0-9A-Za-z]+\]", re.I),
+    re.compile(r"\bORA-\d{4,5}\b"),
+    re.compile(r"\bmysql(?:i)?_(?:query|connect|fetch|error|num_rows)\b", re.I),
+    re.compile(r"\b(?:PDOException|SQLException|MySQLSyntaxErrorException)\b", re.I),
+    re.compile(r"syntax error at or near\s+[\"']", re.I),
+)
+
+# 로그인·자바스크립트 코드 조각 패턴 (함수 호출·할당·DOM 접근 구조만 매칭)
+RAW_SCRIPT_TAG_RE = re.compile(r"</?script\b", re.I)
+JS_CODE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    RAW_SCRIPT_TAG_RE,
+    re.compile(r"\bfunction(?:\s+[a-zA-Z_$][\w$]*)?\s*\([^)]{0,80}\)\s*\{?", re.I),
+    re.compile(r"\b(?:var|let|const)\s+[a-zA-Z_$][\w$]*\s*="),
+    re.compile(
+        r"\bdocument\.(?:location|getElementById|querySelector|cookie|write|forms|title|domain|referrer|body)\b"
+    ),
+    re.compile(
+        r"\bwindow\.(?:location|open|onload|addEventListener|history|alert)\b"
+    ),
+    re.compile(r"\blocation\.(?:href|replace|assign|reload)\b"),
+    re.compile(r"\balert\s*\("),
+    re.compile(r"\bhistory\.(?:back|go)\s*\("),
+    re.compile(r"\b(?:if|for|while)\s*\([^)]{1,120}\)\s*\{"),
+    re.compile(r"\b(?:login_api|login_ok\w*|login_check|login_go|member_login)\.(?:php|jsp|asp|do)\b", re.I),
+    re.compile(r"[?&](?:userid|user_id|login_go|return_url)=", re.I),
+)
+
+# PHP·JSP·ASP·웹서버 오류 및 원시 서버 코드 유출 패턴
+RAW_SERVER_CODE_RE = re.compile(r"<\?php\b|<%@\s*page\b", re.I)
+SERVER_ERROR_PATTERNS: tuple[re.Pattern[str], ...] = (
+    RAW_SERVER_CODE_RE,
+    re.compile(
+        r"\b(?:Fatal error|Parse error|Warning|Notice|Deprecated)\s*:\s*"
+        r"(?:Uncaught\s+\w+|Call to undefined|Cannot redeclare|syntax error|"
+        r"mysqli?_|include|require|Undefined (?:variable|index|array key)|"
+        r"Trying to access array offset)",
+        re.I,
+    ),
+    re.compile(r"\.php\b[^\n]{0,80}\bon line\s+\d+\b", re.I),
+    re.compile(r"\bStack trace:\s*#\d+\b", re.I),
+    re.compile(r"\bHTTP Status\s+(?:4\d{2}|5\d{2})\s*[–—-]", re.I),
+    re.compile(
+        r"\b(?:java|javax|jakarta|org\.apache|org\.springframework)\.[\w.]+(?:Exception|Error)\b"
+    ),
+    re.compile(
+        r"\bat\s+(?:org\.apache|java|javax|jakarta|com|kr)\.[\w.$]+\([\w.]+\.(?:java|jsp):\d+\)"
+    ),
+    re.compile(r"\bMicrosoft VBScript (?:runtime|compilation) error\b", re.I),
+    re.compile(r"\bADODB\.(?:Field|Connection|Recordset)\s+error\b", re.I),
+    re.compile(
+        r"\b(?:500 Internal Server Error|502 Bad Gateway|503 Service (?:Temporarily )?Unavailable|"
+        r"504 Gateway Time-?out|404 Not Found)\b",
+        re.I,
+    ),
+    re.compile(r"The requested URL [^\n]{1,120} was not found on this server", re.I),
+)
+
+# 삭제·존재하지 않음·로그인 전용 등 기사 부재 안내 문구
+UNAVAILABLE_ARTICLE_PHRASES: tuple[str, ...] = (
+    "삭제되었거나 존재하지 않는 기사",
+    "삭제된 기사입니다",
+    "존재하지 않는 기사",
+    "존재하지 않는 게시물",
+    "기사가 존재하지 않습니다",
+    "요청하신 페이지를 찾을 수 없습니다",
+    "페이지를 찾을 수 없습니다",
+    "잘못된 접근입니다",
+    "권한이 없습니다",
+    "로그인이 필요한 서비스",
+    "로그인 후 이용",
+    "유료 회원 전용",
+    "회원 전용 기사",
+    "기사 본문이 없습니다",
+)
+
+# 빈 껍데기 페이지에 반복 등장하는 메타·안내·위젯 신호 패턴 (범주별 1회 집계)
+SHELL_SIGNAL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"기사\s*본문\s*영역|본문\s*바로가기"),
+    re.compile(r"■?\s*제보하기|카카오톡\s*:\s*['\"]?kbs제보|구독해\s*주세요|채널\s*추가", re.I),
+    re.compile(r"이\s*기사가\s*좋으셨다면|좋아요\s*\d+\s*응원해요\s*\d+|후속\s*원해요\s*\d+"),
+    re.compile(
+        r"오늘의\s*핫\s*클릭|실시간\s*뜨거운\s*관심|많이\s*본\s*뉴스|가장\s*많이\s*본|"
+        r"주요뉴스\s*더보기|실시간\s*주요뉴스|관련\s*기사\s*더보기|함께\s*볼만한"
+    ),
+    re.compile(r"(?:준비\s*중입니다\.?\s*){2,}|로딩\s*중입니다\.?|콘텐츠를\s*불러오는\s*중"),
+    re.compile(r"무단\s*전재\s*및\s*재배포\s*금지|ai\s*학습\s*이용\s*금지|all\s*rights\s*reserved", re.I),
+    re.compile(r"(?:기사)?(?:입력|수정|등록|승인)\s*[:.]?\s*20\d{2}[./-]\d{1,2}[./-]\d{1,2}"),
+)
+
+# 실질 본문 길이를 재기 전에 걷어낼 안내·위젯·메타 조각 패턴
+SHELL_STRIP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # KBS 등 방송사 제보·구독 블록 통째 제거
+    re.compile(
+        r"■?\s*제보하기.*?(?:구독해\s*주세요!?|채널\s*추가|kbs\.co\.kr|jebo)",
+        re.I,
+    ),
+    # 기사 반응 버튼 영역
+    re.compile(
+        r"이\s*기사가\s*좋으셨다면(?:\s*(?:좋아요|응원해요|후속\s*원해요|추천해요|화나요|슬퍼요)\s*\d+)*"
+    ),
+    re.compile(r"(?:좋아요|응원해요|후속\s*원해요|추천해요|화나요|슬퍼요)\s*\d+"),
+    # 많이 본 뉴스·핫 클릭·주요뉴스 안내 문구
+    re.compile(r"많이\s*본\s*뉴스\s*각\s*플랫폼에서[^\n.]{0,80}제공합니다\.?"),
+    re.compile(r"오늘의\s*핫\s*클릭\s*(?:실시간\s*뜨거운\s*관심을\s*받고\s*있는\s*뉴스)?"),
+    re.compile(r"[가-힣A-Za-z0-9]{1,10}\s*[-·]\s*주요뉴스\s*더보기"),
+    re.compile(r"기사\s*본문\s*영역|본문\s*바로가기|많이\s*본\s*뉴스|실시간\s*주요뉴스"),
+    re.compile(r"준비\s*중입니다\.?|로딩\s*중입니다\.?|콘텐츠를\s*불러오는\s*중\.?"),
+    # 저작권·입력/수정 날짜 메타·이메일·전화번호
+    re.compile(r"저작권자\s*[ⓒ©(c)]?\s*[^\n]{0,40}무단\s*전재\s*및\s*재배포\s*금지\.?", re.I),
+    re.compile(r"무단\s*전재\s*및\s*재배포\s*금지\.?|ai\s*학습\s*이용\s*금지\.?|all\s*rights\s*reserved\.?", re.I),
+    re.compile(
+        r"(?:기사)?(?:입력|수정|등록|승인)\s*[:.]?\s*20\d{2}[./-]\d{1,2}[./-]\d{1,2}"
+        r"(?:\s*\(?\d{1,2}:\d{2}(?::\d{2})?\)?)?"
+    ),
+    re.compile(r"조회수\s*:?\s*\d+"),
+    re.compile(r"[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}"),
+    re.compile(r"\b\d{2,4}-\d{3,4}-\d{4}\b"),
+    # 삭제·권한·로그인 안내 문구 자체
+    re.compile(
+        r"(?:삭제되었거나\s*존재하지\s*않는\s*기사|삭제된\s*기사입니다|존재하지\s*않는\s*(?:기사|게시물)|"
+        r"기사가\s*존재하지\s*않습니다|요청하신\s*페이지를\s*찾을\s*수\s*없습니다|"
+        r"페이지를\s*찾을\s*수\s*없습니다|잘못된\s*접근입니다|권한이\s*없습니다|"
+        r"로그인이\s*필요한\s*서비스입니다?|로그인\s*후\s*이용(?:해\s*주세요|가능합니다)?|"
+        r"유료\s*회원\s*전용(?:\s*기사)?입니다?|회원\s*전용\s*기사입니다?|기사\s*본문이\s*없습니다)\.? ?"
+    ),
+)
+
+# 제목 끝 ' - 매체명' / ' | 매체명' 꼬리표 제거용 (제목 반복 비교 정확도 향상)
+TITLE_SOURCE_SUFFIX_RE = re.compile(r"\s+[-|]\s+[^\s|\-]{2,20}$")
+
+# 실질 기사 문장 종결 판별 (한국어 서술 종결 또는 영문 문장 종결)
+PROSE_SENTENCE_END_RE = re.compile(r"(?:[다요까죠]\.|[다요까죠][\"'”’]|[a-z]{3,}\.\s)")
 
 # 본문 컨테이너 판정 임계값
 STRONG_MAX_LINK_DENSITY = 0.30    # 본문 후보의 최대 링크 텍스트 비율
@@ -239,11 +416,15 @@ class _ArticleHTMLParser(HTMLParser):
         if self.skip_start is not None:
             return
 
-        # 본문 패턴과 겹치지 않는 노이즈 영역만 통째로 건너뛴다
-        is_noise_ident = bool(
-            ident and NOISE_RE.search(ident) and not STRONG_BODY_RE.search(ident)
-        )
-        if tag in SKIP_TAGS or is_noise_ident:
+        # 본문 패턴과 겹치지 않는 노이즈·숨김 영역을 통째로 건너뛴다
+        is_strong_ident = bool(ident and STRONG_BODY_RE.search(ident))
+        is_noise_ident = bool(ident and NOISE_RE.search(ident) and not is_strong_ident)
+        style = attr_map.get("style", "")
+        is_hidden = (
+            "hidden" in attr_map
+            or bool(style and HIDDEN_STYLE_RE.search(style))
+        ) and not is_strong_ident
+        if tag in SKIP_TAGS or is_noise_ident or is_hidden:
             self.skip_start = len(self.tag_stack) - 1
             return
 
@@ -632,6 +813,168 @@ def extract_published_date_from_html(html_text: str) -> Optional[datetime]:
     return extract_explicit_date_from_text(plain_head)
 
 
+def _hangul_ratio(text: str) -> float:
+    """공백을 제외한 전체 글자 중 한글 음절 비율을 계산한다."""
+    non_space = [ch for ch in text if not ch.isspace()]
+    if not non_space:
+        return 0.0
+    hangul_count = sum(1 for ch in non_space if "가" <= ch <= "힣")
+    return hangul_count / len(non_space)
+
+
+def is_code_or_error_body(text: str) -> bool:
+    """추출된 본문이 SQL·로그인/JS 코드 조각·PHP/JSP/서버 오류인지 판별한다.
+
+    일반 IT·기술 기사가 본문에서 SQL이나 JavaScript 용어를 1~2회 언급하는 경우를
+    오탐하지 않도록, 실제 문법 구조 매칭·복수 신호 조합·한글 비율과 길이를 함께 확인한다.
+    """
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+
+    length = len(cleaned)
+    hangul_ratio = _hangul_ratio(cleaned)
+
+    sql_stmt_hits = sum(1 for pat in SQL_STATEMENT_PATTERNS if pat.search(cleaned))
+    sql_err_hits = sum(1 for pat in SQL_ERROR_PATTERNS if pat.search(cleaned))
+    sql_hits = sql_stmt_hits + sql_err_hits
+    js_hits = sum(1 for pat in JS_CODE_PATTERNS if pat.search(cleaned))
+    server_err_hits = sum(1 for pat in SERVER_ERROR_PATTERNS if pat.search(cleaned))
+
+    total_hits = sql_hits + js_hits + server_err_hits
+    if total_hits == 0:
+        return False
+
+    has_raw_code_tag = bool(
+        RAW_SCRIPT_TAG_RE.search(cleaned) or RAW_SERVER_CODE_RE.search(cleaned)
+    )
+
+    # 1. 본문에 원시 <script>, <?php, <%@ page 태그가 그대로 유출된 경우
+    if has_raw_code_tag and (
+        hangul_ratio < CODE_PROTECT_HANGUL_RATIO
+        or total_hits >= 2
+        or length < CODE_RAW_TAG_MAX_CHARS
+    ):
+        return True
+
+    # 2. PHP/JSP/ASP/DB 오류 메시지가 노출된 경우
+    #    단, 한글 비율·서술 문장이 충분한 한국어 기술 기사에서 예외·오류명을 1회만 단순 언급한 경우는 보호
+    if server_err_hits >= 1 or sql_err_hits >= 1:
+        prose_sentences = len(PROSE_SENTENCE_END_RE.findall(cleaned))
+        is_protected_tech_article = (
+            length >= CODE_PROTECT_MIN_CHARS
+            and hangul_ratio >= CODE_PROTECT_HANGUL_RATIO
+            and prose_sentences >= CODE_PROTECT_MIN_SENTENCES
+            and (server_err_hits + sql_err_hits) == 1
+            and js_hits == 0
+            and sql_stmt_hits == 0
+        )
+        if not is_protected_tech_article:
+            return True
+
+    # 3. 서로 다른 코드·SQL 신호가 복합적으로 겹친 경우
+    if total_hits >= CODE_STRONG_HIT_THRESHOLD:
+        return True
+    if total_hits >= 3 and hangul_ratio < CODE_MULTI_HANGUL_RATIO:
+        return True
+    if total_hits >= 2 and hangul_ratio < CODE_PROTECT_HANGUL_RATIO:
+        return True
+    if sql_hits >= 1 and js_hits >= 1 and hangul_ratio < CODE_MULTI_HANGUL_RATIO:
+        return True
+
+    # 4. SQL 쿼리 구문 단독이라도 한글 비율이 매우 낮거나 짧은 코드 조각이면 실패 판정
+    if sql_stmt_hits >= 1 and (
+        hangul_ratio < CODE_LOW_HANGUL_RATIO
+        or (hangul_ratio < CODE_PROTECT_HANGUL_RATIO and length < CODE_SHORT_SQL_MAX_CHARS)
+    ):
+        return True
+
+    # 5. 로그인 리다이렉트·alert 등 JS 코드 신호 2개 이상이 섞인 짧은/중간 페이지
+    if js_hits >= 2 and hangul_ratio < CODE_JS_PAIR_HANGUL_RATIO:
+        return True
+
+    return False
+
+
+def _strip_title_occurrences(text: str, title: str) -> str:
+    """본문 사본에서 기사 제목 반복 문구(매체 꼬리표 제거 버전 포함)를 걷어낸다."""
+    cleaned_title = re.sub(r"\s+", " ", (title or "").strip())
+    if len(cleaned_title) < SHELL_MIN_TITLE_STRIP_CHARS:
+        return text
+
+    variants = [cleaned_title]
+    without_suffix = TITLE_SOURCE_SUFFIX_RE.sub("", cleaned_title).strip()
+    if len(without_suffix) >= SHELL_MIN_TITLE_STRIP_CHARS and without_suffix not in variants:
+        variants.append(without_suffix)
+
+    result = text
+    for variant in variants:
+        result = result.replace(variant, " ")
+    return result
+
+
+def is_empty_shell_body(text: str, title: str = "") -> bool:
+    """추출된 본문이 실제 기사 문장 없이 제목·날짜·제보/위젯/메뉴 껍데기만 남았는지 판별한다.
+
+    정상 기사(짧은 보도자료·합성 테스트 문구 포함)를 오탐하지 않도록,
+    삭제·권한 안내 문구나 메타·위젯·반복 안내 신호가 실제로 감지되고
+    해당 껍데기를 걷어냈을 때 실질 기사 문장이 남지 않는 경우에만 True를 반환한다.
+    """
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if not cleaned:
+        return False
+
+    lowered = cleaned.lower()
+    has_unavailable_phrase = any(
+        phrase in lowered for phrase in UNAVAILABLE_ARTICLE_PHRASES
+    )
+    shell_signals = sum(1 for pat in SHELL_SIGNAL_PATTERNS if pat.search(cleaned))
+
+    # 제목·날짜·안내·위젯 문구를 걷어낸 뒤 실질 기사 내용만 남겨 검사한다
+    residual = _strip_title_occurrences(cleaned, title)
+    for pat in SHELL_STRIP_PATTERNS:
+        residual = pat.sub(" ", residual)
+    residual = re.sub(r"\s+", " ", residual).strip()
+
+    raw_non_space = len(re.sub(r"\s+", "", cleaned))
+    residual_non_space = len(re.sub(r"\s+", "", residual))
+    stripped_chars = max(0, raw_non_space - residual_non_space)
+    stripped_ratio = (stripped_chars / raw_non_space) if raw_non_space else 0.0
+    residual_sentences = len(PROSE_SENTENCE_END_RE.findall(residual))
+
+    # 1. 삭제·미존재·회원전용 안내 페이지에서 실질 기사 내용이 없는 경우
+    if has_unavailable_phrase and (
+        residual_non_space < SHELL_UNAVAILABLE_MAX_CHARS or residual_sentences == 0
+    ):
+        return True
+
+    # 2. 제목·날짜·안내 문구를 걷어내니 실질 텍스트가 거의 남지 않은 경우
+    if stripped_chars > 0 and residual_non_space < SHELL_EMPTY_RESIDUAL_CHARS:
+        return True
+    if (
+        shell_signals >= 1
+        and residual_non_space < SHELL_LOW_RESIDUAL_CHARS
+        and residual_sentences == 0
+    ):
+        return True
+
+    # 3. 제보·반응 버튼·핫클릭·많이 본 뉴스·'준비중입니다' 등 껍데기 신호가 2종 이상 겹치고
+    #    남은 텍스트에 실제 서술 문장이 전혀 없는 경우 (KBS 빈 기사 페이지 등)
+    if shell_signals >= 2 and residual_sentences == 0:
+        return True
+
+    # 4. 껍데기 신호가 3종 이상이고 안내·메타 비율이 압도적이며 실질 내용이 빈약한 경우
+    if (
+        shell_signals >= 3
+        and stripped_ratio >= SHELL_HIGH_BOILERPLATE_RATIO
+        and residual_sentences <= 1
+        and residual_non_space < SHELL_HIGH_BOILERPLATE_MAX_RESIDUAL
+    ):
+        return True
+
+    return False
+
+
 def _extract_body_from_response(
     response: httpx.Response,
     out_meta: Optional[dict] = None,
@@ -656,6 +999,10 @@ def _extract_body_from_response(
         if pub_dt is not None:
             out_meta["published_at"] = pub_dt
     body = extract_body_from_html(html_text)
+    if is_code_or_error_body(body):
+        return "", "error", CODE_OR_ERROR_BODY_REASON
+    if is_empty_shell_body(body):
+        return "", "error", EMPTY_SHELL_BODY_REASON
     return body, "ok", ""
 
 

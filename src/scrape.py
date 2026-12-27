@@ -22,7 +22,15 @@ import yaml
 from loguru import logger
 
 from src import MIN_CONTENT_LENGTH
-from src.body_fetch import fetch_body_directly, fetch_body_directly_with_browser_headers
+from src.body_fetch import (
+    CODE_OR_ERROR_BODY_REASON,
+    EMPTY_SHELL_BODY_REASON,
+    _hangul_ratio,
+    fetch_body_directly,
+    fetch_body_directly_with_browser_headers,
+    is_code_or_error_body,
+    is_empty_shell_body,
+)
 from src.collect import (
     Article,
     _legacy_ssl_context,
@@ -265,6 +273,12 @@ JINA_ALERT_TOP_REASONS = 3               # 알림에 보여줄 실패 이유 개
 # ── 보안 차단·봇 확인 페이지 판별 설정 ─────────────────────
 # Cloudflare·WAF·CAPTCHA 차단 화면이 500자 이상 텍스트로 내려와 정상 본문으로 오인되는 것을 막는다.
 SECURITY_BLOCK_REASON = "보안 차단 화면"
+# 대상 언론사 페이지 자체의 비정상 본문 판정 사유 (Jina 자체 장애로 오인해 회로 차단기를 열지 않음)
+INVALID_BODY_REASONS: frozenset[str] = frozenset({
+    SECURITY_BLOCK_REASON,
+    CODE_OR_ERROR_BODY_REASON,
+    EMPTY_SHELL_BODY_REASON,
+})
 SECURITY_BLOCK_MAX_SHORT_CHARS = 1200     # 영문 차단 화면으로 간주할 짧은 페이지 상한
 SECURITY_BLOCK_MAX_KO_SHORT_CHARS = 600   # 한글 차단 안내 화면으로 간주할 짧은 페이지 상한
 SECURITY_BLOCK_LONG_NEWS_CHARS = 1500     # 긴 한글 기사에서 영문 문구를 단순 인용한 예외 기준
@@ -1322,15 +1336,6 @@ def _clean_jina_markdown(text: str) -> str:
     return " ".join(cleaned_lines).strip()
 
 
-def _hangul_ratio(text: str) -> float:
-    """공백을 제외한 전체 글자 중 한글 음절 비율을 계산한다."""
-    non_space = [ch for ch in text if not ch.isspace()]
-    if not non_space:
-        return 0.0
-    hangul_count = sum(1 for ch in non_space if "가" <= ch <= "힣")
-    return hangul_count / len(non_space)
-
-
 def is_security_block_page(text: str) -> bool:
     """본문 추출 결과가 Cloudflare·WAF·CAPTCHA 등 보안 차단 화면인지 판별한다.
 
@@ -1373,6 +1378,20 @@ def is_security_block_page(text: str) -> bool:
         return True
 
     return False
+
+
+def detect_invalid_body_reason(text: str, title: str = "") -> str:
+    """추출된 본문이 보안 차단 화면·코드/오류 조각·빈 껍데기인지 검사해 실패 이유를 반환한다.
+
+    정상 기사 본문이면 빈 문자열("")을 반환한다.
+    """
+    if is_security_block_page(text):
+        return SECURITY_BLOCK_REASON
+    if is_code_or_error_body(text):
+        return CODE_OR_ERROR_BODY_REASON
+    if is_empty_shell_body(text, title=title):
+        return EMPTY_SHELL_BODY_REASON
+    return ""
 
 
 def _extract_jina_title(raw_text: str) -> str:
@@ -1426,6 +1445,9 @@ def fetch_body_via_jina(url: str, client: httpx.Client) -> tuple[str, str, str]:
     check_text = f"{jina_title}\n{body}".strip() if jina_title else body
     if is_security_block_page(body) or is_security_block_page(check_text):
         return "", "error", SECURITY_BLOCK_REASON
+    invalid_reason = detect_invalid_body_reason(body, title=jina_title)
+    if invalid_reason:
+        return "", "error", invalid_reason
     return body, "ok", ""
 
 
@@ -1642,9 +1664,14 @@ def enrich_articles_with_body(
             if direct_meta.get("published_at") is not None:
                 article.origin_published_at = direct_meta["published_at"]
 
-            if direct_status == "ok" and is_security_block_page(direct_body):
+            direct_invalid_reason = (
+                detect_invalid_body_reason(direct_body, title=article.title)
+                if direct_status == "ok"
+                else ""
+            )
+            if direct_invalid_reason:
                 stats.direct_failed += 1
-                direct_fail_reason = SECURITY_BLOCK_REASON
+                direct_fail_reason = direct_invalid_reason
                 if domain:
                     domain_consecutive_timeouts[domain] = 0
             elif direct_status == "ok" and len(direct_body) >= required_len:
@@ -1684,11 +1711,16 @@ def enrich_articles_with_body(
             used_jina = True
             jina_body, jina_status, jina_reason = fetch_body_via_jina(fetch_url, client)
 
-            if jina_status == "ok" and is_security_block_page(jina_body):
+            jina_invalid_reason = (
+                detect_invalid_body_reason(jina_body, title=article.title)
+                if jina_status == "ok"
+                else ""
+            )
+            if jina_invalid_reason:
                 stats.jina_failed += 1
                 consecutive_jina_blocks = 0
                 consecutive_jina_errors = 0
-                jina_fail_reason = SECURITY_BLOCK_REASON
+                jina_fail_reason = jina_invalid_reason
             elif jina_status == "ok" and len(jina_body) >= required_len:
                 consecutive_jina_blocks = 0
                 consecutive_jina_errors = 0
@@ -1711,8 +1743,8 @@ def enrich_articles_with_body(
                     consecutive_jina_blocks = 0
                     consecutive_jina_errors = 0
                     jina_fail_reason = f"본문 부족({len(jina_body)}자)"
-                elif jina_reason == SECURITY_BLOCK_REASON:
-                    # 대상 언론사의 보안 차단 화면 → Jina 자체 장애가 아니므로 연속 오류에 누적하지 않음
+                elif jina_reason in INVALID_BODY_REASONS:
+                    # 대상 언론사의 차단·오류·빈 껍데기 페이지 → Jina 자체 장애가 아니므로 연속 오류에 누적하지 않음
                     consecutive_jina_blocks = 0
                     consecutive_jina_errors = 0
                     jina_fail_reason = jina_reason
@@ -1760,8 +1792,13 @@ def enrich_articles_with_body(
             )
             if retry_meta.get("published_at") is not None:
                 article.origin_published_at = retry_meta["published_at"]
-            if retry_status == "ok" and is_security_block_page(retry_body):
-                retry_fail_reason = SECURITY_BLOCK_REASON
+            retry_invalid_reason = (
+                detect_invalid_body_reason(retry_body, title=article.title)
+                if retry_status == "ok"
+                else ""
+            )
+            if retry_invalid_reason:
+                retry_fail_reason = retry_invalid_reason
             elif retry_status == "ok" and len(retry_body) >= required_len:
                 stats.succeeded += 1
                 stats.direct_succeeded += 1
