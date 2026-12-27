@@ -570,3 +570,57 @@ def test_구글알리미_상단지역메뉴_조각과_경남근거없는_경남�
     assert seoulpn.scope == "national"
     assert real_gn_alert.importance == 4
     assert real_gn_alert.scope == "both"
+
+
+def test_대괄호_없는_칼럼_사설_기자수첩_말머리도_의견기사_상한에_걸리고_일반보도는_오탐하지_않는다():
+    """12/27 실사례: '현장칼럼-...' 등 대괄호 없는 시작 말머리도 4점 상한을 강제하고 일반 취재 보도는 오탐하지 않는다."""
+    config = load_keywords()
+    opinion_cfg = config["opinion_boost_cap"]
+
+    bracketless_opinion_titles = [
+        "현장칼럼-차트는 침묵하고 환자는 홀로 싸운다… 거대 병원의 오만, 무너지는 의료 신뢰",
+        "사설-경남소방과 창원소방 통합 전향적 검토를 - 경남도민신문",
+        "경남사설-공공기관 2차 이전 원칙 바로 세워야",
+        "데스크칼럼-지역 공공의료 확충 더 미룰 수 없다",
+        "데스크 칼럼: 경남 제조업 하청 노동 안전망 점검",
+        "의원칼럼: 지방의회 예산 심사의 책무",
+        "경남시론-부울경 광역교통망 어디로 가나",
+        "열린시론 | 지방소멸 시대 청년 정착 해법",
+        "시사칼럼 ㅣ 창원 산단 재생에너지 전환",
+        "경제인칼럼｜경남 조선업 인력난 해법",
+        "기자수첩-공공기관 이전 반발 정국의 본질",
+        "기자수첩 12·3 내란 첫 대법원 판결, 1997년보다 후퇴했다 권종술 기자",
+        "현장칼럼 차트는 침묵하고 환자는 홀로 싸운다",
+        "특별기고-기후위기 시대 석탄화력 정의로운 전환",
+        "독자투고: 시내버스 준공영제 개선 시급",
+        "기자의 시각-하청 노동자 안전망 왜 비어 있나",
+        "【기자칼럼/(주)코리아이글뉴스】지역 정치 혁신 과제",
+        "《칼럼》62년 희생도 모자라 또 주민들 울리는 한전 '고압선 족쇄'",
+        "[기자수첩] 174개 중 고작 6개… 공공기관 지방이전 논란",
+    ]
+    for title in bracketless_opinion_titles:
+        assert is_opinion_title(title, opinion_cfg), f"의견 말머리로 인식되어야 함: {title}"
+
+    # AI가 5점을 준 대괄호 없는 칼럼·사설도 모두 4점 상한이 강제된다
+    five_point_opinions = [_article(t, 5, "gyeongnam") for t in bracketless_opinion_titles]
+    apply_keyword_boost(five_point_opinions)
+    assert [a.importance for a in five_point_opinions] == [4] * len(bracketless_opinion_titles)
+
+    # 일반 취재 보도 제목은 오탐하지 않고 5점을 그대로 유지한다
+    straight_news_titles = [
+        "사설 구급차 불법 운행 적발…경남경찰 수사 착수",
+        "사설학원 강사 임금 체불 논란 확산",
+        "사설·공영 주차장 요금 체계 개편 논의",
+        "쉬운 우리말 내세운 2027년 기자수첩, 넘기다 실망한 이유",
+        "“독재 정권 농촌 수탈” 기고로 옥살이…고 김준기 교수 재심서 무죄",
+        "자위대원 사망 부른 ‘폭력 사설훈련’, 방위상만 몰랐나",
+        "‘알박기’로 100억 챙기고 ‘골목길 쪼개기’로 폭리…84명 세무조사",
+        "경남일보 칼럼 논란에 시의회 해명 발표",
+        "창원시의원, 5분 자유발언서 복지 예산 삭감 지적",
+    ]
+    for title in straight_news_titles:
+        assert not is_opinion_title(title, opinion_cfg), f"일반 보도를 오탐하면 안 됨: {title}"
+
+    five_point_straight = [_article(t, 5, "gyeongnam") for t in straight_news_titles]
+    apply_keyword_boost(five_point_straight)
+    assert [a.importance for a in five_point_straight] == [5] * len(straight_news_titles)
