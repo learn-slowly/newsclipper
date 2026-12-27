@@ -450,3 +450,28 @@ def test_분류는_Haiku_5_5로_허용된_값만_받고_캐시_할인을_비용�
     assert "temperature" not in kwargs
     assert result["tokens_in"] == 110  # 새 토큰 10 + 캐시 읽기 1000 × 0.1
     assert result["tokens_out"] == 5
+
+
+def test_분류_프롬프트에_경남핵심현안_대통령_중앙정부_공식반박_4점이상_기준이_있다():
+    """12/27 개선: 공공기관 2차 이전 등 경남 핵심 현안에 대한 대통령·중앙정부의 공식 반박·방침 발언 4점 이상 기준을 확인한다."""
+    prompt = PROMPT_PATH.read_text(encoding="utf-8")
+    assert "경남 핵심 현안(공공기관 2차 이전" in prompt
+    assert "대통령·중앙정부의 공식 반박·추진 방침·입장 발표" in prompt
+    assert "중요도 4점 이상" in prompt
+    assert "scope=both" in prompt
+    # 고정 system 프롬프트 규칙: 자리표시자를 추가하지 않는다
+    assert "{title}" not in prompt
+    assert "{summary}" not in prompt
+    assert "{source}" not in prompt
+
+    messages = build_classify_request(
+        Article(
+            title="이 대통령, 공공기관 지방이전에 “반발 이겨내고 필요한 일 하라고 국민이 권한 주신 것”",
+            url="http://example.com/relocation-rebuttal",
+            source="경향신문",
+            summary="이재명 대통령이 공공기관 지방이전을 둘러싼 반발과 관련해 반발을 이겨내고 필요한 일을 추진하겠다는 방침을 밝혔다.",
+        ),
+        prompt,
+    )
+    assert messages["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert "공공기관 지방이전" in messages["messages"][0]["content"]
