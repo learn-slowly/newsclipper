@@ -245,6 +245,11 @@ def _patch_pipeline(monkeypatch, tmp_path, articles, send_fn):
     monkeypatch.setattr(main_module, "scrape_all", lambda **kwargs: [])
     monkeypatch.setattr(main_module, "deduplicate_similar", lambda a: a)
     monkeypatch.setattr(main_module, "prefilter_articles", lambda a, s: (a, 0))
+    monkeypatch.setattr(
+        main_module,
+        "enrich_primary_articles_for_summary",
+        lambda cands, **kwargs: None,
+    )
     monkeypatch.setattr(main_module, "classify_articles", lambda a, k: (a, 0, 0))
     monkeypatch.setattr(main_module, "apply_keyword_boost", lambda a: a)
     monkeypatch.setattr(main_module, "apply_trusted_boost", lambda a, s: a)
@@ -1121,3 +1126,113 @@ async def test_run_alert_pipeline_blocks_duplicate_of_recent_briefing_but_allows
     assert rows[dup_of_briefing.url_hash] == 0
     assert rows[accident_progression.url_hash] == 1
     assert rows[unsent_briefing_topic.url_hash] == 1
+
+
+@pytest.mark.asyncio
+async def test_run_alert_pipeline_blocks_stale_untrusted_origin_article_and_allows_fresh_and_trusted(
+    monkeypatch, tmp_path
+):
+    """속보 점검 경로도 비신뢰 수집처 14일 이상 옛날 원문은 AI 분류 전에 차단하고 13일 이내·신뢰 매체는 발송한다."""
+    import sqlite3
+
+    kbs_old = Article(
+        title="창원 시내버스 총파업 돌입…준공영제 5년 갈등 - KBS 뉴스",
+        url="https://www.google.com/url?url=https://news.kbs.co.kr/news/pc/view/view.do?ncd=8526579",
+        source="구글알리미-창원",
+        summary="창원 시내버스 총파업 돌입 소식",
+        published_at=datetime(2026, 12, 27, 21, 15, 33),
+        importance=5,
+        classified_ok=True,
+    )
+    untrusted_15d = Article(
+        title="김해 산단 공장 중대재해 발생 - 지역뉴스",
+        url="https://www.google.com/url?url=https://example.com/gimhae-15d",
+        source="구글알리미-김해",
+        summary="입력 2026.12.13 김해 산단 중대재해 사고",
+        published_at=datetime(2026, 12, 27, 20, 0, 0),
+        importance=5,
+        classified_ok=True,
+    )
+    untrusted_13d_fresh = Article(
+        title="거제 조선소 중대재해 사고 발생 - 지역뉴스",
+        url="https://www.google.com/url?url=https://example.com/geoje-13d",
+        source="구글알리미-거제",
+        summary="거제 조선소 중대재해 속보",
+        published_at=datetime(2026, 12, 28, 8, 0, 0),
+        importance=5,
+        classified_ok=True,
+    )
+    trusted_article = Article(
+        title="양산 공장 직장폐쇄 단행",
+        url="https://www.idomin.com/news/articleView.html?idxno=99999",
+        source="경남도민일보",
+        summary="양산 공장 노사 갈등으로 직장폐쇄가 단행됐다.",
+        published_at=datetime(2026, 12, 28, 8, 30, 0),
+        origin_published_at=datetime(2026, 12, 1),
+        importance=5,
+        classified_ok=True,
+    )
+
+    storage = _patch_pipeline(
+        monkeypatch,
+        tmp_path,
+        [kbs_old, untrusted_15d, untrusted_13d_fresh, trusted_article],
+        _send_true,
+    )
+    monkeypatch.setattr(main_module, "get_now_kst", lambda: datetime(2026, 12, 28, 9, 0, tzinfo=KST))
+    monkeypatch.setattr(
+        main_module,
+        "load_feeds",
+        lambda: [{"name": "경남도민일보", "url": "https://idomin.com/rss", "trusted": True}],
+    )
+    monkeypatch.setattr(
+        main_module,
+        "load_keywords",
+        lambda: {
+            "urgent_keywords": ["총파업", "중대재해", "직장폐쇄"],
+            "collect_exclude": {"max_origin_age_days": 14},
+        },
+    )
+
+    enriched_urls: list[str] = []
+
+    def fake_enrich(cands, **kwargs):
+        for a in cands:
+            enriched_urls.append(a.url)
+            if a is kbs_old:
+                a.origin_published_at = datetime(2026, 4, 3)
+            elif a is untrusted_13d_fresh:
+                a.origin_published_at = datetime(2026, 12, 15)
+
+    classified_urls: list[str] = []
+
+    def spy_classify(arts, _key):
+        classified_urls.extend(a.url for a in arts)
+        return arts, 10, 5
+
+    sent_batches: list[list[str]] = []
+
+    monkeypatch.setattr(main_module, "enrich_primary_articles_for_summary", fake_enrich)
+    monkeypatch.setattr(main_module, "classify_articles", spy_classify)
+    monkeypatch.setattr(
+        main_module,
+        "format_alert_message",
+        lambda arts: (sent_batches.append([a.url for a in arts]), "alert")[1],
+    )
+
+    await run_alert_pipeline()
+
+    # KBS 2026-04-03(원문 확인)과 15일 전 기사는 AI 분류·발송에서 제외, 13일 이내와 신뢰 매체만 통과
+    assert kbs_old.url in enriched_urls
+    assert untrusted_13d_fresh.url in enriched_urls
+    assert trusted_article.url not in enriched_urls
+    assert set(classified_urls) == {untrusted_13d_fresh.url, trusted_article.url}
+    assert len(sent_batches) == 1
+    assert set(sent_batches[0]) == {untrusted_13d_fresh.url, trusted_article.url}
+
+    with sqlite3.connect(storage.db_path) as conn:
+        rows = dict(conn.execute("SELECT url_hash, sent_alert FROM alert_seen").fetchall())
+    assert rows[kbs_old.url_hash] == 0
+    assert rows[untrusted_15d.url_hash] == 0
+    assert rows[untrusted_13d_fresh.url_hash] == 1
+    assert rows[trusted_article.url_hash] == 1

@@ -562,8 +562,8 @@ _STALE_YEAR_STAT_EXCEPTION_RE = re.compile(
 _CURRENT_COMPARISON_WORDS: tuple[str, ...] = ("올해", "내년", "현재", "지금")
 
 
-# 비신뢰 수집처 원문·미리보기에서 확인된 실제 작성일 기준 최대 허용 경과 일수 (기본 365일 = 1년)
-DEFAULT_MAX_ORIGIN_AGE_DAYS = 365
+# 비신뢰 수집처 원문·미리보기에서 확인된 실제 작성일 기준 최대 허용 경과 일수 (기본 14일)
+DEFAULT_MAX_ORIGIN_AGE_DAYS = 14
 
 # 언론사 홈페이지 상단 지역·섹션 내비게이션 메뉴 조각 감지용 토큰 패턴 (2026-12-19 추가)
 # 예: "... 경상남도 전라북도 전남광주 세종 · 정치 · 사회 · 생활경제 · 자치· ..."
@@ -667,14 +667,14 @@ def strip_navigation_region_menu(text: str) -> str:
     return cleaned
 
 
-def extract_explicit_date_from_text(text: str) -> Optional[datetime]:
+def extract_explicit_date_from_text(text: str, *, max_chars: int = 400) -> Optional[datetime]:
     """텍스트에서 명시적 기사 작성일(입력/등록/작성일 또는 미리보기 맨 앞 날짜 표기)을 추출한다.
 
     1900년대 역사 회고 연도나 통계 비교 문구('2020년 대비', '2023년 기준')는 절대 잡지 않는다.
     """
     if not text:
         return None
-    head = text[:400]
+    head = text[:max_chars] if max_chars > 0 else text
     for pattern in (_EXPLICIT_DATELINE_RE, _LEADING_SNIPPET_DATE_RE):
         match = pattern.search(head)
         if not match:
@@ -693,9 +693,15 @@ def is_stale_origin_article(
     *,
     max_age_days: int = DEFAULT_MAX_ORIGIN_AGE_DAYS,
     now: Optional[datetime] = None,
+    trusted_sources: Optional[set[str]] = None,
 ) -> bool:
-    """원문 HTML·본문에서 확인된 실제 작성일이 기준 일수(기본 365일) 이상 오래된 옛날 기사인지 판정한다."""
+    """비신뢰 수집처 기사에서 확인된 실제 작성일이 기준 일수(기본 14일) 이상 오래된 옛날 기사인지 판정한다.
+
+    신뢰 매체(trusted_sources에 포함된 출처)는 기존 정책을 유지해 이 기준으로 차단하지 않는다.
+    """
     if max_age_days <= 0:
+        return False
+    if trusted_sources is not None and article.source in trusted_sources:
         return False
     origin_dt = getattr(article, "origin_published_at", None)
     if origin_dt is None:

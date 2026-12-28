@@ -1061,7 +1061,7 @@ def filter_unusable_groups(
     opinion_config: dict | None = None,
     exclude_rules: dict | None = None,
 ) -> tuple[list[Section], list[Article]]:
-    """Step 5-b 직후 발송 불가 묶음(본문 보완 실패 100자 미만 비신뢰 구글 기사·수년 전 옛날 원문 기사·
+    """Step 5-b 직후 발송 불가 묶음(본문 보완 실패 100자 미만 비신뢰 구글 기사·오래된 과거 원문 기사·
     원문 확인 결과 타 시도 또는 울산·부산 단독 정치·시정으로 판별된 비신뢰 경남 알리미 기사)을 정리한다.
 
     1. 대표 기사가 발송 불가 조건에 해당하면, 같은 묶음(group.related)에 정상 대체 기사가 있을 때
@@ -1078,7 +1078,12 @@ def filter_unusable_groups(
     sort_key = lambda a: _primary_sort_key(a, opinion_config)
 
     def _is_unusable(art: Article) -> bool:
-        if is_stale_origin_article(art, max_age_days=max_origin_age_days, now=now):
+        if is_stale_origin_article(
+            art,
+            max_age_days=max_origin_age_days,
+            now=now,
+            trusted_sources=trusted_sources,
+        ):
             return True
         if is_unreadable_untrusted_google_article(art, trusted_sources=trusted_sources):
             return True

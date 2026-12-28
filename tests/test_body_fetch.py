@@ -963,7 +963,7 @@ def test_원문_HTML_작성일_추출_및_구기사_메타_기록():
     )
     enrich_articles_with_body([old_art], _client(handler))
     assert old_art.origin_published_at == datetime(2023, 2, 13)
-    assert is_stale_origin_article(old_art, max_age_days=365, now=datetime(2026, 12, 19)) is True
+    assert is_stale_origin_article(old_art, max_age_days=14, now=datetime(2026, 12, 19)) is True
 
 
 # ── SQL·로그인 스크립트·서버 오류 및 빈 껍데기 본문 차단 ──────
@@ -1316,3 +1316,114 @@ def test_본문_오류_및_빈껍데기_실패시_묶음_대표교체와_단독�
     assert len(updated_sections) == 1
     assert updated_sections[0].groups[0].primary is good_related
     assert urnews_solo in dropped
+
+
+def test_KBS_2026_04_03_원문_작성일_추출_및_14일_기준_차단():
+    """2026-12-28 실사례: KBS JSON-LD(datePublished)·본문 입력일·Jina 보조에서 2026-04-03을 정확히 추출하고 차단한다."""
+    from datetime import datetime
+    from src.body_fetch import extract_published_date_from_html
+    from src.collect import is_stale_origin_article
+    from src.scrape import enrich_primary_articles_for_summary
+
+    now = datetime(2026, 12, 28, 7, 0, 0)
+    kbs_body = (
+        "창원시가 시내버스 준공영제를 시행한 지 5년이 지났지만 재정 지원 예산은 매년 늘어나고 "
+        "노사 갈등에 따른 파업도 반복되고 있어 근본적인 대안 마련이 필요하다는 지적이 나오고 있다. " * 3
+    )
+
+    # 1. KBS JSON-LD datePublished: "2026-04-03 19:43:22" (정상 JSON-LD 및 깨진 따옴표 포함 비정형 JSON-LD)
+    kbs_jsonld_html = (
+        "<html><head>"
+        '<script type="application/ld+json">'
+        '{"@type":"NewsArticle","headline":"\'창원 준공영제 5년\'…\\"예산 늘고 파업 반복\\" 대안은?",'
+        '"datePublished":"2026-04-03 19:43:22"}'
+        "</script>"
+        f"</head><body><div class='detail-body'><p>{kbs_body}</p></div></body></html>"
+    )
+    assert extract_published_date_from_html(kbs_jsonld_html) == datetime(2026, 4, 3)
+
+    malformed_jsonld_html = (
+        "<html><head>"
+        '<script type="application/ld+json">'
+        '{"@type":"NewsArticle","headline":"\'창원 준공영제 5년\'…"예산 늘고 파업 반복" 대안은?",\n'
+        '"datePublished": "2026-04-03 19:43:22"}'
+        "</script>"
+        f"</head><body><div class='detail-body'><p>{kbs_body}</p></div></body></html>"
+    )
+    assert extract_published_date_from_html(malformed_jsonld_html) == datetime(2026, 4, 3)
+
+    # 2. 큰 <head>/<script>/<nav> 뒤에 본문 '입력 2026.04.03'이 위치한 KBS HTML에서도 정확히 추출한다
+    kbs_dateline_html = (
+        "<html><head>"
+        f"<style>{'.nav{color:black;}' * 60}</style>"
+        f"<script>{'var kbsConfig = true;' * 60}</script>"
+        "</head><body>"
+        f"<nav>{'정치 사회 경제 국제 지역 ' * 50}</nav>"
+        "<div class='detail-header'><h1>'창원 준공영제 5년'…“예산 늘고 파업 반복” 대안은?</h1>"
+        "<em class='date'>입력 2026.04.03 (19:43)</em>"
+        "<em class='date'>수정 2026.12.27 (21:15)</em></div>"
+        f"<div class='detail-body'><p>{kbs_body}</p></div></body></html>"
+    )
+    assert extract_published_date_from_html(kbs_dateline_html) == datetime(2026, 4, 3)
+
+    # 3. 역사 회고("1979년 부마항쟁")·통계 비교("2023년 대비") 언급만 있는 최근 기사 HTML은 None 반환
+    history_html = (
+        "<html><body><div class='detail-body'>"
+        "<p>1979년 부마항쟁 이후 이어진 창원 시민운동은 2023년 대비 청년 참여가 크게 늘었다.</p>"
+        "</div></body></html>"
+    )
+    assert extract_published_date_from_html(history_html) is None
+
+    # 4. Step 5-b enrich_primary_articles_for_summary로 구글알리미 KBS 기사 보완 시 origin_published_at 기록 및 차단
+    kbs_url = "https://news.kbs.co.kr/news/pc/view/view.do?ncd=8526579"
+    google_alert_kbs = Article(
+        title="'창원 준공영제 5년'…“예산 늘고 파업 반복” 대안은? - KBS 뉴스",
+        url=f"https://www.google.com/url?rct=j&sa=t&url={kbs_url}",
+        source="구글알리미-창원",
+        summary="창원 준공영제 5년 예산 늘고 파업 반복 대안은...",
+        published_at=datetime(2026, 12, 27, 21, 15, 33),
+    )
+
+    def direct_handler(req: httpx.Request) -> httpx.Response:
+        assert "news.kbs.co.kr" in str(req.url)
+        return httpx.Response(200, text=kbs_jsonld_html, headers={"content-type": "text/html; charset=utf-8"})
+
+    enrich_primary_articles_for_summary([google_alert_kbs], client=_client(direct_handler))
+    assert google_alert_kbs.body_fetched is True
+    assert google_alert_kbs.origin_published_at == datetime(2026, 4, 3)
+    assert (
+        is_stale_origin_article(
+            google_alert_kbs,
+            max_age_days=14,
+            now=now,
+            trusted_sources={"경남신문", "경남도민일보"},
+        )
+        is True
+    )
+
+    # 5. 직접 읽기 실패 후 Jina 보조로 본문을 가져와도 Published Time / 입력일에서 origin_published_at을 추출한다
+    google_alert_jina = Article(
+        title="'창원 준공영제 5년'…“예산 늘고 파업 반복” 대안은? - KBS 뉴스",
+        url=f"https://www.google.com/url?rct=j&sa=t&url={kbs_url}",
+        source="구글알리미-창원",
+        summary="창원 준공영제 5년 짧은 미리보기...",
+        published_at=datetime(2026, 12, 27, 21, 15, 33),
+    )
+    jina_markdown = (
+        "Title: '창원 준공영제 5년'…“예산 늘고 파업 반복” 대안은?\n"
+        "URL Source: https://news.kbs.co.kr/news/pc/view/view.do?ncd=8526579\n"
+        "Published Time: 2026-04-03 19:43:22\n"
+        "Markdown Content:\n"
+        "입력 2026.04.03 (19:43)\n\n"
+        f"{kbs_body}\n"
+    )
+
+    def jina_fallback_handler(req: httpx.Request) -> httpx.Response:
+        if "r.jina.ai" in str(req.url):
+            return httpx.Response(200, text=jina_markdown, headers={"content-type": "text/plain; charset=utf-8"})
+        return httpx.Response(503, text="Service Unavailable", headers={"content-type": "text/html"})
+
+    enrich_primary_articles_for_summary([google_alert_jina], client=_client(jina_fallback_handler))
+    assert google_alert_jina.body_fetched is True
+    assert google_alert_jina.origin_published_at == datetime(2026, 4, 3)
+    assert is_stale_origin_article(google_alert_jina, max_age_days=14, now=now) is True

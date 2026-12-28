@@ -13,6 +13,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urljoin, urlparse, urlsplit, urlunsplit
@@ -26,6 +27,7 @@ from src.body_fetch import (
     CODE_OR_ERROR_BODY_REASON,
     EMPTY_SHELL_BODY_REASON,
     _hangul_ratio,
+    _parse_published_date_value,
     fetch_body_directly,
     fetch_body_directly_with_browser_headers,
     is_code_or_error_body,
@@ -286,6 +288,10 @@ SECURITY_BLOCK_LOW_HANGUL_RATIO = 0.15    # 영문 위주 차단 화면 판별�
 SECURITY_BLOCK_HIGH_HANGUL_RATIO = 0.40   # 정상 한국어 기사 본문 보호용 한글 비율 기준
 
 JINA_TITLE_LINE_RE = re.compile(r"^Title\s*:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
+JINA_PUBLISHED_TIME_RE = re.compile(
+    r"^Published\s+Time\s*:\s*(.+)$", re.IGNORECASE | re.MULTILINE
+)
+JINA_RAW_DATELINE_SCAN_CHARS = 2000
 
 # 정상 기사 본문에 거의 등장하지 않는 보안 차단 화면 전용 문구 (1개만 있어도 차단 화면 판정)
 SECURITY_BLOCK_STRONG_PHRASES: tuple[str, ...] = (
@@ -1400,7 +1406,36 @@ def _extract_jina_title(raw_text: str) -> str:
     return match.group(1).strip() if match else ""
 
 
-def fetch_body_via_jina(url: str, client: httpx.Client) -> tuple[str, str, str]:
+def _extract_jina_published_date(raw_text: str) -> Optional[datetime]:
+    """Jina Reader 원시 응답의 Published Time 헤더나 마크다운 본문 상단 명시적 입력일을 추출한다."""
+    if not raw_text:
+        return None
+    header_match = JINA_PUBLISHED_TIME_RE.search(raw_text[:1000])
+    if header_match:
+        raw_val = header_match.group(1).strip()
+        parsed_dt = _parse_published_date_value(raw_val)
+        if parsed_dt is not None:
+            return parsed_dt
+        try:
+            rfc_dt = parsedate_to_datetime(raw_val)
+            if 2000 <= rfc_dt.year <= 2100:
+                return datetime(rfc_dt.year, rfc_dt.month, rfc_dt.day)
+        except (TypeError, ValueError):
+            pass
+
+    marker = "Markdown Content:"
+    idx = raw_text.find(marker)
+    content_head = raw_text[idx + len(marker):] if idx >= 0 else raw_text
+    return extract_explicit_date_from_text(
+        content_head, max_chars=JINA_RAW_DATELINE_SCAN_CHARS
+    )
+
+
+def fetch_body_via_jina(
+    url: str,
+    client: httpx.Client,
+    out_meta: Optional[dict] = None,
+) -> tuple[str, str, str]:
     """Jina Reader로 기사 본문 추출 (웹페이지 메뉴·아이콘 마크다운 정제 포함)
 
     Args:
@@ -1439,6 +1474,11 @@ def fetch_body_via_jina(url: str, client: httpx.Client) -> tuple[str, str, str]:
         reason = f"{detail} {snippet}".strip()
         status = "rate_limit" if response.status_code == 429 else "error"
         return "", status, reason
+
+    if out_meta is not None:
+        pub_dt = _extract_jina_published_date(response.text)
+        if pub_dt is not None:
+            out_meta["published_at"] = pub_dt
 
     body = _clean_jina_markdown(response.text)
     jina_title = _extract_jina_title(response.text)
@@ -1709,7 +1749,12 @@ def enrich_articles_with_body(
         # 2단계: 직접 읽기 실패 또는 본문 부족일 때만 Jina Reader 보조 시도 (차단 전환 전)
         if not filled and not circuit_open:
             used_jina = True
-            jina_body, jina_status, jina_reason = fetch_body_via_jina(fetch_url, client)
+            jina_meta: dict = {}
+            jina_body, jina_status, jina_reason = fetch_body_via_jina(
+                fetch_url, client, out_meta=jina_meta
+            )
+            if article.origin_published_at is None and jina_meta.get("published_at") is not None:
+                article.origin_published_at = jina_meta["published_at"]
 
             jina_invalid_reason = (
                 detect_invalid_body_reason(jina_body, title=article.title)
