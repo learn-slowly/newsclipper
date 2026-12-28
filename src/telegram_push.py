@@ -5,7 +5,9 @@
 4096자 제한을 고려해 섹션 경계에서 자동 분할한다.
 """
 
+import html
 import os
+import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -198,15 +200,76 @@ def format_alert_message(articles: list[Article]) -> str:
     return header + "\n\n" + "\n\n".join(items)
 
 
+# 주간 보고서 구분선 (마크다운 --- 대체)
+WEEKLY_DIVIDER = "──────────"
+# 텔레그램 HTML로 변환하기 전 기존 <b>/<strong> 태그를 정규화하는 패턴 (같은 줄 내 닫힘 쌍만 허용)
+_INLINE_HTML_BOLD_RE = re.compile(r"<(?:b|strong)>(.+?)</(?:b|strong)>", re.IGNORECASE)
+# 마크다운 구분선(---, ***, ___ 등) 판별 패턴
+_MARKDOWN_HR_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$")
+# 마크다운 제목(# ~ ######) 판별 패턴
+_MARKDOWN_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(.+?)\s*#*\s*$")
+# 마크다운 불릿(- 또는 *) 판별 패턴
+_MARKDOWN_BULLET_RE = re.compile(r"^(\s*)[-*]\s+")
+# 마크다운 굵게(**...**, __...__) 및 인라인 코드(`...`) 패턴
+_MARKDOWN_BOLD_ASTERISK_RE = re.compile(r"\*\*(.+?)\*\*")
+_MARKDOWN_BOLD_UNDER_RE = re.compile(r"(?<!\w)__(.+?)__(?!\w)")
+_MARKDOWN_CODE_RE = re.compile(r"`([^`\n]+)`")
+
+
+def _markdown_to_telegram_html(text: str) -> str:
+    """AI가 생성한 마크다운 텍스트를 텔레그램 HTML 형식으로 안전하게 변환한다.
+
+    모든 <b>/<code> 태그는 한 줄 안에서 열고 닫히도록 변환하므로
+    split_message의 문단/줄 단위 분할 시 HTML 태그가 중간에 깨지지 않는다.
+    """
+    if not text:
+        return ""
+
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    # AI가 이미 <b>...</b>를 출력한 경우에도 내부 특수문자(<, >, &)가 안전하게
+    # 이스케이프되도록 먼저 **...**로 통일한 뒤 html.escape를 거친다.
+    normalized = _INLINE_HTML_BOLD_RE.sub(r"**\1**", normalized)
+    escaped = html.escape(normalized, quote=False)
+
+    converted_lines: list[str] = []
+    for raw_line in escaped.split("\n"):
+        if _MARKDOWN_HR_RE.match(raw_line):
+            converted_lines.append(WEEKLY_DIVIDER)
+            continue
+
+        heading_match = _MARKDOWN_HEADING_RE.match(raw_line)
+        if heading_match:
+            heading_text = heading_match.group(1)
+            heading_text = _MARKDOWN_BOLD_ASTERISK_RE.sub(r"\1", heading_text)
+            heading_text = _MARKDOWN_BOLD_UNDER_RE.sub(r"\1", heading_text)
+            converted_lines.append(f"<b>{heading_text}</b>")
+            continue
+
+        line = _MARKDOWN_BULLET_RE.sub(r"\1• ", raw_line)
+        line = _MARKDOWN_BOLD_ASTERISK_RE.sub(r"<b>\1</b>", line)
+        line = _MARKDOWN_BOLD_UNDER_RE.sub(r"<b>\1</b>", line)
+        line = _MARKDOWN_CODE_RE.sub(r"<code>\1</code>", line)
+        converted_lines.append(line)
+
+    result = "\n".join(converted_lines)
+    result = re.sub(r"\n{3,}", "\n\n", result)
+    return result.strip()
+
+
 def format_weekly_summary_message(
     summary_text: str, start_date: str, end_date: str, total_articles: int
 ) -> str:
-    """주간 요약 보고서 메시지 생성"""
+    """주간 요약 보고서 메시지 생성 (텔레그램 HTML 형식)"""
+    safe_start = html.escape(start_date, quote=False)
+    safe_end = html.escape(end_date, quote=False)
     header = (
-        f"📊 [주간 브리핑] 경남도당 이슈 주간 리포트\n"
-        f"📅 {start_date} ~ {end_date} (수집 총 {total_articles}건)"
+        f"<b>📊 [주간 브리핑] 경남도당 이슈 주간 리포트</b>\n"
+        f"📅 {safe_start} ~ {safe_end} (수집 총 {total_articles}건)"
     )
-    return header + "\n\n" + summary_text
+    body = _markdown_to_telegram_html(summary_text)
+    if not body:
+        return header
+    return header + "\n\n" + body
 
 def split_message(text: str) -> list[str]:
     """텔레그램 4096자 제한에 맞게 메시지 분할
@@ -252,6 +315,7 @@ async def send_telegram(
     text: str,
     bot_token: str,
     channel_id: str,
+    parse_mode: str | None = None,
 ) -> bool:
     """텔레그램 메시지 발송
 
@@ -275,6 +339,8 @@ async def send_telegram(
                 "text": msg,
                 "disable_web_page_preview": True,
             }
+            if parse_mode:
+                payload["parse_mode"] = parse_mode
 
             try:
                 response = await client.post(url, json=payload, timeout=30)
