@@ -143,6 +143,7 @@ async def test_주간요약_텔레그램_발송실패시_관리자_오류알림_
         await run_weekly_pipeline()
 
     mock_send_telegram.assert_awaited_once()
+    assert mock_send_telegram.await_args.kwargs.get("parse_mode") == "HTML"
     mock_send_alert.assert_awaited_once()
     alert_msg, bot_token, admin_id = mock_send_alert.await_args.args
     assert "주간 요약 텔레그램 발송 실패" in alert_msg

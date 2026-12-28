@@ -1216,7 +1216,9 @@ async def run_weekly_pipeline():
         msg_text = format_weekly_summary_message(
             summary_text, start_str, end_str, total_cnt
         )
-        sent = await send_telegram(msg_text, bot_token, channel_id)
+        sent = await send_telegram(
+            msg_text, bot_token, channel_id, parse_mode="HTML"
+        )
 
         if sent:
             cost = calculate_cost(0, 0, sonnet_in, sonnet_out)
