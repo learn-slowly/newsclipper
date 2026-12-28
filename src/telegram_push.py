@@ -22,6 +22,23 @@ from src.section_builder import ArticleGroup, Section
 # 텔레그램 메시지 최대 길이
 MAX_MESSAGE_LENGTH = 4096
 
+# 주간 보고서 구분선 (마크다운 --- 대체)
+WEEKLY_DIVIDER = "──────────"
+# 텔레그램 HTML로 변환하기 전 기존 <b>/<strong> 태그를 정규화하는 패턴 (같은 줄 내 닫힘 쌍만 허용)
+_INLINE_HTML_BOLD_RE = re.compile(r"<(?:b|strong)>(.+?)</(?:b|strong)>", re.IGNORECASE)
+# 마크다운 구분선(---, ***, ___ 등) 판별 패턴
+_MARKDOWN_HR_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$")
+# 마크다운 제목(# ~ ######) 판별 패턴
+_MARKDOWN_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(.+?)\s*#*\s*$")
+_MARKDOWN_BARE_HEADING_RE = re.compile(r"^\s*#{1,6}\s*$")
+# 마크다운 불릿(- 또는 *) 판별 패턴
+_MARKDOWN_BULLET_RE = re.compile(r"^(\s*)[-*]\s+")
+# 마크다운 굵게(**...**, __...__) 및 인라인 코드(`...`) 패턴
+_MARKDOWN_BOLD_ASTERISK_RE = re.compile(r"\*\*(.+?)\*\*")
+_MARKDOWN_BOLD_UNDER_RE = re.compile(r"(?<!\w)__(.+?)__(?!\w)")
+_STRAY_UNDER_BOLD_RE = re.compile(r"(?<!\w)__|__(?!\w)")
+_MARKDOWN_CODE_RE = re.compile(r"`([^`\n]+)`")
+
 
 def _format_scope(scope: str) -> str:
     """스코프를 한국어로 변환"""
@@ -30,8 +47,74 @@ def _format_scope(scope: str) -> str:
     )
 
 
-def _format_article(article: Article, statement=None) -> str:
-    """단일 기사를 텔레그램 메시지 포맷으로 변환"""
+def _sanitize_briefing_text(text: str) -> str:
+    """브리핑 제목·라벨용 텍스트에서 마크다운 기호를 제거하고 HTML 특수문자를 이스케이프한다.
+
+    결과는 항상 한 줄이며 HTML 태그를 포함하지 않으므로 <b>...</b>로 안전하게 감쌀 수 있다.
+    """
+    if not text:
+        return ""
+
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned_lines: list[str] = []
+    for raw_line in normalized.split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+        heading_match = _MARKDOWN_HEADING_RE.match(line)
+        if heading_match:
+            line = heading_match.group(1)
+        else:
+            line = _MARKDOWN_BARE_HEADING_RE.sub("", line)
+
+        # 짝이 맞는 마크다운 강조·코드 기호를 벗긴다
+        prev = None
+        while prev != line:
+            prev = line
+            line = _MARKDOWN_BOLD_ASTERISK_RE.sub(r"\1", line)
+            line = _MARKDOWN_BOLD_UNDER_RE.sub(r"\1", line)
+            line = _MARKDOWN_CODE_RE.sub(r"\1", line)
+
+        # 짝이 안 맞는 잔여 마크다운 기호 정리
+        line = line.replace("**", "")
+        line = _STRAY_UNDER_BOLD_RE.sub("", line)
+        line = line.replace("`", "")
+        line = line.strip()
+        if line:
+            cleaned_lines.append(line)
+
+    return html.escape(" ".join(cleaned_lines), quote=False)
+
+
+def _format_briefing_inline_html(text: str) -> str:
+    """브리핑 코멘트·이슈 맥락 텍스트를 텔레그램 HTML로 안전하게 변환한다.
+
+    마크다운 기호(**, __, ###, `)를 텔레그램 HTML 태그로 바꾸거나 정리하고,
+    짝이 안 맞는 잔여 마크다운 기호도 남기지 않는다.
+    모든 HTML 태그는 한 줄 안에서 완결된다.
+    """
+    if not text:
+        return ""
+
+    converted = _markdown_to_telegram_html(text)
+    cleaned_lines: list[str] = []
+    for line in converted.split("\n"):
+        if _MARKDOWN_BARE_HEADING_RE.match(line):
+            continue
+        line = line.replace("**", "")
+        line = _STRAY_UNDER_BOLD_RE.sub("", line)
+        line = line.replace("`", "")
+        cleaned_lines.append(line)
+    return "\n".join(cleaned_lines).strip()
+
+
+def _escape_url(url: str) -> str:
+    """텔레그램 HTML 모드에서 URL이 깨지지 않고 클릭 가능하도록 이스케이프한다."""
+    return html.escape((url or "").strip(), quote=False)
+
+
+def _format_headline(article: Article) -> str:
+    """기사 첫 줄(아이콘·중요도·범위·굵은 제목)을 텔레그램 HTML 형식으로 구성한다."""
     if article.low_content:
         prefix = "⚠️ "
     elif getattr(article, "response_needed", "") == "high":
@@ -41,97 +124,115 @@ def _format_article(article: Article, statement=None) -> str:
     else:
         prefix = ""
 
-    scope_label = _format_scope(article.scope)
-    title_suffix = f" {LOW_CONTENT_MARKER}" if article.low_content else ""
-    line = f"{prefix}[{article.importance}|{scope_label}] {article.title}{title_suffix}"
+    scope_label = _sanitize_briefing_text(_format_scope(article.scope))
+    safe_title = _sanitize_briefing_text(article.title)
+    title_html = f"<b>{safe_title}</b>" if safe_title else ""
+    title_suffix = (
+        f" {html.escape(LOW_CONTENT_MARKER, quote=False)}"
+        if article.low_content
+        else ""
+    )
+    return f"{prefix}[{article.importance}|{scope_label}] {title_html}{title_suffix}"
+
+
+def _format_statement_block(statement) -> str:
+    """대응 필요(high) 기사 하단의 참고 논평 안내 블록을 텔레그램 HTML 형식으로 만든다."""
+    if statement:
+        safe_title = _sanitize_briefing_text(statement.title)
+        safe_date = _sanitize_briefing_text(statement.date)
+        safe_link = _escape_url(statement.link)
+        return (
+            f"\n   📌 참고 논평: {safe_title} ({safe_date})"
+            f"\n      {safe_link}"
+        )
+    return "\n   📌 중앙당 참고 논평 없음 — 도당 자체 대응 검토"
+
+
+def _format_article(article: Article, statement=None) -> str:
+    """단일 기사를 텔레그램 HTML 메시지 포맷으로 변환"""
+    line = _format_headline(article)
 
     # 이슈 경과 맥락 표시
     if article.ongoing_context:
-        line += f"\n   {article.ongoing_context}"
+        context_html = _format_briefing_inline_html(article.ongoing_context)
+        if context_html:
+            line += "\n   " + context_html.replace("\n", "\n   ")
 
     # AI 코멘트가 있으면 추가
     if article.ai_comment:
-        line += f"\n   → {article.ai_comment}"
+        comment_html = _format_briefing_inline_html(article.ai_comment)
+        if comment_html:
+            line += "\n   → " + comment_html.replace("\n", "\n   ")
 
-    line += f"\n   {article.url}"
+    line += f"\n   {_escape_url(article.url)}"
     # 대응 필요(high) 기사에 중앙당 논평 표시
     if getattr(article, "response_needed", "") == "high":
-        if statement:
-            line += f"\n   📌 참고 논평: {statement.title} ({statement.date})"
-            line += f"\n      {statement.link}"
-        else:
-            line += f"\n   📌 중앙당 참고 논평 없음 — 도당 자체 대응 검토"
+        line += _format_statement_block(statement)
 
     return line
 
 
 def _format_group(group: ArticleGroup, statement=None) -> str:
-    """기사 그룹을 텔레그램 메시지 포맷으로 변환
+    """기사 그룹을 텔레그램 HTML 메시지 포맷으로 변환
 
     대표 기사: 제목 + 코멘트 + 링크
     관련 기사: 출처명 + 링크만 간략히
     statement: 매칭된 중앙당 논평 (있으면 표시)
     """
     primary = group.primary
-    if primary.low_content:
-        prefix = "⚠️ "
-    elif getattr(primary, "response_needed", "") == "high":
-        prefix = "📢 "
-    elif primary.importance == 5:
-        prefix = "🔥 "
-    else:
-        prefix = ""
-    scope_label = _format_scope(primary.scope)
-    title_suffix = f" {LOW_CONTENT_MARKER}" if primary.low_content else ""
-
-    line = f"{prefix}[{primary.importance}|{scope_label}] {primary.title}{title_suffix}"
+    line = _format_headline(primary)
 
     # 이슈 경과 맥락 표시
     if primary.ongoing_context:
-        line += f"\n   {primary.ongoing_context}"
+        context_html = _format_briefing_inline_html(primary.ongoing_context)
+        if context_html:
+            line += "\n   " + context_html.replace("\n", "\n   ")
 
     if primary.ai_comment:
-        line += f"\n   → {primary.ai_comment}"
+        comment_html = _format_briefing_inline_html(primary.ai_comment)
+        if comment_html:
+            line += "\n   → " + comment_html.replace("\n", "\n   ")
 
-    line += f"\n   {primary.url}"
+    line += f"\n   {_escape_url(primary.url)}"
     # 관련 기사가 있으면 출처 + 링크 추가
     if group.related:
         line += f"\n   📎 관련 {len(group.related)}건:"
         for related in group.related:
-            line += f"\n   · [{related.source}] {related.url}"
+            safe_source = _sanitize_briefing_text(related.source)
+            safe_rel_url = _escape_url(related.url)
+            line += f"\n   · [{safe_source}] {safe_rel_url}"
 
     # 대응 필요(high) 기사에 중앙당 논평 표시
     if getattr(primary, "response_needed", "") == "high":
-        if statement:
-            line += f"\n   📌 참고 논평: {statement.title} ({statement.date})"
-            line += f"\n      {statement.link}"
-        else:
-            line += f"\n   📌 중앙당 참고 논평 없음 — 도당 자체 대응 검토"
+        line += _format_statement_block(statement)
 
     return line
 
 
 def _format_section(section: Section, statement_map: dict | None = None) -> str:
-    """단일 섹션을 텔레그램 메시지 포맷으로 변환"""
+    """단일 섹션을 텔레그램 HTML 메시지 포맷으로 변환"""
     total = len(section.articles)
     group_count = len(section.groups)
     smap = statement_map or {}
+    safe_emoji = _sanitize_briefing_text(section.emoji)
+    safe_name = _sanitize_briefing_text(section.name)
 
     # 그룹이 있으면 이슈 수로 표시
     if group_count < total:
-        header = f"{section.emoji} {section.name} ({group_count}건의 이슈, {total}건 기사)"
+        header = f"<b>{safe_emoji} {safe_name} ({group_count}건의 이슈, {total}건 기사)</b>"
     else:
-        header = f"{section.emoji} {section.name} ({total}건)"
+        header = f"<b>{safe_emoji} {safe_name} ({total}건)</b>"
 
     # 소제목이 있는 섹션(경남 시군 소식): 📍 지역별로 나눠서 보여줌
     if section.subsections:
         blocks = []
         for region, groups in section.subsections:
             region_total = sum(len(g.all_articles) for g in groups)
+            safe_region = _sanitize_briefing_text(region)
             body = "\n\n".join(
                 _format_group(g, smap.get(g.primary.url)) for g in groups
             )
-            blocks.append(f"📍 {region} ({region_total}건)\n{body}")
+            blocks.append(f"<b>📍 {safe_region} ({region_total}건)</b>\n{body}")
         items_text = "\n\n".join(blocks)
     # 그룹 기반으로 포맷
     elif section.groups:
@@ -152,7 +253,7 @@ def format_briefing(
     total_collected: int,
     statement_map: dict | None = None,
 ) -> str:
-    """전체 브리핑 메시지 생성
+    """전체 브리핑 메시지 생성 (텔레그램 HTML 형식)
 
     statement_map: 기사 URL → Statement 매칭 (없으면 빈 dict)
     """
@@ -165,7 +266,7 @@ def format_briefing(
     time_label = "아침" if now.hour < 12 else "저녁"
 
     header = (
-        f"📰 경남도당 {time_label} 브리핑 | {today}\n"
+        f"<b>📰 경남도당 {time_label} 브리핑 | {today}</b>\n"
         f"오늘 총 {total_collected}건 중 {total_selected}건 선별"
     )
 
@@ -198,22 +299,6 @@ def format_alert_message(articles: list[Article]) -> str:
         items.append(item)
 
     return header + "\n\n" + "\n\n".join(items)
-
-
-# 주간 보고서 구분선 (마크다운 --- 대체)
-WEEKLY_DIVIDER = "──────────"
-# 텔레그램 HTML로 변환하기 전 기존 <b>/<strong> 태그를 정규화하는 패턴 (같은 줄 내 닫힘 쌍만 허용)
-_INLINE_HTML_BOLD_RE = re.compile(r"<(?:b|strong)>(.+?)</(?:b|strong)>", re.IGNORECASE)
-# 마크다운 구분선(---, ***, ___ 등) 판별 패턴
-_MARKDOWN_HR_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$")
-# 마크다운 제목(# ~ ######) 판별 패턴
-_MARKDOWN_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(.+?)\s*#*\s*$")
-# 마크다운 불릿(- 또는 *) 판별 패턴
-_MARKDOWN_BULLET_RE = re.compile(r"^(\s*)[-*]\s+")
-# 마크다운 굵게(**...**, __...__) 및 인라인 코드(`...`) 패턴
-_MARKDOWN_BOLD_ASTERISK_RE = re.compile(r"\*\*(.+?)\*\*")
-_MARKDOWN_BOLD_UNDER_RE = re.compile(r"(?<!\w)__(.+?)__(?!\w)")
-_MARKDOWN_CODE_RE = re.compile(r"`([^`\n]+)`")
 
 
 def _markdown_to_telegram_html(text: str) -> str:
