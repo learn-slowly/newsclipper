@@ -12,6 +12,7 @@ from src.keyword_boost import (
     calc_keyword_boost,
     find_council_agenda_match,
     is_boost_excluded,
+    is_gyeongnam_justice_party_article,
     is_opinion_title,
     load_keywords,
 )
@@ -624,3 +625,109 @@ def test_대괄호_없는_칼럼_사설_기자수첩_말머리도_의견기사_�
     five_point_straight = [_article(t, 5, "gyeongnam") for t in straight_news_titles]
     apply_keyword_boost(five_point_straight)
     assert [a.importance for a in five_point_straight] == [5] * len(straight_news_titles)
+
+
+# ── 4. 정의당 경남도당(경남 지역위) 성명·논평 최우선(5점) 보호 ──────────
+
+
+def test_정의당_경남도당_및_경남지역위_성명은_5점_justice_party_gyeongnam으로_자동승격된다():
+    """정의당 경남도당·경남 지역위 직접 성명·논평은 AI 분류 결과와 무관하게 5점·justice_party·gyeongnam(both 유지)으로 승격된다."""
+    cases = [
+        # 12/14 실사례: AI가 4점만 줬더라도 5점으로 승격
+        _article('정의당 경남도당 "BNK, 경남은행 강제 합병 시도 중단하라"', 4, "gyeongnam"),
+        # AI가 카테고리를 regional_politics·3점·national로 오분류한 경우에도 강제 보호
+        _article("정의당 경남, 도의회 민생 예산 삭감 규탄 성명", 3, "national"),
+        # 경남 시·군 지역위원회/시당
+        _article("정의당 창원시위원회, 창원시 조례 개정 반대 성명", 3, "gyeongnam"),
+        _article("정의당 거제시위원회 “잘못된 인사에 짜맞추는 조례 개정…본회의서 부결하라” - 거제뉴스광장", 4, "gyeongnam"),
+        _article("정의당 양산시위원회, 물금 산단 안전대책 촉구", 3, "national"),
+        _article("정의당 진주시당, 서부의료원 조속 착공 기자회견", 3, "gyeongnam"),
+        _article("정의당 김해지역위원회, 산재 사망 진상규명 요구", 3, "gyeongnam"),
+        _article("정의당 통영·고성지역위원회, 어민 생존권 보장 성명", 3, "gyeongnam"),
+        _article("정의당 사천·남해·하동지역위원회, 우주항공청 노동대책 촉구", 3, "gyeongnam"),
+        _article("정의당 밀양·의령·함안·창녕지역위원회, 농민 지원 요구", 3, "gyeongnam"),
+        _article("정의당 산청·함양·거창·합천지역위원회, 공공의료 확충 촉구", 3, "gyeongnam"),
+        # 제목에 '정의당'이 직접 주어로 등장하는 경남 지역 보도
+        _article("“도시재생인가, 행정 편의인가”…정의당, 거제시 조례 개정 반대", 4, "gyeongnam"),
+        _article('정의당 "BNK, 경남은행 강제 합병 시도 중단하라"', 3, "national"),
+        # 정의당 경남도당이 타 정당·도지사를 비판하는 성명
+        _article('정의당 경남도당 "국민의힘 경남도당, 민생 예산 삭감 책임져라"', 3, "gyeongnam"),
+        _article("“박완수 지사 각성하라”…정의당 경남도당 규탄 성명", 3, "gyeongnam"),
+        # 제목이 순수 인용문이고 요약 첫머리에서 정의당 경남도당이 직접 주체로 확인되는 경우
+        _article(
+            "“BNK, 경남은행 강제 합병 시도 중단하라”",
+            3,
+            "national",
+            summary="정의당 경남도당은 14일 성명을 내고 BNK금융지주의 경남은행 강제 합병 시도를 즉각 중단하라고 촉구했다.",
+        ),
+    ]
+    # AI가 regional_politics / other 등으로 오분류한 상황 재현
+    cases[0].category = "justice_party"
+    cases[1].category = "regional_politics"
+    cases[2].category = "other"
+    # 기존 scope='both'인 기사는 both를 유지한다
+    both_case = _article("정의당 경남도당, 공공기관 2차 이전 전면 재검토 촉구", 4, "both")
+    both_case.category = "regional_politics"
+
+    all_cases = cases + [both_case]
+    for art in all_cases:
+        assert is_gyeongnam_justice_party_article(art), f"보호 대상 누락: {art.title}"
+
+    apply_keyword_boost(all_cases)
+
+    for art in cases:
+        assert art.importance == 5, f"5점 승격 누락: {art.title}"
+        assert art.category == "justice_party", f"카테고리 보장 누락: {art.title}"
+        assert art.scope == "gyeongnam", f"scope 보장 누락: {art.title}"
+
+    assert both_case.importance == 5
+    assert both_case.category == "justice_party"
+    assert both_case.scope == "both"
+
+
+def test_타시도당_및_비직접_정의당_기사는_경남도당_최우선_보호에_걸리지_않는다():
+    """정의당 제주도당·강원도당·대전시당·서산태안위 등 타 시도당과 여야 종합·과거 논평 소환·사설은 5점 보호 대상에서 제외된다."""
+    non_target_cases = [
+        # 타 시도당·타 지역위
+        _article('정의당 제주도당 "지방선거 비례대표 후보 미출마·진보진영 연대 집중"', 4, "national"),
+        _article("정의당 강원도당, 강원특별자치도 예산안 비판 논평", 4, "national"),
+        _article('정의당 대전시당 "노동정책 후퇴 중단하라"', 4, "national"),
+        _article('정의당 서산태안위 "경비노동자 휴게실 전수조사 결과·대책 발표 촉구"', 4, "national"),
+        _article('정의당 대구시당 "대구시 노동감독과 신설, 노동계 목소리부터 들어야"', 4, "national"),
+        _article("정의당 강원 고성지역위원회, 산불 대책 촉구", 4, "national"),
+        # 중앙당 전국 보도
+        _article('정의당 "시민 반응 혹독…與, 당장 조희대 탄핵 중단·철회해야"', 4, "national"),
+        _article("정의당 중앙당, 경남 수해 현장 방문 및 성명", 4, "national"),
+        # 타 정당의 과거 논평 소환·비판
+        _article('국민의힘 경남도당 "정의당 경남도당 과거 논평 소환…정치 공세 중단하라"', 4, "gyeongnam"),
+        _article("정의당 경남도당 과거 논평 소환한 국민의힘 경남도당", 4, "gyeongnam"),
+        _article("진보당 손솔, 정의당 장혜영에 “탄핵 아니라면 조희대 책임 어떻게 묻겠나”", 4, "national"),
+        # 여야 여러 정당 나열 종합 기사
+        _article("민주당·국민의힘·정의당 경남도당, 지방선거 앞두고 행보 분주", 4, "gyeongnam"),
+        _article(
+            "여야 경남도당, 공공기관 2차 이전 두고 엇갈린 반응",
+            4,
+            "gyeongnam",
+            summary="국민의힘 경남도당은 환영했고 민주당과 정의당 경남도당은 비판했다.",
+        ),
+        # 타 기관 기사 요약에 배경으로 스쳐 지나간 경우
+        _article(
+            "창원시의원 일동 경남은행 통합 논의 중단 촉구 집단행동",
+            4,
+            "gyeongnam",
+            summary="창원시의원들이 집단행동에 나섰다. 앞서 정의당 경남도당도 성명을 냈다.",
+        ),
+        # 신문 사설·칼럼
+        _article("[사설] 정의당 경남도당의 BNK 합병 반대 주장을 보며", 4, "gyeongnam"),
+        _article("[칼럼] 정의당 경남도당이 걸어가야 할 길", 4, "gyeongnam"),
+        # 대량생산 '양산' 동음이의어
+        _article("정의당, 반도체 양산 체제 확대 비판", 4, "national"),
+    ]
+    for art in non_target_cases:
+        art.category = "justice_party" if art.title.startswith("정의당") else "regional_politics"
+        assert not is_gyeongnam_justice_party_article(art), f"비대상 오탐: {art.title}"
+
+    apply_keyword_boost(non_target_cases)
+
+    for art in non_target_cases:
+        assert art.importance == 4, f"타 시도당·비대상 오승격: {art.title} → {art.importance}점"

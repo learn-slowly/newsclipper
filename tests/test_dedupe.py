@@ -1023,3 +1023,68 @@ def test_cross_run_duplicate_catches_1226_accident_and_council_announcement_rese
         assert not is_duplicate_of_sent_title(new_t, sent_t), (
             f"별개 사건 오삭제: {new_t!r} vs {sent_t!r}"
         )
+
+
+def test_48시간_및_동일회차_중복제거에서_정의당_경남도당_성명은_타기관_기사에_삭제되지_않고_같은성명만_중복차단된다():
+    """어제 타 기관의 'BNK 경남은행 합병 중단' 기사가 발송됐더라도 오늘 정의당 경남도당 성명은 보호되고, 같은 성명 재보도만 차단된다."""
+    jp_bnk_title = '정의당 경남도당 "BNK, 경남은행 강제 합병 시도 중단하라"'
+    jp_bnk_summary = (
+        "정의당 경남도당은 성명을 내고 BNK금융지주의 경남은행 강제 합병 시도를 즉각 중단하라고 촉구했다."
+    )
+
+    # 1. 어제 시의회·도의회·노조 등 타 기관 기사가 이미 발송됐더라도 오늘 정의당 경남도당 성명은 48시간 중복으로 삭제되지 않는다
+    other_sent_articles = [
+        (
+            "창원시의원 일동 경남은행 통합 논의 중단 촉구 집단행동",
+            "창원시의원들이 BNK금융지주의 경남은행 통합 논의 중단을 촉구하며 집단행동에 나섰다.",
+        ),
+        (
+            "경남도의회, BNK 경남은행 강제 합병 시도 중단 촉구 결의안",
+            "경남도의회가 BNK의 경남은행 강제 합병 시도 중단을 촉구하는 결의안을 채택했다.",
+        ),
+        (
+            '경남은행 노조 "BNK, 경남은행 강제 합병 시도 중단하라"',
+            "경남은행 노동조합이 BNK금융지주의 경남은행 강제 합병 시도 중단을 촉구했다.",
+        ),
+    ]
+    for sent_title, sent_summary in other_sent_articles:
+        assert not is_duplicate_of_sent_title(
+            jp_bnk_title,
+            sent_title,
+            summary=jp_bnk_summary,
+            sent_ai_summary=sent_summary,
+        ), f"타 기관 기발송 기사에 정의당 경남도당 성명이 오삭제됨: {sent_title!r}"
+        assert not is_duplicate_of_sent_title(
+            sent_title,
+            jp_bnk_title,
+            summary=sent_summary,
+            sent_ai_summary=jp_bnk_summary,
+        )
+
+    jp_article = Article(
+        title=jp_bnk_title,
+        url="https://www.knnews.co.kr/news/jp-bnk",
+        source="경남신문",
+        summary=jp_bnk_summary,
+    )
+    kept = deduplicate_similar([jp_article], recent_articles=other_sent_articles)
+    assert [a.url for a in kept] == [jp_article.url]
+
+    # 2. 동일 회차에서 제목 유사도가 0.70 이상인 타 기관 기사와 함께 들어와도 서로 삭제되지 않는다
+    council_same_title = Article(
+        title='경남도의회 "BNK, 경남은행 강제 합병 시도 중단하라"',
+        url="https://www.idomin.com/news/council-bnk",
+        source="경남도민일보",
+        summary="경남도의회가 BNK의 경남은행 강제 합병 시도 중단을 촉구했다. " * 4,
+    )
+    kept_same_batch = deduplicate_similar([council_same_title, jp_article])
+    assert {a.url for a in kept_same_batch} == {council_same_title.url, jp_article.url}
+
+    # 3. 반대로 어제 같은 정의당 경남도당 성명이 이미 발송된 뒤 오늘 같은 성명 재보도는 정상 중복 차단된다
+    jp_bnk_repost = '정의당 경남도당 "BNK, 경남은행 강제 합병 시도 즉각 중단하라" - 경남도민일보'
+    assert is_duplicate_of_sent_title(
+        jp_bnk_repost,
+        jp_bnk_title,
+        summary=jp_bnk_summary,
+        sent_ai_summary=jp_bnk_summary,
+    )
