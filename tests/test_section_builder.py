@@ -3088,3 +3088,134 @@ def test_filter_unusable_groups_blocks_14d_stale_untrusted_swaps_group_and_prote
         trusted_old.url,
     ]
     assert [a.url for a in dropped] == [stale_15d.url]
+
+
+def test_12월14일_BNK_경남은행_정의당_경남도당_성명은_5점_승격되고_창원시의원_기사와_병합탈락없이_발송된다():
+    """12/14 저녁 실사례: 창원시의원 BNK 기사(4점)와 함께 들어온 정의당 경남도당 성명이 5점 승격·독립 유지·분량 제한에서도 보호된다."""
+    from src.dedupe import deduplicate_similar
+    from src.keyword_boost import apply_keyword_boost
+
+    changwon_council = Article(
+        title="창원시의원 일동 경남은행 통합 논의 중단 촉구 집단행동",
+        url="https://www.knnews.co.kr/news/20261214-changwon",
+        source="경남신문",
+        summary="창원시의원 일동이 BNK금융지주의 경남은행 통합 논의 중단을 촉구하며 집단행동에 나섰다. " * 3,
+        category="regional_politics",
+        importance=4,
+        scope="gyeongnam",
+        response_needed="high",
+    )
+    jp_statement = Article(
+        title='정의당 경남도당 "BNK, 경남은행 강제 합병 시도 중단하라"',
+        url="https://www.knnews.co.kr/news/20261214-jp",
+        source="경남신문",
+        summary="정의당 경남도당은 성명을 내고 BNK금융지주의 경남은행 강제 합병 시도를 즉각 중단하라고 촉구했다. " * 3,
+        category="justice_party",
+        importance=4,
+        scope="gyeongnam",
+        response_needed="none",
+    )
+    # 다른 섹션의 5점·high 기사들을 다수 넣어 빡빡한 max_items 분량 제한에서도 밀리지 않는지 함께 검증
+    competing_articles = [
+        Article(
+            title=f"경남 조선소 중대재해 긴급 대책 {i}",
+            url=f"https://www.idomin.com/news/labor-{i}",
+            source="경남도민일보",
+            summary="경남 조선소 중대재해 관련 긴급 노사정 대책이 발표됐다. " * 3,
+            category="labor",
+            importance=5,
+            scope="gyeongnam",
+            response_needed="high",
+        )
+        for i in range(1, 5)
+    ]
+
+    # 1. 동일 회차 유사 제목 중복 제거 + 키워드 가산(정의당 경남도당 자동 5점 승격)
+    deduped = deduplicate_similar([changwon_council, jp_statement, *competing_articles])
+    assert {a.url for a in deduped} >= {changwon_council.url, jp_statement.url}
+
+    boosted = apply_keyword_boost(deduped)
+    assert jp_statement.importance == 5
+    assert jp_statement.category == "justice_party"
+    assert jp_statement.scope == "gyeongnam"
+    assert changwon_council.importance == 4
+
+    # 2. 일반 브리핑 분량(max_items=40)에서 창원시의원 기사와 병합되지 않고 섹션 7(정의당 — 경남)에 독립 포함된다
+    sections = build_sections(
+        boosted,
+        active_sections=PHASE1_ACTIVE,
+        min_importance=4,
+        max_items=40,
+    )
+    by_num = {s.number: s for s in sections}
+    assert 7 in by_num
+    jp_urls = {a.url for a in by_num[7].articles}
+    assert jp_statement.url in jp_urls
+    assert changwon_council.url not in jp_urls
+
+    # 창원시의원 기사도 병합·소실되지 않고 시군/지역정치 섹션에 독립 유지된다
+    all_urls = {a.url for s in sections for a in s.articles}
+    assert changwon_council.url in all_urls
+
+    # 3. 빡빡한 분량 제한(max_items=3, 타 섹션 5점·high 다수)에서도 5점 정의당 경남도당 성명은 밀리지 않고 발송에 포함된다
+    tight_sections = build_sections(
+        boosted,
+        active_sections=PHASE1_ACTIVE,
+        min_importance=4,
+        max_items=3,
+        min_per_section=3,
+    )
+    tight_urls = {g.primary.url for s in tight_sections for g in s.groups}
+    assert jp_statement.url in tight_urls
+
+
+def test_정의당_경남도당_같은_성명_다매체_보도는_1건_묶음으로_정리되고_타기관과_분리된다():
+    """경남신문과 경남도민일보가 같은 '정의당 경남도당 BNK 합병 중단 성명'을 보도하면 1건 묶음으로 합쳐지고 타 기관 기사와는 분리된다."""
+    from src.keyword_boost import apply_keyword_boost
+
+    knnews_jp = Article(
+        title='정의당 경남도당 "BNK, 경남은행 강제 합병 시도 중단하라"',
+        url="https://www.knnews.co.kr/news/jp-1",
+        source="경남신문",
+        summary="정의당 경남도당은 성명을 내고 BNK금융지주의 경남은행 강제 합병 시도를 즉각 중단하라고 촉구했다. " * 3,
+        category="justice_party",
+        importance=4,
+        scope="gyeongnam",
+    )
+    idomin_jp = Article(
+        title='정의당 경남도당 “지역금융 훼손하는 BNK 경남은행 합병 추진 즉각 철회하라”',
+        url="https://www.idomin.com/news/jp-2",
+        source="경남도민일보",
+        summary="정의당 경남도당이 BNK금융지주의 경남은행 통합 추진을 강제 합병 시도라 비판하며 즉각 철회를 촉구했다. " * 3,
+        category="justice_party",
+        importance=4,
+        scope="gyeongnam",
+    )
+    changwon_council = Article(
+        title="창원시의원 일동 경남은행 통합 논의 중단 촉구 집단행동",
+        url="https://www.knnews.co.kr/news/cw-1",
+        source="경남신문",
+        summary="창원시의원 일동이 경남은행 통합 논의 중단을 촉구했다. " * 3,
+        category="regional_politics",
+        importance=4,
+        scope="gyeongnam",
+    )
+
+    articles = apply_keyword_boost([knnews_jp, idomin_jp, changwon_council])
+    assert knnews_jp.importance == 5
+    assert idomin_jp.importance == 5
+    assert _is_same_issue(knnews_jp, idomin_jp) is True
+    assert _is_same_issue(knnews_jp, changwon_council) is False
+    assert _is_same_issue(idomin_jp, changwon_council) is False
+
+    sections = build_sections(
+        articles,
+        active_sections=PHASE1_ACTIVE,
+        min_importance=4,
+        max_items=40,
+    )
+    by_num = {s.number: s for s in sections}
+    assert 7 in by_num
+    assert len(by_num[7].groups) == 1
+    assert {a.url for a in by_num[7].groups[0].all_articles} == {knnews_jp.url, idomin_jp.url}
+    assert len(by_num[7].groups[0].related) == 1

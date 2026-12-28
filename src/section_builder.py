@@ -32,7 +32,13 @@ from src.collect import (
     load_feeds,
     strip_navigation_region_menu,
 )
-from src.keyword_boost import DEFAULT_OPINION_TITLE_PATTERNS, is_opinion_title, load_keywords
+from src.keyword_boost import (
+    DEFAULT_OPINION_TITLE_PATTERNS,
+    MAX_IMPORTANCE,
+    is_gyeongnam_justice_party_article,
+    is_opinion_title,
+    load_keywords,
+)
 from src.summarize import (
     LOW_CONTENT_SUMMARY,
     _build_low_content_summary,
@@ -1335,6 +1341,23 @@ def _cap_groups(
             opinion_count += 1
         budget -= 1
 
+    # 0. 최우선 보호: 정의당 경남도당(지역위) 5점 성명·논평은 분량 제한에서도 절대 밀리지 않게 먼저 확보한다.
+    for n in queues:
+        if budget <= 0:
+            break
+        remaining_q: list[ArticleGroup] = []
+        for g in queues[n]:
+            if (
+                budget > 0
+                and _can_take(n)
+                and max(a.importance for a in g.all_articles) >= MAX_IMPORTANCE
+                and any(is_gyeongnam_justice_party_article(a) for a in g.all_articles)
+            ):
+                _record_take(n, g)
+            else:
+                remaining_q.append(g)
+        queues[n] = remaining_q
+
     max_rounds = max((_min_of(n) for n in queues), default=0)
     for round_i in range(max_rounds):
         if budget <= 0:
@@ -1454,20 +1477,23 @@ def _is_gyeongnam_scope(article: Article) -> bool:
 def _article_sort_key(
     article: Article,
     opinion_config: dict | None = None,
-) -> tuple[int, int, int, int, int]:
+) -> tuple[int, int, int, int, int, int]:
     """섹션 내 기사 초기 정렬 키 (높을수록 우선).
 
     1. 중요도
-    2. 대응 필요도 (high=2 > medium=1 > none=0)
-    3. 본문 확보 여부 (영상·본문 없음 후순위)
-    4. 일반 취재 보도 우선 (사설·기고·칼럼·포토 등 의견 기사는 후순위)
-    5. 경남 지역 기사 우선 (gyeongnam·both > national)
+    2. 정의당 경남도당(지역위) 성명·논평 최우선 보호
+    3. 대응 필요도 (high=2 > medium=1 > none=0)
+    4. 본문 확보 여부 (영상·본문 없음 후순위)
+    5. 일반 취재 보도 우선 (사설·기고·칼럼·포토 등 의견 기사는 후순위)
+    6. 경남 지역 기사 우선 (gyeongnam·both > national)
     """
+    is_gn_jp = 1 if is_gyeongnam_justice_party_article(article) else 0
     has_body = 0 if _is_no_body_video_article(article) else (1 if _has_sufficient_content(article) else 0)
     is_regular_news = 0 if _is_opinion_article(article, opinion_config) else 1
     is_gyeongnam = 1 if _is_gyeongnam_scope(article) else 0
     return (
         article.importance,
+        is_gn_jp,
         _response_needed_rank(article),
         has_body,
         is_regular_news,
@@ -1478,20 +1504,23 @@ def _article_sort_key(
 def _group_sort_key(
     group: ArticleGroup,
     opinion_config: dict | None = None,
-) -> tuple[int, int, int, int, int, int]:
+) -> tuple[int, int, int, int, int, int, int]:
     """섹션 내·전체 분량 제한 정렬 키 (높을수록 우선).
 
     1. 묶음 내 최고 중요도
-    2. 같은 중요도 안에서는 대응 필요도(high=2 > medium=1 > none=0)를 우선한다
-    3. 같은 대응 필요도 안에서는 본문 없는 영상 기사를 본문 있는 일반 기사보다 뒤로 보낸다
-    4. 일반 취재 보도를 사설·기고·칼럼·포토 등 의견 기사보다 우선한다
-    5. 경남 지역 기사(구성 기사 중 하나라도 gyeongnam·both)를 전국 기사보다 우선한다
-    6. 관련 기사 수(여러 매체가 다룬 이슈 우선)
+    2. 같은 중요도 안에서는 정의당 경남도당(지역위) 성명·논평을 최우선한다
+    3. 대응 필요도(high=2 > medium=1 > none=0)를 우선한다
+    4. 같은 대응 필요도 안에서는 본문 없는 영상 기사를 본문 있는 일반 기사보다 뒤로 보낸다
+    5. 일반 취재 보도를 사설·기고·칼럼·포토 등 의견 기사보다 우선한다
+    6. 경남 지역 기사(구성 기사 중 하나라도 gyeongnam·both)를 전국 기사보다 우선한다
+    7. 관련 기사 수(여러 매체가 다룬 이슈 우선)
     """
+    is_gn_jp = 1 if any(is_gyeongnam_justice_party_article(a) for a in group.all_articles) else 0
     is_regular_news = 0 if _is_opinion_article(group.primary, opinion_config) else 1
     has_gyeongnam = 1 if any(_is_gyeongnam_scope(a) for a in group.all_articles) else 0
     return (
         max(a.importance for a in group.all_articles),
+        is_gn_jp,
         max(_response_needed_rank(a) for a in group.all_articles),
         0 if _is_no_body_video_article(group.primary) else 1,
         is_regular_news,
@@ -2373,6 +2402,12 @@ def _is_same_issue(a: Article, b: Article) -> bool:
     norm_a = normalize_title_for_comparison(a.title)
     norm_b = normalize_title_for_comparison(b.title)
     if not norm_a or not norm_b:
+        return False
+
+    # 정의당 경남도당(지역위) 성명·논평 기사는 타 기관·타 정당·타 시도당 기사와
+    # 현안 단어가 겹치더라도 같은 사건 묶음으로 합치지 않는다.
+    # (양쪽 모두 정의당 경남도당(지역위) 기사인 다매체 보도는 기존대로 1건 묶음으로 병합)
+    if is_gyeongnam_justice_party_article(a) != is_gyeongnam_justice_party_article(b):
         return False
 
     # 양쪽 제목에 서로 겹치지 않는 시군·타시도가 명시돼 있으면 다른 지역 사건으로 제외

@@ -38,6 +38,97 @@ KEYWORDS_PATH = Path(__file__).parent.parent / "config" / "keywords.yaml"
 # 가산 후 최대 중요도
 MAX_IMPORTANCE = 5
 
+# ── 정의당 경남도당(및 경남 지역위원회) 성명·논평 최우선 보호 패턴 ──────────
+_GN_JP_PROVINCE_PREFIXES: tuple[str, ...] = ("경상남도", "경남")
+_GN_JP_LOCAL_REGIONS: tuple[str, ...] = (
+    "창원", "진주", "김해", "거제", "양산", "통영", "밀양", "사천",
+    "거창", "함안", "남해", "하동", "고성", "함양", "산청", "의령", "창녕", "합천",
+    "마산", "진해", "물금", "웅상",
+)
+_GN_JP_CHAPTER_REGIONS: tuple[str, ...] = _GN_JP_PROVINCE_PREFIXES + _GN_JP_LOCAL_REGIONS
+_GN_JP_OTHER_PROVINCE_NAMES: tuple[str, ...] = (
+    "서울", "부산", "대구", "인천", "광주", "대전", "울산", "세종",
+    "경기", "강원", "충북", "충청북", "충남", "충청남",
+    "전북", "전라북", "전남", "전라남", "경북", "경상북", "제주",
+)
+_GN_JP_CENTRAL_COMMITTEES: tuple[str, ...] = (
+    "중앙위원회", "비상대책위원회", "비대위", "선거대책위원회", "선대위",
+    "정책위원회", "정책위", "윤리위원회", "당기위원회", "예결위원회",
+    "공천관리위원회", "공관위", "혁신위원회", "혁신위", "전국위원회",
+)
+_GN_JP_OTHER_PROVINCE_CHAPTER_RE = re.compile(
+    r"(?:" + "|".join(_GN_JP_OTHER_PROVINCE_NAMES) + r")(?:특별자치|광역)?(?:시당|도당)"
+)
+_GN_JP_NAMED_CHAPTER_RE = re.compile(
+    r"정의당[\s,]*(?P<chapter>[가-힣·ㆍ]{2,20}?(?:(?:특별자치|광역)?(?:시당|도당)|(?:시·군|시군|시|군|구|지역)?위원회|(?:시|군|구)위|(?<!시)위|당협))"
+    r"(?=$|[\s,·ㆍ\"'‘’“”(\[:…\-]|은|는|이|가|의|도)"
+)
+_GN_JP_DIRECT_REGION_RE = re.compile(
+    r"정의당[\s,]*(?:" + "|".join(_GN_JP_CHAPTER_REGIONS) + r")(?:시|군)?"
+    r"(?=$|[\s,·ㆍ\"'‘’“”(\[:…\-]|은|는|이|가|의|도)"
+)
+_GN_JP_PREFIX_REGION_RE = re.compile(
+    r"(?:경상남도|경남)\s+정의당(?=$|[\s,·ㆍ\"'‘’“”(\[:…\-]|은|는|이|가|의|도)"
+)
+_GN_JP_DIRECT_OTHER_PROVINCE_RE = re.compile(
+    r"정의당[\s,]*(?:" + "|".join(_GN_JP_OTHER_PROVINCE_NAMES) + r")(?:특별자치|광역)?(?:시|도)?"
+    r"(?=$|[\s,·ㆍ\"'‘’“”(\[:…\-]|은|는|이|가|의|도)"
+)
+_GN_JP_LEADING_TAG_RE = re.compile(r"^(?:(?:\[[^\]]+\]|【[^】]+】|〈[^〉]+〉|《[^》]+》)\s*)+")
+_GN_JP_LEADING_QUOTE_RE = re.compile(
+    r"^(?:[\"“][^\"”]+[\"”]|['‘][^'’]+['’])\s*(?:…|\.\.\.|···|[-–—,:|ㅣ｜])?\s*"
+)
+_GN_JP_QUOTE_RE = re.compile(r"[\"“'‘][^\"”'’]{2,}[\"”'’]")
+_GN_JP_RIVAL_PARTIES: tuple[str, ...] = (
+    "국민의힘", "국힘", "더불어민주당", "민주당", "민주도당", "민주 도당",
+    "개혁신당", "조국혁신당", "진보당", "여야",
+)
+_GN_JP_ALL_OTHER_PARTIES: tuple[str, ...] = (*_GN_JP_RIVAL_PARTIES, "노동당", "녹색당")
+_GN_JP_MULTI_PARTY_BEFORE_RE = re.compile(
+    r"(?:" + "|".join(_GN_JP_RIVAL_PARTIES) + r")[^\"'‘’“”]{0,16}[·ㆍ,/]\s*(?:[^\"'‘’“”]{0,16}[·ㆍ,/]\s*)?정의당"
+)
+_GN_JP_MULTI_PARTY_AFTER_RE = re.compile(
+    r"정의당\s*[·ㆍ,/]\s*(?:국민의힘|국힘|더불어민주당|민주당|개혁신당|조국혁신당|여야)"
+)
+_GN_JP_OTHER_SUBJECT_ACTORS: tuple[str, ...] = (
+    *_GN_JP_ALL_OTHER_PARTIES,
+    "도의회", "시의회", "군의회", "도의원", "시의원", "군의원", "국회의원", "의원",
+    "도지사", "경남지사", "지사", "박완수", "시장", "군수", "구청장",
+    "대통령", "장관", "교육감", "경남도청", "경상남도청", "창원시", "김해시", "진주시",
+    "양산시", "거제시", "통영시", "밀양시", "사천시",
+    "노조", "노동조합", "민주노총", "한국노총", "노동계", "시민단체", "환경단체",
+    "BNK", "경남은행", "부산은행",
+)
+_GN_JP_PROVINCIAL_GOV_PREFIX_RE = re.compile(r"경(?:상)?남도(?!당)(?:청|,|는|가|의|\s+[^정의당])")
+_GN_JP_PAST_OR_TARGET_RE = re.compile(
+    r"정의당(?:[\s,]*(?:경상남도당|경남도당|[가-힣·ㆍ]{2,12}(?:시당|도당|(?:시|군|지역)?위원회)))?"
+    r"\s*(?:"
+    r"(?:과거|옛|이전|당시)\s*(?:논평|성명|입장|발언)"
+    r"|(?:을|를|에|에게)\s*(?:비판|반박|규탄|소환|겨냥|직격|저격)"
+    r"|의\s*(?:과거|옛|주장|논평|성명)(?:을|를|에)?\s*(?:비판|반박|규탄|소환)"
+    r"|(?:이|은)\s*왜\s*무너"
+    r")"
+)
+_GN_JP_STATEMENT_ACTION_KEYWORDS: tuple[str, ...] = (
+    "성명", "논평", "입장", "기자회견", "회견", "촉구", "규탄", "반대",
+    "비판", "철회", "중단", "요구", "반발", "부결", "폐기", "재검토",
+    "백지화", "사퇴", "퇴진", "고발", "항의", "유감", "환영", "지지",
+    "제안", "건의", "호소", "발표", "선언", "대응", "경고", "지적",
+    "질타", "하라", "해야", "말라", "멈춰", "나서라", "책임져",
+)
+_GN_JP_YANGSAN_MASS_PROD_KEYWORDS: tuple[str, ...] = (
+    "반도체", "배터리", "이차전지", "2차전지", "대량생산", "대량 생산",
+    "양산 체제", "양산체제", "양산 라인", "양산라인", "양산 돌입", "양산 확대",
+)
+_GN_JP_SUMMARY_BYLINE_RE = re.compile(
+    r"^(?:\[(?:앵커|리포트|기자|속보|단독|[^\]]{1,12})\]\s*|"
+    r"\([^)]{1,25}=\s*[^)]{1,15}\)\s*[가-힣]{2,4}\s*기자\s*=\s*|"
+    r"[가-힣]{2,4}\s*기자\s*=\s*)+"
+)
+_GN_JP_SUMMARY_BACKGROUND_RE = re.compile(r"(?:한편|앞서|지난|반면|이에\s*앞서|이와\s*관련해|중앙당)")
+_GN_JP_SUMMARY_LEAD_CHARS = 120
+_GN_JP_SUMMARY_ACTION_WINDOW_CHARS = 250
+
 # 일반 교차 매칭 단독 가산 시 기본 중요도 상한 (3→4점 승격은 유지, 4→5점 과밀 방지)
 DEFAULT_CROSS_BOOST_MAX_IMPORTANCE = 4
 
@@ -187,6 +278,229 @@ def is_opinion_title(title: str, opinion_config: dict) -> bool:
         bool(pattern and re.search(pattern, raw_title, re.IGNORECASE))
         for pattern in patterns
     )
+
+
+_GN_JP_EDITORIAL_OPINION_CONFIG: dict = {
+    "keywords": [
+        "[사설]", "사설]", "[칼럼]", "[기고]", "[시론]",
+        "[천왕봉]", "[촉석루]", "[정정당담]", "[세상을 보며]",
+        "[독자투고]", "[오피니언]", "[기자수첩]",
+        "[포토뉴스]", "[포토누스]", "[오마이포토]", "[포토]",
+    ],
+    "patterns": list(DEFAULT_OPINION_TITLE_PATTERNS),
+}
+
+
+def _is_gyeongnam_chapter_name(chapter: str, context_text: str = "") -> bool:
+    """조직명(예: 경남도당·거제시위원회·사천·남해·하동지역위원회)이 경남 조직인지 판정한다."""
+    if chapter in _GN_JP_CENTRAL_COMMITTEES:
+        return False
+    if "강원" in context_text and "경남" not in context_text and "경상남도" not in context_text:
+        return False
+    return any(region in chapter for region in _GN_JP_CHAPTER_REGIONS)
+
+
+def _find_explicit_gn_jp_subject_pos(text: str, context_text: str = "") -> int:
+    """텍스트에서 '정의당 경남도당'·'정의당 경남'·'정의당 <경남시군>(위원회/시당)'의 첫 시작 위치를 반환한다 (없으면 -1)."""
+    ctx = context_text or text
+    if "강원" in ctx and "경남" not in ctx and "경상남도" not in ctx:
+        return -1
+    positions: list[int] = []
+    for match in _GN_JP_NAMED_CHAPTER_RE.finditer(text):
+        if _is_gyeongnam_chapter_name(match.group("chapter"), ctx):
+            positions.append(match.start())
+            break
+    direct = _GN_JP_DIRECT_REGION_RE.search(text)
+    if direct:
+        positions.append(direct.start())
+    prefixed = _GN_JP_PREFIX_REGION_RE.search(text)
+    if prefixed:
+        positions.append(prefixed.start())
+    return min(positions) if positions else -1
+
+
+def _has_explicit_gn_jp_subject(text: str, context_text: str = "") -> bool:
+    """텍스트에 '정의당 경남도당'·'정의당 경남'·'정의당 <경남시군>(위원회/시당)'이 직접 주체로 있는지 확인한다."""
+    return _find_explicit_gn_jp_subject_pos(text, context_text) != -1
+
+
+def _has_only_other_jp_chapter(text: str, context_text: str = "") -> bool:
+    """텍스트가 정의당 타 시도당·타 지역위·중앙당 단독(제주도당·강원도당·대전시당·서산태안위 등)을 지칭하고 경남 조직이 없는지 확인한다."""
+    if _has_explicit_gn_jp_subject(text, context_text):
+        return False
+    if "중앙당" in text:
+        return True
+    if _GN_JP_OTHER_PROVINCE_CHAPTER_RE.search(text):
+        return True
+    if _GN_JP_DIRECT_OTHER_PROVINCE_RE.search(text):
+        return True
+    for match in _GN_JP_NAMED_CHAPTER_RE.finditer(text):
+        chapter = match.group("chapter")
+        if chapter not in _GN_JP_CENTRAL_COMMITTEES and not _is_gyeongnam_chapter_name(chapter, context_text or text):
+            return True
+    return False
+
+
+def _has_title_gyeongnam_cue(clean_title: str, clean_summary: str = "") -> bool:
+    """제목에 경남 지역(경남·경상남도·18개 시군 등) 현안 근거가 있는지 확인한다."""
+    combined = f"{clean_title} {clean_summary}"
+    matched_regions = [r for r in _GN_JP_CHAPTER_REGIONS if r in clean_title]
+    if not matched_regions:
+        return False
+    # '고성'만 걸린 경우 강원 고성 기사 오판 차단
+    if matched_regions == ["고성"] and "강원" in combined and "경남" not in combined and "경상남도" not in combined:
+        return False
+    # '양산'만 걸린 경우 대량생산(量産) 동음이의어 오판 차단
+    if matched_regions == ["양산"] and any(kw in combined for kw in _GN_JP_YANGSAN_MASS_PROD_KEYWORDS):
+        if not any(kw in combined for kw in ("양산시", "양산지역", "양산갑", "양산을", "경남")):
+            return False
+    return True
+
+
+def _is_direct_jp_subject_in_title(subject_title: str) -> bool:
+    """제목(앞 인용구 제거 후)에서 '정의당'이 타 정당·타 기관 뒤에 묻히지 않고 직접 주어로 등장하는지 판정한다."""
+    jp_pos = subject_title.find("정의당")
+    if jp_pos == -1:
+        return False
+    if _GN_JP_MULTI_PARTY_BEFORE_RE.search(subject_title):
+        return False
+    if _GN_JP_MULTI_PARTY_AFTER_RE.search(subject_title):
+        return False
+    if _GN_JP_PAST_OR_TARGET_RE.search(subject_title):
+        return False
+
+    prefix = subject_title[:jp_pos]
+    if any(actor in prefix for actor in _GN_JP_OTHER_SUBJECT_ACTORS):
+        return False
+    if _GN_JP_PROVINCIAL_GOV_PREFIX_RE.search(prefix):
+        return False
+    # 여야 종합 기사(예: '여야 경남도당 ...') 차단
+    if "여야" in prefix:
+        return False
+    return True
+
+
+def _has_gn_jp_lead_in_summary(clean_summary: str) -> bool:
+    """요약(본문) 첫머리에 정의당 경남도당(지역위)이 직접 성명·입장 주체로 등장하는지 확인한다."""
+    if not clean_summary or "정의당" not in clean_summary:
+        return False
+    lead_body = _GN_JP_SUMMARY_BYLINE_RE.sub("", clean_summary).strip()
+    lead = lead_body[:_GN_JP_SUMMARY_LEAD_CHARS]
+    if not lead or "정의당" not in lead:
+        return False
+    if _has_only_other_jp_chapter(lead, clean_summary):
+        return False
+    gn_jp_pos = _find_explicit_gn_jp_subject_pos(lead, clean_summary)
+    if gn_jp_pos == -1:
+        return False
+
+    prefix = lead[:gn_jp_pos]
+    if _GN_JP_SUMMARY_BACKGROUND_RE.search(prefix):
+        return False
+    if any(actor in prefix for actor in _GN_JP_OTHER_SUBJECT_ACTORS):
+        return False
+    if _GN_JP_PROVINCIAL_GOV_PREFIX_RE.search(prefix):
+        return False
+    if _GN_JP_MULTI_PARTY_BEFORE_RE.search(lead) or _GN_JP_MULTI_PARTY_AFTER_RE.search(lead):
+        return False
+    if _GN_JP_PAST_OR_TARGET_RE.search(lead):
+        return False
+    return any(
+        kw in lead_body[:_GN_JP_SUMMARY_ACTION_WINDOW_CHARS]
+        for kw in _GN_JP_STATEMENT_ACTION_KEYWORDS
+    )
+
+
+def is_gyeongnam_justice_party_text(title: str, summary: str = "") -> bool:
+    """제목·요약 기준으로 정의당 경남도당(및 경남 지역위원회)의 직접 성명·논평 보도인지 판정한다.
+
+    판정 대상:
+    1. 제목에 '정의당 경남도당'·'정의당 경남'·'정의당 <경남 18개 시·군>(위원회/시당)'이 직접 주체로 등장
+    2. 제목에 '정의당'이 직접 주어로 등장하고, 경남 지역 현안 + 성명/논평/입장/기자회견/촉구/규탄/반대 등
+       행동 표현(또는 직접 인용)이 함께 나오거나, 요약 첫머리에서 정의당 경남도당(지역위)이 직접 주체로 확인됨
+    3. 제목이 순수 인용문 등으로 타 기관 주체가 없고, 요약 첫머리에서 정의당 경남도당(지역위)이
+       직접 성명·논평 주체로 등장
+
+    오판 방지:
+    - 정의당 제주도당·강원도당·대전시당·서산태안위 등 타 시도당·타 지역위 기사는 절대 True를 반환하지 않는다.
+    - 타 정당의 '정의당 과거 논평 소환', 여야 여러 정당 나열 종합 기사, 신문 사설·칼럼·포토뉴스,
+      타 기관 기사의 요약에 배경으로 스쳐 언급된 기사는 제외한다.
+    """
+    raw_title = (title or "").strip()
+    if not raw_title:
+        return False
+    if is_opinion_title(raw_title, _GN_JP_EDITORIAL_OPINION_CONFIG):
+        return False
+
+    clean_title = _strip_trailing_media_suffix(raw_title)
+    clean_title = _GN_JP_LEADING_TAG_RE.sub("", clean_title).strip()
+    clean_summary = strip_navigation_region_menu((summary or "").strip())
+
+    if "정의당" not in clean_title and "정의당" not in clean_summary:
+        return False
+
+    # 제목에 타 시도당·타 지역위가 명시된 경우(경남 조직 동시 명시 제외) 즉시 제외
+    if _has_only_other_jp_chapter(clean_title, f"{clean_title} {clean_summary}"):
+        return False
+
+    non_quoted_title = _GN_JP_LEADING_QUOTE_RE.sub("", clean_title).strip()
+    subject_title = non_quoted_title or clean_title
+
+    if "정의당" in clean_title:
+        if not _is_direct_jp_subject_in_title(subject_title):
+            return False
+        # 1. 제목에 '정의당 경남도당' / '정의당 경남' / '정의당 <경남시군>위원회' 직접 명시
+        if _has_explicit_gn_jp_subject(subject_title, f"{clean_title} {clean_summary}"):
+            return True
+        # 2. 제목에 '정의당'이 직접 주어로 나오고, 경남 지역 현안 + 성명/촉구/규탄/반대(또는 인용) 포함
+        has_action_or_quote = (
+            any(kw in clean_title for kw in _GN_JP_STATEMENT_ACTION_KEYWORDS)
+            or bool(_GN_JP_QUOTE_RE.search(clean_title))
+        )
+        if _has_title_gyeongnam_cue(clean_title, clean_summary) and has_action_or_quote:
+            return True
+        # 3. 제목에는 '정의당'만 직접 주어로 나오지만 요약 첫머리에서 정의당 경남도당(지역위)이 확인되는 경우
+        if has_action_or_quote and _has_gn_jp_lead_in_summary(clean_summary):
+            return True
+        return False
+
+    # 제목에 '정의당'이 없는 경우: 제목(앞 인용구 제외)에 다른 기관·정당 주체가 없을 때만 요약 첫머리 직접 주체를 인정
+    if non_quoted_title:
+        if any(actor in non_quoted_title for actor in _GN_JP_OTHER_SUBJECT_ACTORS):
+            return False
+        if _GN_JP_PROVINCIAL_GOV_PREFIX_RE.search(non_quoted_title):
+            return False
+    return _has_gn_jp_lead_in_summary(clean_summary)
+
+
+def is_gyeongnam_justice_party_article(article: Article) -> bool:
+    """기사 객체가 정의당 경남도당(및 경남 지역위원회)의 직접 성명·논평 보도인지 판정한다."""
+    return is_gyeongnam_justice_party_text(article.title or "", article.summary or "")
+
+
+def promote_gyeongnam_justice_party_article(article: Article) -> bool:
+    """정의당 경남도당(지역위) 성명·논평 보도를 5점·justice_party·gyeongnam(both 유지)으로 최우선 보호·승격한다.
+
+    Returns:
+        보호 대상에 해당해 승격·보장이 적용됐으면 True
+    """
+    if not is_gyeongnam_justice_party_article(article):
+        return False
+
+    old_imp = article.importance
+    old_cat = article.category
+    old_scope = article.scope
+
+    article.importance = MAX_IMPORTANCE
+    article.category = "justice_party"
+    if article.scope != "both":
+        article.scope = "gyeongnam"
+
+    logger.debug(
+        f"정의당 경남도당 최우선 보호: [{article.title[:40]}] "
+        f"{old_cat}/{old_imp}점/{old_scope} → {article.category}/{article.importance}점/{article.scope}"
+    )
+    return True
 
 
 def is_short_sns_article(
@@ -392,8 +706,15 @@ def apply_keyword_boost(articles: list[Article], keywords_path: Path = KEYWORDS_
     boosted_count = 0
     excluded_count = 0
     opinion_capped_count = 0
+    gn_jp_protected_count = 0
 
     for article in articles:
+        # 0. 정의당 경남도당(및 경남 지역위) 성명·논평 보도는 AI 분류 결과와 무관하게
+        #    5점·justice_party·gyeongnam(기존 both 유지)으로 최우선 보호·승격한다.
+        if promote_gyeongnam_justice_party_article(article):
+            gn_jp_protected_count += 1
+            continue
+
         is_opinion = is_opinion_title(article.title, opinion_config)
         is_other_region = is_other_region_title_without_gyeongnam(
             article.title, other_region_kws, gn_region_kws
@@ -485,7 +806,8 @@ def apply_keyword_boost(articles: list[Article], keywords_path: Path = KEYWORDS_
 
     logger.info(
         f"키워드 가산: {boosted_count}/{len(articles)}건에 적용 "
-        f"(기부·봉사·행사 소식 {excluded_count}건은 가산 제외, "
+        f"(정의당 경남도당 최우선 보호 {gn_jp_protected_count}건, "
+        f"기부·봉사·행사 소식 {excluded_count}건은 가산 제외, "
         f"의견·포토 상한 조정 {opinion_capped_count}건)"
     )
     return articles

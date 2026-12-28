@@ -17,6 +17,10 @@ from src.collect import (
     is_google_news_article_url,
     load_feeds,
 )
+from src.keyword_boost import (
+    is_gyeongnam_justice_party_article,
+    is_gyeongnam_justice_party_text,
+)
 from src.section_builder import (
     BODY_FACT_MIN_BODY_CHARS,
     _BROAD_BODY_WORDS,
@@ -581,6 +585,14 @@ def is_duplicate_of_sent_title(
     if not norm_a or not norm_b:
         return False
 
+    # 정의당 경남도당(지역위) 성명·논평 기사는 타 기관·타 정당·타 시도당의 기발송 기사와
+    # 현안 단어(예: 경남은행·합병·중단)가 겹치더라도 48시간 중복으로 삭제하지 않는다.
+    # (양쪽 모두 정의당 경남도당(지역위) 기사인 동일 성명 재보도는 기존대로 중복 판정)
+    if is_gyeongnam_justice_party_text(title, summary) != is_gyeongnam_justice_party_text(
+        sent_title, sent_ai_summary
+    ):
+        return False
+
     if _has_region_conflict(norm_a, norm_b):
         return False
 
@@ -765,6 +777,11 @@ def is_no_body_video_duplicate_of_sent_text(
     norm_vid = normalize_title_for_comparison(article.title)
     norm_sent = normalize_title_for_comparison(sent_title)
     if not norm_vid or not norm_sent:
+        return False
+
+    if is_gyeongnam_justice_party_article(article) != is_gyeongnam_justice_party_text(
+        sent_title, sent_ai_summary
+    ):
         return False
 
     if _has_region_conflict(norm_vid, norm_sent):
@@ -1004,13 +1021,17 @@ def deduplicate_similar(
         candidates = filtered
 
     unique: list[Article] = []
-    kept_norms: list[tuple[str, str, str]] = []
+    kept_norms: list[tuple[str, str, str, bool]] = []
 
     for article in candidates:
         norm_title = normalize_title_for_comparison(article.title)
         canon_title = canonicalize_title_for_matching(norm_title)
+        article_is_gn_jp = is_gyeongnam_justice_party_article(article)
         matched_idx: Optional[int] = None
-        for idx, (kept_norm, kept_canon, kept_raw_title) in enumerate(kept_norms):
+        for idx, (kept_norm, kept_canon, kept_raw_title, kept_is_gn_jp) in enumerate(kept_norms):
+            # 정의당 경남도당(지역위) 성명 기사와 타 기관 기사는 제목이 유사해도 동일 회차 중복으로 삭제하지 않는다
+            if article_is_gn_jp != kept_is_gn_jp:
+                continue
             if _has_region_conflict(norm_title, kept_norm):
                 continue
             if _has_stage_conflict(article.title, kept_raw_title):
@@ -1025,7 +1046,7 @@ def deduplicate_similar(
 
         if matched_idx is None:
             unique.append(article)
-            kept_norms.append((norm_title, canon_title, article.title))
+            kept_norms.append((norm_title, canon_title, article.title, article_is_gn_jp))
         else:
             existing = unique[matched_idx]
             if _same_batch_keep_priority(article, trusted_sources) > _same_batch_keep_priority(
@@ -1036,7 +1057,7 @@ def deduplicate_similar(
                     f"→ [{article.source}({len((article.summary or '').strip())}자)] {article.title[:40]}"
                 )
                 unique[matched_idx] = article
-                kept_norms[matched_idx] = (norm_title, canon_title, article.title)
+                kept_norms[matched_idx] = (norm_title, canon_title, article.title, article_is_gn_jp)
 
     removed = len(candidates) - len(unique)
     if removed > 0:
