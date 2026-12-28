@@ -700,3 +700,81 @@ async def test_브리핑_파이프라인이_Step5b_KBS_2026_04_03_구기사를_�
     assert summarized_urls == [backup_fresh.url]
     assert len(captured_sections) == 1
     assert [g.primary.url for g in captured_sections[0].groups] == [backup_fresh.url]
+
+
+@pytest.mark.asyncio
+async def test_정기브리핑_발송시_send_telegram에_HTML_parse_mode를_전달한다(monkeypatch):
+    """정기 브리핑 파이프라인은 텔레그램 발송 시 parse_mode='HTML'을 전달한다"""
+    from contextlib import ExitStack
+    from src.collect import Article
+    from src.main import run_pipeline
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-anthropic")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake-bot")
+    monkeypatch.setenv("TELEGRAM_CHANNEL_ID", "fake-chan")
+    monkeypatch.setenv("TELEGRAM_ADMIN_USER_ID", "fake-admin")
+
+    article = Article(
+        title="경남도, 산업안전 종합대책 발표",
+        url="https://www.idomin.com/news/articleView.php?idxno=999&sc_code=S1N1",
+        source="경남도민일보",
+        summary="경상남도가 도내 제조업 사업장 안전 점검을 대폭 확대한다고 밝혔다. " * 6,
+    )
+
+    mock_storage = MagicMock()
+    mock_storage.get_seen_hashes.return_value = set()
+    mock_storage.get_recent_sent_articles.return_value = []
+    mock_storage.get_monthly_cost.return_value = 0.0
+
+    def fake_classify(arts, _key):
+        for a in arts:
+            a.category = "labor"
+            a.scope = "gyeongnam"
+            a.importance = 4
+            a.classified_ok = True
+        return arts, 10, 5
+
+    def fake_summarize(arts, _key, _monthly):
+        for a in arts:
+            a.ai_summary = "요약 완료"
+            a.ai_comment = "**도당 차원** 현장 점검 필요"
+        return arts, 20, 10
+
+    mock_send_telegram = AsyncMock(return_value=True)
+
+    patches = [
+        patch("src.main.setup_logger"),
+        patch("src.main.load_dotenv"),
+        patch("src.main.Storage", return_value=mock_storage),
+        patch("src.main.load_feeds", return_value=[{"name": "경남도민일보", "url": "https://idomin.com/rss", "trusted": True}]),
+        patch("src.scrape.load_scrape_config", return_value=[]),
+        patch("src.main.collect_all", return_value=[article]),
+        patch("src.main.scrape_all", return_value=[]),
+        patch("src.main.filter_seen", side_effect=lambda arts, _s: arts),
+        patch("src.main.deduplicate_similar", side_effect=lambda arts, **kwargs: arts),
+        patch("src.main.prefilter_articles", side_effect=lambda arts, _t: (arts, 0)),
+        patch("src.main.enrich_rss_articles_with_body", return_value=MagicMock(attempts=0, failures=0, reasons={})),
+        patch("src.main.notify_jina_failures", AsyncMock()),
+        patch("src.main.classify_articles", side_effect=fake_classify),
+        patch("src.main.apply_keyword_boost", side_effect=lambda arts: arts),
+        patch("src.main.apply_trusted_boost", side_effect=lambda arts, _t: arts),
+        patch("src.main.attach_issue_context", side_effect=lambda arts, _s: arts),
+        patch("src.main.enrich_primary_articles_for_summary", return_value=None),
+        patch("src.main.summarize_articles", side_effect=fake_summarize),
+        patch("src.main.send_telegram", mock_send_telegram),
+        patch("src.main.send_error_alert", AsyncMock(return_value=True)),
+    ]
+    with ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        await run_pipeline()
+
+    mock_send_telegram.assert_awaited_once()
+    sent_text, sent_token, sent_channel = mock_send_telegram.await_args.args
+    assert sent_token == "fake-bot"
+    assert sent_channel == "fake-chan"
+    assert mock_send_telegram.await_args.kwargs.get("parse_mode") == "HTML"
+    assert "<b>경남도, 산업안전 종합대책 발표</b>" in sent_text
+    assert "<b>도당 차원</b> 현장 점검 필요" in sent_text
+    assert "**" not in sent_text
+    assert "idxno=999&amp;sc_code=S1N1" in sent_text

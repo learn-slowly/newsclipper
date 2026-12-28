@@ -859,7 +859,9 @@ async def run_pipeline():
         # 8. 텔레그램 발송
         logger.info("📤 Step 8: 텔레그램 발송")
         briefing_text = format_briefing(sections, total_collected, statement_map)
-        sent = await send_telegram(briefing_text, bot_token, channel_id)
+        sent = await send_telegram(
+            briefing_text, bot_token, channel_id, parse_mode="HTML"
+        )
 
         if not sent:
             logger.error("텔레그램 발송 실패")

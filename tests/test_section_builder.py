@@ -404,7 +404,7 @@ def test_같은_점수_기사가_섹션간_균등_배분():
     assert abs(노동 - 기후) <= 1, f"동점 편향: 노동 {노동} vs 기후 {기후}"
 
 def test_텔레그램_시군_소식은_지역_소제목으로_나뉨():
-    """시군 섹션은 텔레그램 메시지에서 📍 지역 소제목 아래로 나뉘어 보인다."""
+    """시군 섹션은 텔레그램 HTML 메시지에서 굵은 📍 지역 소제목 아래로 나뉘어 보인다."""
     from src.telegram_push import _format_section
 
     articles = [
@@ -414,10 +414,10 @@ def test_텔레그램_시군_소식은_지역_소제목으로_나뉨():
     sigun = _sigun(build_sections(articles))
     text = _format_section(sigun)
 
-    assert text.startswith("🏘 경남 시군 소식")
-    assert "📍 김해 (1건)" in text
-    assert "📍 거제 (1건)" in text
-    assert text.index("📍 김해") < text.index("김해시, 버스 노선 개편") < text.index("📍 거제")
+    assert text.startswith("<b>🏘 경남 시군 소식")
+    assert "<b>📍 김해 (1건)</b>" in text
+    assert "<b>📍 거제 (1건)</b>" in text
+    assert text.index("📍 김해") < text.index("<b>김해시, 버스 노선 개편</b>") < text.index("📍 거제")
 
 
 def test_같은_사건_묶기에서_본문_충분한_기사가_구글뉴스_짧은_기사보다_대표():
