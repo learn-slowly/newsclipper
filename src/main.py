@@ -603,14 +603,20 @@ async def run_pipeline():
                     skip_jina=jina_stats.circuit_opened,
                 )
             )
-            # 원문 HTML에서 수년 전 과거 작성일이 확인된 재색인 옛날 기사는 AI 분류 전에 제외한다
+            # 원문 HTML에서 오래된 과거 작성일이 확인된 비신뢰 수집처 옛날 기사는 AI 분류 전에 제외한다
+            now_kst = get_now_kst()
             exclude_cfg = load_collect_exclude_rules()
             max_origin_age_days = int(
                 exclude_cfg.get("max_origin_age_days", DEFAULT_MAX_ORIGIN_AGE_DAYS)
             )
             fresh_articles = [
                 a for a in articles
-                if not is_stale_origin_article(a, max_age_days=max_origin_age_days)
+                if not is_stale_origin_article(
+                    a,
+                    max_age_days=max_origin_age_days,
+                    now=now_kst,
+                    trusted_sources=trusted_sources,
+                )
             ]
             stale_dropped = len(articles) - len(fresh_articles)
             if stale_dropped > 0:
@@ -746,9 +752,11 @@ async def run_pipeline():
                 sections,
                 trusted_sources=trusted_sources,
                 max_origin_age_days=max_origin_age_days,
+                now=now_kst,
                 opinion_config=opinion_config,
             )
-            # 대표 교체로 새로 올라온 기사(예: 300자 RSS 관련 기사)도 400자 미만이면 본문을 보완한다
+            # 대표 교체로 새로 올라온 기사(예: 300자 RSS 관련 기사)도 400자 미만이면 본문을 보완하고
+            # 보완 결과 원문 작성일이 오래된 비신뢰 기사로 드러나면 다시 정리한다
             promoted = [
                 g.primary
                 for s in sections
@@ -758,6 +766,15 @@ async def run_pipeline():
             ]
             if promoted:
                 enrich_fn(promoted)
+                sections, extra_dropped = filter_unusable_groups(
+                    sections,
+                    trusted_sources=trusted_sources,
+                    max_origin_age_days=max_origin_age_days,
+                    now=now_kst,
+                    opinion_config=opinion_config,
+                )
+                if extra_dropped:
+                    newly_dropped.extend(extra_dropped)
             if not newly_dropped:
                 break
             dropped_ids.update(id(a) for a in newly_dropped)
@@ -1000,6 +1017,60 @@ async def run_alert_pipeline():
         )
         if not keyword_candidates:
             logger.info("속보 후보 기사가 없어 AI 분류 없이 종료합니다")
+            return
+
+        # 비신뢰 수집처(구글 알리미·구글뉴스 등) 속보 후보는 원문 작성일(기본 14일 기준)을 확인해
+        # 옛날 기사가 속보로 오발송되는 것을 AI 분류 전에 차단한다.
+        max_origin_age_days = int(
+            (settings.get("collect_exclude") or {}).get(
+                "max_origin_age_days", DEFAULT_MAX_ORIGIN_AGE_DAYS
+            )
+        )
+        stale_candidates: list[Article] = []
+        fresh_candidates: list[Article] = []
+        for article in keyword_candidates:
+            if is_stale_origin_article(
+                article,
+                max_age_days=max_origin_age_days,
+                now=now_kst,
+                trusted_sources=trusted_sources,
+            ):
+                stale_candidates.append(article)
+            else:
+                fresh_candidates.append(article)
+
+        untrusted_to_check = [
+            a
+            for a in fresh_candidates
+            if a.source not in trusted_sources and a.origin_published_at is None
+        ]
+        if untrusted_to_check:
+            enrich_primary_articles_for_summary(untrusted_to_check)
+            remaining_candidates: list[Article] = []
+            for article in fresh_candidates:
+                if is_stale_origin_article(
+                    article,
+                    max_age_days=max_origin_age_days,
+                    now=now_kst,
+                    trusted_sources=trusted_sources,
+                ):
+                    stale_candidates.append(article)
+                else:
+                    remaining_candidates.append(article)
+            fresh_candidates = remaining_candidates
+
+        for stale in stale_candidates:
+            storage.mark_alert_processed(
+                stale.url_hash, stale.url, stale.title, importance=0, sent_alert=False
+            )
+        if stale_candidates:
+            logger.info(
+                f"🕰️ 과거 작성 원문 속보 후보 {len(stale_candidates)}건 제외 "
+                f"(기준 {max_origin_age_days}일, alert_seen 미발송 기록)"
+            )
+        keyword_candidates = fresh_candidates
+        if not keyword_candidates:
+            logger.info("과거 작성 원문 제외 후 속보 후보 기사가 없어 AI 분류 없이 종료합니다")
             return
 
         # 후보 기사만 AI 분류 (Haiku) → 키워드·신뢰 매체 가산 → 중요도 4점 이상 최종 판정

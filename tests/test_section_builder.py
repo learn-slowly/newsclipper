@@ -2257,7 +2257,7 @@ def test_Step5b_빈요약_비신뢰구글기사와_구기사는_교체또는_제
     updated, dropped = filter_unusable_groups(
         [sec],
         trusted_sources={"경남신문"},
-        max_origin_age_days=365,
+        max_origin_age_days=14,
         now=datetime(2026, 12, 19),
     )
     assert len(updated) == 1
@@ -2990,3 +2990,101 @@ def test_대괄호_없는_현장칼럼_사설_기자수첩도_의견기사_상�
     assert len(opinion_selected) == 2
     assert len(regular_selected) == 4
     assert {a.url for a in regular_selected} == {a.url for a in regular_articles}
+
+
+def test_filter_unusable_groups_blocks_14d_stale_untrusted_swaps_group_and_protects_trusted():
+    """2026-12-28 실사례: 14일 이상 지난 비신뢰 원문 대표는 묶음 내 정상 기사로 교체·단독 제외하고, 13일 이내와 신뢰 매체는 보호한다."""
+    from datetime import datetime
+    from src.section_builder import ArticleGroup, Section, filter_unusable_groups
+
+    now = datetime(2026, 12, 28, 7, 0, 0)
+    trusted = {"경남도민일보", "경남신문"}
+
+    # 1. KBS 2026-04-03(269일 전) 비신뢰 대표 + 같은 묶음 정상 기사 → 정상 기사로 대표 교체
+    kbs_stale = Article(
+        title="'창원 준공영제 5년'…“예산 늘고 파업 반복” 대안은? - KBS 뉴스",
+        url="https://news.kbs.co.kr/news/pc/view/view.do?ncd=8526579",
+        source="구글알리미-창원",
+        summary="창원 준공영제 5년 본문 보완 완료. " * 10,
+        body_fetched=True,
+        published_at=datetime(2026, 12, 27, 21, 15, 33),
+        origin_published_at=datetime(2026, 4, 3),
+        category="regional_politics",
+        importance=4,
+        scope="gyeongnam",
+    )
+    fresh_related = Article(
+        title="창원 시내버스 준공영제 개편 논의 본격화",
+        url="https://www.idomin.com/news/articleView.html?idxno=20261228",
+        source="경남도민일보",
+        summary="창원시가 시내버스 준공영제 개편안을 두고 시민 공청회를 열었다. " * 6,
+        category="regional_politics",
+        importance=4,
+        scope="gyeongnam",
+    )
+
+    # 2. 단독 15일 전 비신뢰 기사 → 제외
+    stale_15d = Article(
+        title="창원시 노사 갈등 대안 논의 - 지역뉴스",
+        url="https://example.com/stale-15d",
+        source="구글알리미-창원",
+        summary="창원시 노사 갈등 대안을 논의하는 간담회가 열렸다. " * 6,
+        body_fetched=True,
+        origin_published_at=datetime(2026, 12, 13),
+        category="regional_politics",
+        importance=4,
+        scope="gyeongnam",
+    )
+
+    # 3. 13일 이내 비신뢰 기사 → 정상 통과
+    fresh_13d = Article(
+        title="창원 시내버스 노사 임단협 잠정 합의 - 지역뉴스",
+        url="https://example.com/fresh-13d",
+        source="구글알리미-창원",
+        summary="창원 시내버스 노사가 임금단체협약에 잠정 합의했다. " * 6,
+        body_fetched=True,
+        origin_published_at=datetime(2026, 12, 15),
+        category="regional_politics",
+        importance=4,
+        scope="gyeongnam",
+    )
+
+    # 4. 신뢰 매체 기사는 원문 작성일이 20일 전이어도 오차단하지 않는다
+    trusted_old = Article(
+        title="경남 시내버스 준공영제 기획 특집",
+        url="https://www.knnews.co.kr/news/articleView.php?idxno=20261208",
+        source="경남신문",
+        summary="경남 시내버스 준공영제의 구조적 과제를 짚은 기획 보도다. " * 6,
+        body_fetched=True,
+        origin_published_at=datetime(2026, 12, 8),
+        category="regional_politics",
+        importance=4,
+        scope="gyeongnam",
+    )
+
+    sec = Section(
+        number=6,
+        name="경남 지역 정치·선거",
+        emoji="🗳",
+        articles=[kbs_stale, fresh_related, stale_15d, fresh_13d, trusted_old],
+        groups=[
+            ArticleGroup(primary=kbs_stale, related=[fresh_related]),
+            ArticleGroup(primary=stale_15d),
+            ArticleGroup(primary=fresh_13d),
+            ArticleGroup(primary=trusted_old),
+        ],
+    )
+
+    updated, dropped = filter_unusable_groups(
+        [sec],
+        trusted_sources=trusted,
+        max_origin_age_days=14,
+        now=now,
+    )
+    assert len(updated) == 1
+    assert [g.primary.url for g in updated[0].groups] == [
+        fresh_related.url,
+        fresh_13d.url,
+        trusted_old.url,
+    ]
+    assert [a.url for a in dropped] == [stale_15d.url]

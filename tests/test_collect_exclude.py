@@ -1209,3 +1209,119 @@ def test_ai_rewriter_domain_moneytoring_is_excluded():
             is_untrusted=True,
         )
         assert reason is not None, f"제외되어야 함: {url}"
+
+
+def test_untrusted_origin_age_limit_14_days_and_safe_exceptions():
+    """2026-12-28 실사례: 비신뢰 수집처 원문 작성일 14일 기준 차단, 13일 이내·신뢰 매체·역사/통계 언급은 통과한다."""
+    from src.collect import Article, DEFAULT_MAX_ORIGIN_AGE_DAYS, is_stale_origin_article
+
+    rules = load_collect_exclude_rules()
+    assert DEFAULT_MAX_ORIGIN_AGE_DAYS == 14
+    assert rules.get("max_origin_age_days") == 14
+
+    now = datetime(2026, 12, 28, 7, 0, 0)
+    trusted = {"경남신문", "경남도민일보", "한겨레"}
+
+    # 1. 2026-12-28 시점에 2026-04-03(269일 전) KBS 기사 재현 → 차단
+    kbs_old = Article(
+        title="'창원 준공영제 5년'…“예산 늘고 파업 반복” 대안은? - KBS 뉴스",
+        url=_google_redirect("https://news.kbs.co.kr/news/pc/view/view.do?ncd=8526579"),
+        source="구글알리미-창원",
+        summary="창원시 시내버스 준공영제 시행 5년을 맞아 예산 증가와 파업 반복 문제를 짚는다.",
+        published_at=datetime(2026, 12, 27, 21, 15, 33),
+        origin_published_at=datetime(2026, 4, 3),
+    )
+    assert is_stale_origin_article(kbs_old, now=now, trusted_sources=trusted) is True
+
+    # 2. 15일 전·14일 전 비신뢰 원문 기사 → 차단
+    age_15 = Article(
+        title="창원 시내버스 노사 갈등 격화 - 지역뉴스",
+        url=_google_redirect("https://example.com/news/15d"),
+        source="구글알리미-창원",
+        summary="창원 시내버스 노사 교섭 관련 보도입니다.",
+        published_at=datetime(2026, 12, 27, 18, 0),
+        origin_published_at=datetime(2026, 12, 13),
+    )
+    age_14 = Article(
+        title="창원 시내버스 노사 교섭 결렬 - 지역뉴스",
+        url=_google_redirect("https://example.com/news/14d"),
+        source="구글알리미-창원",
+        summary="창원 시내버스 노사 교섭 관련 보도입니다.",
+        published_at=datetime(2026, 12, 27, 18, 0),
+        origin_published_at=datetime(2026, 12, 14),
+    )
+    assert is_stale_origin_article(age_15, now=now, trusted_sources=trusted) is True
+    assert is_stale_origin_article(age_14, now=now, trusted_sources=trusted) is True
+
+    # 3. 13일 이내 최근 비신뢰 기사 → 정상 통과
+    age_13 = Article(
+        title="창원 준공영제 개편안 발표 - 지역뉴스",
+        url=_google_redirect("https://example.com/news/13d"),
+        source="구글알리미-창원",
+        summary="창원시가 준공영제 개편안을 발표했다.",
+        published_at=datetime(2026, 12, 27, 18, 0),
+        origin_published_at=datetime(2026, 12, 15),
+    )
+    assert is_stale_origin_article(age_13, now=now, trusted_sources=trusted) is False
+
+    # 4. 신뢰 매체는 원문 작성일이 15일 이상 지나도 비신뢰 14일 규칙에 오차단되지 않는다
+    trusted_article = Article(
+        title="창원 준공영제 5년 기획 시리즈 종합",
+        url="https://www.knnews.co.kr/news/articleView.php?idxno=9999",
+        source="경남신문",
+        summary="창원 시내버스 준공영제 5년 기획 보도를 정리했다.",
+        published_at=datetime(2026, 12, 27, 18, 0),
+        origin_published_at=datetime(2026, 12, 10),
+    )
+    assert is_stale_origin_article(trusted_article, now=now, trusted_sources=trusted) is False
+
+    # 5. 역사 회고 연도("1979년 부마항쟁") 및 통계 비교("2023년 대비") 언급 최근 기사는 오차단 안 됨
+    history_article = Article(
+        title="1979년 부마항쟁 정신 계승…창원 시민사회 2023년 대비 참여 확대",
+        url=_google_redirect("https://example.com/news/buma-2026"),
+        source="구글알리미-창원",
+        summary="1979년 부마항쟁을 기리는 시민 문화제가 열렸으며 2023년 대비 참여 시민이 늘었다.",
+        published_at=datetime(2026, 12, 27, 18, 0),
+    )
+    assert is_stale_origin_article(history_article, now=now, trusted_sources=trusted) is False
+    assert (
+        get_collect_exclude_reason(
+            history_article.url,
+            history_article.title,
+            rules,
+            scope="gyeongnam",
+            is_untrusted=True,
+            summary=history_article.summary,
+            published_at=history_article.published_at,
+            now=now,
+        )
+        is None
+    )
+
+    # 6. 수집 단계 미리보기에 15일 전 명시적 입력일이 있으면 즉시 제외, 13일 이내는 통과
+    assert (
+        get_collect_exclude_reason(
+            _google_redirect("https://example.com/news/snippet-15d"),
+            "창원 시내버스 준공영제 점검 - KBS",
+            rules,
+            scope="gyeongnam",
+            is_untrusted=True,
+            summary="입력 2026.12.13 창원 시내버스 준공영제 관련 보도입니다.",
+            published_at=datetime(2026, 12, 27, 21, 0),
+            now=now,
+        )
+        == "과거 작성 게시물(2026-12-13)"
+    )
+    assert (
+        get_collect_exclude_reason(
+            _google_redirect("https://example.com/news/snippet-13d"),
+            "창원 시내버스 준공영제 점검 - KBS",
+            rules,
+            scope="gyeongnam",
+            is_untrusted=True,
+            summary="입력 2026.12.15 창원 시내버스 준공영제 관련 보도입니다.",
+            published_at=datetime(2026, 12, 27, 21, 0),
+            now=now,
+        )
+        is None
+    )

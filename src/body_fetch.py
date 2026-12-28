@@ -122,7 +122,7 @@ HIDDEN_STYLE_RE = re.compile(r"(?:^|;)\s*display\s*:\s*none\b", re.I)
 # 한국어·일반 문장 종결 신호 (메뉴 목록 대신 실제 기사 문장을 고르기 위한 가중치)
 SENTENCE_END_RE = re.compile(r"(?:[다요까죠]\.|[다요까죠][\"'”’]|\.\s)")
 JSONLD_SCRIPT_RE = re.compile(
-    r"<script[^>]+type=[\"']application/ld\+json[\"'][^>]*>(.*?)</script>",
+    r"<script[^>]+type\s*=\s*[\"']application/ld\+json[\"'][^>]*>(.*?)</script>",
     re.S | re.I,
 )
 META_TAG_RE = re.compile(r"<meta\s+[^>]+>", re.I)
@@ -736,6 +736,15 @@ _ISO_OR_SLASH_DATE_RE = re.compile(
     r"(20\d{2})\s*[.\-/년]\s*(\d{1,2})\s*[.\-/월]\s*(\d{1,2})"
 )
 _COMPACT_DATE_RE = re.compile(r"(?<!\d)(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)")
+# JSON-LD에 이스케이프되지 않은 따옴표·개행이 섞여 파싱이 실패할 때 datePublished/dateCreated만 보조 추출
+_JSONLD_DATE_FIELD_RE = re.compile(r'"(?:datePublished|dateCreated)"\s*:\s*"([^"]+)"')
+# 3순위 명시적 입력일 탐색 전 본문 밖 head·script·style·nav 영역을 제거해 상단 기사 입력일을 정확히 찾는다
+_NON_BODY_DATE_STRIP_RE = re.compile(
+    r"<(?:head|script|style|noscript|svg|nav)\b[^>]*>.*?</(?:head|script|style|noscript|svg|nav)>",
+    re.I | re.S,
+)
+HTML_DATELINE_SCAN_LIMIT = 100000
+PLAIN_DATELINE_SCAN_CHARS = 4000
 
 
 def _parse_published_date_value(raw_value: str) -> Optional[datetime]:
@@ -786,8 +795,13 @@ def extract_published_date_from_html(html_text: str) -> Optional[datetime]:
     # 2순위: JSON-LD datePublished / dateCreated
     for raw in JSONLD_SCRIPT_RE.findall(html_text):
         try:
-            parsed = json.loads(raw)
+            parsed = json.loads(raw, strict=False)
         except json.JSONDecodeError:
+            fallback_match = _JSONLD_DATE_FIELD_RE.search(raw)
+            if fallback_match:
+                parsed_dt = _parse_published_date_value(fallback_match.group(1))
+                if parsed_dt is not None:
+                    return parsed_dt
             continue
         queue: list = parsed if isinstance(parsed, list) else [parsed]
         while queue:
@@ -807,10 +821,12 @@ def extract_published_date_from_html(html_text: str) -> Optional[datetime]:
             if isinstance(graph, list):
                 queue.extend(graph)
 
-    # 3순위: 페이지 텍스트 내 명시적 입력/등록/작성일 표기
-    plain_head = re.sub(r"<[^>]+>", " ", html_text[:20000])
-    plain_head = re.sub(r"\s+", " ", plain_head)
-    return extract_explicit_date_from_text(plain_head)
+    # 3순위: 페이지 본문 내 명시적 입력/등록/작성일 표기
+    # <head>·<script>·<style>·<nav>를 먼저 걷어내어 큰 헤더·스크립트 뒤의 '입력 YYYY.MM.DD'를 놓치지 않는다.
+    cleaned_html = _NON_BODY_DATE_STRIP_RE.sub(" ", html_text[:HTML_DATELINE_SCAN_LIMIT])
+    plain_head = re.sub(r"<[^>]+>", " ", cleaned_html)
+    plain_head = re.sub(r"\s+", " ", plain_head).strip()
+    return extract_explicit_date_from_text(plain_head, max_chars=PLAIN_DATELINE_SCAN_CHARS)
 
 
 def _hangul_ratio(text: str) -> float:

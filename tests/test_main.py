@@ -445,7 +445,7 @@ async def test_브리핑_파이프라인이_Step5b_단독_빈요약_비신뢰구
         "min_per_section": 1,
         "max_per_section": 1,
         "max_opinion_items": 2,
-        "collect_exclude": {"max_origin_age_days": 365},
+        "collect_exclude": {"max_origin_age_days": 14},
     }
 
     patches = [
@@ -553,7 +553,7 @@ async def test_브리핑_파이프라인이_Step5b_58자_실패_구글알리미�
         "min_per_section": 1,
         "max_per_section": 1,
         "max_opinion_items": 2,
-        "collect_exclude": {"max_origin_age_days": 365},
+        "collect_exclude": {"max_origin_age_days": 14},
     }
 
     patches = [
@@ -592,3 +592,110 @@ async def test_브리핑_파이프라인이_Step5b_58자_실패_구글알리미�
     assert rss_300_backup.url in enriched_urls
     assert len(captured_sections) == 1
     assert [g.primary.url for g in captured_sections[0].groups] == [rss_300_backup.url]
+
+
+@pytest.mark.asyncio
+async def test_브리핑_파이프라인이_Step5b_KBS_2026_04_03_구기사를_제외하고_다음순위_정상기사로_보충한다(monkeypatch):
+    """2026-12-28 실사례: 구글알리미-창원 KBS 2026-04-03(269일 전) 기사를 Step 5-b에서 제외하고 다음 순위 정상 기사로 보충한다."""
+    from contextlib import ExitStack
+    from datetime import datetime
+    from src.collect import Article
+    from src.main import KST, run_pipeline
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-anthropic")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake-bot")
+    monkeypatch.setenv("TELEGRAM_CHANNEL_ID", "fake-chan")
+    monkeypatch.setenv("TELEGRAM_ADMIN_USER_ID", "fake-admin")
+
+    kbs_stale = Article(
+        title="'창원 준공영제 5년'…“예산 늘고 파업 반복” 대안은? - KBS 뉴스",
+        url="https://www.google.com/url?url=https://news.kbs.co.kr/news/pc/view/view.do?ncd=8526579",
+        source="구글알리미-창원",
+        summary="창원 준공영제 5년 예산 늘고 파업 반복 대안은...",
+        published_at=datetime(2026, 12, 27, 21, 15, 33),
+    )
+    backup_fresh = Article(
+        title="경남도, 창원산단 하청 노동자 안전관리 종합대책 발표",
+        url="https://www.idomin.com/news/articleView.html?idxno=20261228",
+        source="경남도민일보",
+        summary="경상남도가 창원 국가산단 하청 노동자 산재 예방을 위한 종합대책을 발표했다. " * 6,
+        published_at=datetime(2026, 12, 28, 6, 30, 0),
+    )
+
+    mock_storage = MagicMock()
+    mock_storage.get_seen_hashes.return_value = set()
+    mock_storage.get_recent_sent_articles.return_value = []
+    mock_storage.get_monthly_cost.return_value = 0.0
+
+    def fake_classify(arts, _key):
+        for a in arts:
+            a.category = "labor"
+            a.scope = "gyeongnam"
+            a.importance = 5 if a is kbs_stale else 4
+            a.classified_ok = True
+        return arts, 10, 5
+
+    def fake_enrich(arts, skip_jina=False):
+        for a in arts:
+            if a is kbs_stale:
+                a.summary = "창원 시내버스 준공영제 시행 5년 예산 증가와 파업 반복 문제 점검 기사 본문. " * 8
+                a.origin_published_at = datetime(2026, 4, 3)
+                a.body_fetched = True
+
+    summarized_urls: list[str] = []
+
+    def fake_summarize(arts, _key, _monthly):
+        summarized_urls.extend(a.url for a in arts)
+        for a in arts:
+            a.ai_summary = "정상 요약"
+        return arts, 20, 10
+
+    captured_sections: list = []
+
+    def fake_format(sections, _total, _stmt_map):
+        captured_sections.extend(sections)
+        return "브리핑 본문"
+
+    tiny_settings = {
+        "min_importance": 4,
+        "max_items": 1,
+        "min_per_section": 1,
+        "max_per_section": 1,
+        "max_opinion_items": 2,
+        "collect_exclude": {"max_origin_age_days": 14},
+    }
+
+    patches = [
+        patch("src.main.setup_logger"),
+        patch("src.main.load_dotenv"),
+        patch("src.main.get_now_kst", return_value=datetime(2026, 12, 28, 7, 0, tzinfo=KST)),
+        patch("src.main.Storage", return_value=mock_storage),
+        patch("src.main.load_feeds", return_value=[{"name": "경남도민일보", "url": "https://idomin.com/rss", "trusted": True}]),
+        patch("src.scrape.load_scrape_config", return_value=[]),
+        patch("src.main.collect_all", return_value=[kbs_stale, backup_fresh]),
+        patch("src.main.scrape_all", return_value=[]),
+        patch("src.main.filter_seen", side_effect=lambda arts, _s: arts),
+        patch("src.main.deduplicate_similar", side_effect=lambda arts, **kwargs: arts),
+        patch("src.main.prefilter_articles", side_effect=lambda arts, _t: (arts, 0)),
+        patch("src.main.enrich_rss_articles_with_body", return_value=MagicMock(attempts=0, failures=0, reasons={})),
+        patch("src.main.notify_jina_failures", AsyncMock()),
+        patch("src.main.classify_articles", side_effect=fake_classify),
+        patch("src.main.apply_keyword_boost", side_effect=lambda arts: arts),
+        patch("src.main.apply_trusted_boost", side_effect=lambda arts, _t: arts),
+        patch("src.main.attach_issue_context", side_effect=lambda arts, _s: arts),
+        patch("src.main.load_keywords", return_value=tiny_settings),
+        patch("src.main.enrich_primary_articles_for_summary", side_effect=fake_enrich),
+        patch("src.main.summarize_articles", side_effect=fake_summarize),
+        patch("src.main.format_briefing", side_effect=fake_format),
+        patch("src.main.send_telegram", AsyncMock(return_value=True)),
+        patch("src.main.send_error_alert", AsyncMock(return_value=True)),
+    ]
+    with ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        await run_pipeline()
+
+    # 2026-04-03 KBS 구기사는 제외되고 대기하던 정상 경남도민일보 기사가 보충돼 요약·발송된다
+    assert summarized_urls == [backup_fresh.url]
+    assert len(captured_sections) == 1
+    assert [g.primary.url for g in captured_sections[0].groups] == [backup_fresh.url]
