@@ -464,3 +464,13 @@ def test_요약_프롬프트에_충분한_본문시_원문확인필요_단서_�
         content="충분한 길이의 본문 내용 " * 25,
     )
     assert "2026년 12월 21일" in formatted
+
+
+def test_요약_프롬프트에_연대정당은_노동당_녹색당으로_명시된다():
+    """summarize.txt에 allied_parties가 노동당·녹색당(정의당·노동당·녹색당 3당 연대) 기준으로 명시된다."""
+    from src.summarize import PROMPT_PATH
+
+    prompt = PROMPT_PATH.read_text(encoding="utf-8")
+    assert "allied_parties 기사(노동당·녹색당)" in prompt
+    assert "정의당·노동당·녹색당 3당 연대" in prompt
+    assert "진보당" not in prompt

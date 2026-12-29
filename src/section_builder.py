@@ -19,7 +19,11 @@ import re
 from loguru import logger
 
 from src import MIN_CONTENT_LENGTH
-from src.classify import resolve_justice_party_category
+from src.classify import (
+    ALLIED_PARTY_KEYWORDS,
+    resolve_allied_party_category,
+    resolve_justice_party_category,
+)
 from src.collect import (
     DEFAULT_MAX_ORIGIN_AGE_DAYS,
     Article,
@@ -559,7 +563,7 @@ SECTION_DEFS = [
     (6, "경남 지역 정치·선거", "🗳", "regional_politics", "gyeongnam"),
     (7, "정의당 — 경남", "🟡", "justice_party", "gyeongnam"),
     (8, "정의당 — 전국", "🟨", "justice_party", "national"),
-    (9, "노동당·녹색당·진보당 동향", "🤝🌿", "allied_parties", None),
+    (9, "노동당·녹색당 동향", "🤝🌿", "allied_parties", None),
     (10, "경남 시군 소식", "🏘", "regional_politics", "gyeongnam"),
 ]
 
@@ -1164,12 +1168,15 @@ def filter_unusable_groups(
 
 
 def revalidate_justice_party_sections(sections: list[Section]) -> list[Section]:
-    """Step 5-b 원문 보완 직후 정의당(섹션 7·8) 묶음을 재검증해 오분류를 재배치·제외한다.
+    """Step 5-b 원문 보완 직후 정의당(섹션 7·8)·연대정당(섹션 9) 묶음을 재검증해 오분류를 재배치·제외한다.
 
-    - 원문 확인 결과 '정의당'이 없고 '진보당'·'노동당'·'녹색당'이 확인되면
+    - 정의당(7·8번): 원문 확인 결과 '정의당'이 없고 연대정당('노동당'·'녹색당')이 확인되면
       category를 'allied_parties'로 교정하고 연대정당 섹션(9번)으로 이동한다.
-    - '정의당'도 연대정당명도 없고 본문이 충분히 확보된 경우에는
+      '정의당'도 연대정당명도 없고 타 정당(진보당 등)이거나 본문이 충분히 확보된 경우에는
       category를 'other'로 교정하고 발송 대상에서 제외한다.
+    - 연대정당(9번): 원문 확인 결과 '노동당'·'녹색당'이 없고 비연대 정당(진보당·조국혁신당·
+      기본소득당·사회민주당 등)이거나 본문이 충분히 확보된 경우에는 category를 'other'로
+      교정하고 발송 대상에서 제외한다.
     - 이동·제외 결과 비어 버린 섹션은 목록에서 정리한다.
     """
     if not sections:
@@ -1180,26 +1187,42 @@ def revalidate_justice_party_sections(sections: list[Section]) -> list[Section]:
     updated_sections: list[Section] = []
 
     for section in sections:
-        if section.number not in JUSTICE_PARTY_SECTION_NUMBERS:
-            updated_sections.append(section)
+        if section.number in JUSTICE_PARTY_SECTION_NUMBERS:
+            remaining_groups: list[ArticleGroup] = []
+            for group in section.groups:
+                resolved = resolve_justice_party_category(group.primary)
+                if resolved == "justice_party":
+                    remaining_groups.append(group)
+                elif resolved == "allied_parties":
+                    group.primary.category = "allied_parties"
+                    moved_to_allied.append(group)
+                else:
+                    group.primary.category = "other"
+                    dropped_count += 1
+
+            if remaining_groups:
+                section.groups = remaining_groups
+                section.articles = [a for g in remaining_groups for a in g.all_articles]
+                updated_sections.append(section)
             continue
 
-        remaining_groups: list[ArticleGroup] = []
-        for group in section.groups:
-            resolved = resolve_justice_party_category(group.primary)
-            if resolved == "justice_party":
-                remaining_groups.append(group)
-            elif resolved == "allied_parties":
-                group.primary.category = "allied_parties"
-                moved_to_allied.append(group)
-            else:
-                group.primary.category = "other"
-                dropped_count += 1
+        if section.number == ALLIED_PARTIES_SECTION_NUMBER:
+            remaining_groups = []
+            for group in section.groups:
+                resolved = resolve_allied_party_category(group.primary)
+                if resolved == "allied_parties":
+                    remaining_groups.append(group)
+                else:
+                    group.primary.category = "other"
+                    dropped_count += 1
 
-        if remaining_groups:
-            section.groups = remaining_groups
-            section.articles = [a for g in remaining_groups for a in g.all_articles]
-            updated_sections.append(section)
+            if remaining_groups:
+                section.groups = remaining_groups
+                section.articles = [a for g in remaining_groups for a in g.all_articles]
+                updated_sections.append(section)
+            continue
+
+        updated_sections.append(section)
 
     if moved_to_allied:
         allied_section = next(
@@ -1229,7 +1252,7 @@ def revalidate_justice_party_sections(sections: list[Section]) -> list[Section]:
 
     if moved_to_allied or dropped_count:
         logger.info(
-            f"  정의당 섹션 본문 재검증: 연대정당 이동 {len(moved_to_allied)}건, "
+            f"  정당 섹션 본문 재검증: 연대정당 이동 {len(moved_to_allied)}건, "
             f"발송 제외 {dropped_count}건"
         )
 
@@ -2523,9 +2546,43 @@ def _is_same_issue(a: Article, b: Article) -> bool:
     return False
 
 
+# 연대정당(노동당·녹색당) 공식 성명·논평 판별용 행동·입장 키워드
+_ALLIED_STATEMENT_ACTION_KEYWORDS: tuple[str, ...] = (
+    "성명", "논평", "입장", "기자회견", "회견", "촉구", "규탄", "반대",
+    "비판", "철회", "중단", "요구", "반발", "부결", "폐기", "재검토",
+    "백지화", "사퇴", "퇴진", "고발", "항의", "유감", "환영", "지지",
+    "제안", "건의", "호소", "발표", "선언", "경고", "지적", "질타",
+    "하라", "해야", "말라", "멈춰", "나서라", "책임져",
+)
+
+
 def _is_justice_party_section(section_key) -> bool:
     """섹션 키가 정의당 전용 섹션(7번 경남·8번 전국)인지 확인한다."""
     return isinstance(section_key, int) and section_key in JUSTICE_PARTY_SECTION_NUMBERS
+
+
+def _is_allied_party_section(section_key) -> bool:
+    """섹션 키가 연대정당 전용 섹션(9번 노동당·녹색당)인지 확인한다."""
+    return isinstance(section_key, int) and section_key == ALLIED_PARTIES_SECTION_NUMBER
+
+
+def _has_allied_party_statement_article(group: ArticleGroup) -> bool:
+    """묶음 내 기사가 노동당·녹색당의 공식 성명·논평인지 확인한다.
+
+    제목에 '노동당' 또는 '녹색당'이 명시돼 있고, 성명·논평·촉구·반대 등 공식 입장 표현
+    또는 직접 인용이 함께 있으면 True를 반환한다(사설·칼럼 등 의견 기사는 제외).
+    """
+    for article in group.all_articles:
+        title = (article.title or "").strip()
+        if not title or _is_editorial_title(title):
+            continue
+        if not any(party in title for party in ALLIED_PARTY_KEYWORDS):
+            continue
+        if any(kw in title for kw in _ALLIED_STATEMENT_ACTION_KEYWORDS) or any(
+            q in title for q in ('"', "“", "”", "'", "‘", "’")
+        ):
+            return True
+    return False
 
 
 def _is_regional_politics_or_sigun_section(section_key) -> bool:
@@ -2643,10 +2700,19 @@ def _merge_groups_across_sections(
 
     for i in range(n):
         is_jp_i = _is_justice_party_section(entries[i][0])
+        is_allied_i = _is_allied_party_section(entries[i][0])
+        is_allied_stmt_i = _has_allied_party_statement_article(entries[i][1])
         for j in range(i + 1, n):
             # 정의당 전용 섹션(7·8번)의 성명·동향은 비정당 일반 보도 섹션으로 흡수되지 않도록 보호한다.
             # (정의당 섹션 내부 및 7↔8 정의당 섹션 간 중복 묶기는 정상 동작 유지)
             if is_jp_i != _is_justice_party_section(entries[j][0]):
+                continue
+            # 연대정당 전용 섹션(9번 노동당·녹색당) 및 노동당·녹색당 공식 성명·논평은
+            # 노동·지역정치 등 다른 섹션 묶음에 흡수돼 빠지지 않도록 보호한다.
+            # (섹션 9 내부 동일 성명 다매체 중복 묶기는 정상 동작 유지)
+            if is_allied_i != _is_allied_party_section(entries[j][0]):
+                continue
+            if is_allied_stmt_i != _has_allied_party_statement_article(entries[j][1]):
                 continue
             # 노동(1번) 섹션의 노조·노동계 입장 기사는 일반 지역정치(6번)·시군(10번) 묶음에 흡수되지 않게 분리한다.
             if _should_skip_labor_regional_merge(

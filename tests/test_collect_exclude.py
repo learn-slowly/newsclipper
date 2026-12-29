@@ -1325,3 +1325,18 @@ def test_untrusted_origin_age_limit_14_days_and_safe_exceptions():
         )
         is None
     )
+
+
+def test_연대정당_키워드설정이_노동당_녹색당만_포함하고_진보당을_제외한다():
+    """keywords.yaml의 allied_parties와 부울경 보호 정당 목록이 오직 노동당·녹색당 기준으로 정비돼 있다."""
+    from src.keyword_boost import load_keywords
+
+    cfg = load_keywords()
+    assert cfg["categories"]["allied_parties"] == ["노동당", "녹색당"]
+
+    busan_ulsan = cfg["collect_exclude"]["busan_ulsan_solo_exclude"]
+    assert "진보당" not in busan_ulsan["protect_keywords"]
+    assert {"정의당", "노동당", "녹색당"}.issubset(set(busan_ulsan["protect_keywords"]))
+    assert {"진보당", "조국혁신당", "기본소득당", "사회민주당"}.issubset(
+        set(busan_ulsan["context_keywords"])
+    )

@@ -193,6 +193,12 @@ async def test_브리핑_파이프라인이_본문보완후_정의당_오분류�
     monkeypatch.setenv("TELEGRAM_CHANNEL_ID", "fake-chan")
     monkeypatch.setenv("TELEGRAM_ADMIN_USER_ID", "fake-admin")
 
+    labor_party = Article(
+        title="기후·노동 공동행동 제안 발표",
+        url="https://example.com/labor-party",
+        source="구글알리미-정의당",
+        summary="",
+    )
     sonsol = Article(
         title="손솔, 법관 집단행동 내막 공개…탄핵 반대 동참 40%뿐 - OBC 더원방송",
         url="https://example.com/sonsol",
@@ -223,7 +229,10 @@ async def test_브리핑_파이프라인이_본문보완후_정의당_오분류�
 
     def fake_enrich(arts, skip_jina=False):
         for a in arts:
-            if "손솔" in a.title:
+            if "공동행동" in a.title:
+                a.summary = "노동당과 녹색당이 기후·노동 공동행동을 제안하는 공식 성명을 발표했다."
+                a.body_fetched = True
+            elif "손솔" in a.title:
                 a.summary = "손솔 진보당 의원은 국회 법사위 긴급현안질의에서 표결 수치를 공개했다."
                 a.body_fetched = True
             elif "Reform" in a.title:
@@ -254,7 +263,7 @@ async def test_브리핑_파이프라인이_본문보완후_정의당_오분류�
         patch("src.main.Storage", return_value=mock_storage),
         patch("src.main.load_feeds", return_value=[]),
         patch("src.scrape.load_scrape_config", return_value=[]),
-        patch("src.main.collect_all", return_value=[sonsol, unrelated]),
+        patch("src.main.collect_all", return_value=[labor_party, sonsol, unrelated]),
         patch("src.main.scrape_all", return_value=[]),
         patch("src.main.filter_seen", side_effect=lambda arts, _s: arts),
         patch("src.main.deduplicate_similar", dedupe_spy),
@@ -280,8 +289,8 @@ async def test_브리핑_파이프라인이_본문보완후_정의당_오분류�
     mock_storage.get_recent_sent_articles.assert_called_once()
     assert dedupe_spy.call_args.kwargs["recent_articles"] == [("기발송 기사", "기발송 AI 요약")]
 
-    # Step 5-b 직후 재검증: 개혁신당 기사는 요약·발송에서 제외, 손솔 기사는 연대정당(9번)으로 이동
-    assert summarized_urls == ["https://example.com/sonsol"]
+    # Step 5-b 직후 재검증: 진보당·개혁신당 기사는 요약·발송에서 제외, 노동당 기사는 연대정당(9번)으로 이동
+    assert summarized_urls == ["https://example.com/labor-party"]
     assert [s.number for s in captured_sections] == [9]
     assert captured_sections[0].groups[0].primary.category == "allied_parties"
 
