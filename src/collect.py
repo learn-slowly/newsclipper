@@ -627,6 +627,70 @@ _LEADING_SNIPPET_DATE_RE = re.compile(
     r"^\s*(20\d{2})\s*(?:년\s*|[.\-/]\s*)(\d{1,2})\s*(?:월\s*|[.\-/]\s*)(\d{1,2})\s*(?:일|\.)?\s*(?:[—–\-·|]|$)"
 )
 
+# 영상 제목에서 방송·제작 날짜(예: "2026.12.25 (금) | ...", "(2026.12.25/뉴스데스크/MBC경남)",
+# "/ KBS 2026.12.25.", "ㅣ26년 12월 25일 MBC경남")를 추출하기 위한 패턴
+_VIDEO_TITLE_LEADING_NUM_DATE_RE = re.compile(
+    r"^\s*(?:[\[(]\s*)?(20\d{2})\s*[.\-/]\s*(\d{1,2})\s*[.\-/]\s*(\d{1,2})\.?"
+)
+_VIDEO_TITLE_LEADING_KO_DATE_RE = re.compile(
+    r"^\s*(?:[\[(]\s*)?(20\d{2})년\s*(\d{1,2})월\s*(\d{1,2})일"
+)
+_VIDEO_TITLE_BRACKET_DATE_RE = re.compile(
+    r"[\[(]\s*(\d{2,4})\s*(?:년\s*|[.\-/]\s*)(\d{1,2})\s*(?:월\s*|[.\-/]\s*)(\d{1,2})\s*(?:일|\.)?(?:\s*/[^)\]]*)?\s*[\])]"
+)
+_VIDEO_TITLE_TRAILING_DATE_RE = re.compile(
+    r"(?:[|ㅣ｜/]\s*(?:KBS|MBC|SBS|YTN|JTBC|KNN)?\s*)(\d{2,4})\s*(?:년\s*|[.\-/]\s*)(\d{1,2})\s*(?:월\s*|[.\-/]\s*)(\d{1,2})\s*(?:일|\.)?(?:\s*(?:MBC경남|KBS경남|KBS|MBC|KNN))?\s*$",
+    re.IGNORECASE,
+)
+_VIDEO_DATE_STAT_FOLLOW_RE = re.compile(
+    r"^\s*(?:대비|기준|이후|부터|보다|까지|에\s+비해|과\s+비교)"
+)
+
+
+def _build_calendar_datetime(year_str: str, month_str: str, day_str: str) -> Optional[datetime]:
+    """2자리·4자리 연도 문자열과 월·일로 유효한 2000년대 날짜(datetime)를 만든다."""
+    try:
+        year = int(year_str)
+        if len(year_str) == 2:
+            year += 2000
+        month = int(month_str)
+        day = int(day_str)
+        if 2000 <= year <= 2100:
+            return datetime(year, month, day)
+    except ValueError:
+        return None
+    return None
+
+
+def extract_video_title_date(title: str) -> Optional[datetime]:
+    """유튜브 등 영상 제목에 적힌 방송·제작 날짜(YYYY.MM.DD 등)를 추출한다.
+
+    통계·회고 비교 표현('2024년 12월 3일 이후', '2020.01.01 대비' 등)은 날짜로 잡지 않는다.
+    """
+    if not title:
+        return None
+
+    for pattern in (_VIDEO_TITLE_LEADING_NUM_DATE_RE, _VIDEO_TITLE_LEADING_KO_DATE_RE):
+        match = pattern.match(title)
+        if not match:
+            continue
+        tail = title[match.end() : match.end() + 12]
+        if _VIDEO_DATE_STAT_FOLLOW_RE.match(tail):
+            continue
+        parsed = _build_calendar_datetime(match.group(1), match.group(2), match.group(3))
+        if parsed is not None:
+            return parsed
+
+    for pattern in (_VIDEO_TITLE_BRACKET_DATE_RE, _VIDEO_TITLE_TRAILING_DATE_RE):
+        match = pattern.search(title)
+        if not match:
+            continue
+        parsed = _build_calendar_datetime(match.group(1), match.group(2), match.group(3))
+        if parsed is not None:
+            return parsed
+
+    return None
+
 
 def strip_navigation_region_menu(text: str) -> str:
     """구글 알리미 미리보기·요약에 섞인 언론사 상단 지역·섹션 메뉴 조각을 제거한다.
@@ -1199,12 +1263,19 @@ def collect_from_feed(
         fetch_body = bool(feed_config.get("fetch_body", False))
 
         for entry in feed.entries:
-            title = _clean_html(entry.get("title", ""))
+            raw_title = _clean_html(entry.get("title", ""))
+            title = raw_title
             if skip_title and re.search(skip_title, title):
                 continue
             if title_remove:
                 title = re.sub(title_remove, "", title).strip()
             link = entry.get("link", "")
+            is_video_entry = is_video_url(link) or is_video_url(url)
+            video_origin_date: Optional[datetime] = None
+            if is_video_entry:
+                raw_video_date = extract_video_title_date(raw_title)
+                if raw_video_date is not None and extract_video_title_date(title) is None:
+                    video_origin_date = raw_video_date
             summary = ""
             if use_summary:
                 raw_summary = (
@@ -1213,7 +1284,7 @@ def collect_from_feed(
                     or entry.get("media_description")
                     or ""
                 )
-                if is_video_url(link) or is_video_url(url):
+                if is_video_entry:
                     summary = _clean_youtube_summary(raw_summary)
                 else:
                     summary = _clean_html(raw_summary)
@@ -1258,6 +1329,7 @@ def collect_from_feed(
                 source=name,
                 summary=summary[:RSS_SUMMARY_MAX_LENGTH] if summary else "",
                 published_at=pub_date,
+                origin_published_at=video_origin_date,
                 fetch_body=fetch_body,
             )
             articles.append(article)

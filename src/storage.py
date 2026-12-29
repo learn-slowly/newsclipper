@@ -25,6 +25,7 @@ DEFAULT_ARTICLE_RETENTION_DAYS = 45   # articles: 이슈 추적(7일)·주간 �
 DEFAULT_SEEN_RETENTION_DAYS = 30      # seen/alert_seen: 중복 체크 기본 조회 전체(30일 보관분)
 DEFAULT_MAX_DB_SIZE_MB = 50.0         # 이 크기를 넘으면 오래된 기사부터 추가 삭제
 DEFAULT_RECENT_SENT_HOURS = 48        # 회차 간 중복 발송 방지용 최근 발송 기사 조회 시간(시간)
+DEFAULT_INCIDENT_DEDUPE_DAYS = 7      # 단발 산업재해/사고 동일 사건 중복 확인 기간(일)
 
 
 def _summary_for_storage(article) -> str:
@@ -195,6 +196,48 @@ class Storage:
     def get_recent_sent_titles(self, hours: int = DEFAULT_RECENT_SENT_HOURS) -> list[str]:
         """최근 N시간 이내 실제로 발송된(ai_summary가 비어 있지 않은) 기사 제목 목록 반환."""
         return [title for title, _ in self.get_recent_sent_articles(hours=hours)]
+
+    def get_recent_sent_incident_articles(
+        self, days: int = DEFAULT_INCIDENT_DEDUPE_DAYS
+    ) -> list[tuple[str, str]]:
+        """최근 N일 이내 실제로 발송된 정기 브리핑 기사 + 속보 기사의 (제목, AI 요약) 목록 반환.
+
+        단발 산업재해·사고 기사의 5~7일 확장 중복 확인에 사용한다.
+        정기 브리핑(articles, ai_summary 비어 있지 않음)과 속보(alert_seen, sent_alert=1)를
+        모두 합쳐 반환하며, 같은 제목이 양쪽에 있으면 AI 요약이 있는 정기 브리핑 기록을 우선 유지한다.
+        """
+        if days <= 0:
+            return []
+        cutoff = (datetime.now() - timedelta(days=days)).isoformat()
+        results: list[tuple[str, str]] = []
+        seen_titles: set[str] = set()
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """SELECT title, ai_summary FROM articles
+                   WHERE created_at >= ?
+                     AND ai_summary IS NOT NULL
+                     AND TRIM(ai_summary) != ''""",
+                (cutoff,),
+            )
+            for title, ai_summary in cursor.fetchall():
+                if not title:
+                    continue
+                results.append((title, ai_summary or ""))
+                seen_titles.add(title)
+
+            cursor.execute(
+                """SELECT title FROM alert_seen
+                   WHERE created_at >= ?
+                     AND sent_alert = 1""",
+                (cutoff,),
+            )
+            for (title,) in cursor.fetchall():
+                if not title or title in seen_titles:
+                    continue
+                results.append((title, ""))
+                seen_titles.add(title)
+        return results
 
     def mark_seen(self, url_hash: str, url: str, title: str):
         """기사를 처리 완료로 기록"""

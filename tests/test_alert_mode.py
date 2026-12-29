@@ -1236,3 +1236,116 @@ async def test_run_alert_pipeline_blocks_stale_untrusted_origin_article_and_allo
     assert rows[untrusted_15d.url_hash] == 0
     assert rows[untrusted_13d_fresh.url_hash] == 1
     assert rows[trusted_article.url_hash] == 1
+
+
+def test_keywords_yaml_defines_incident_dedupe_days_and_no_body_video_max_age():
+    """config/keywords.yaml에 단발 사고 확장 중복 기간(5~7일)과 본문 없는 영상 경과 기준(24시간)이 설정돼 있다."""
+    settings = load_keywords()
+    assert 5 <= int(settings["incident_dedupe_days"]) <= 7
+    assert int(settings["no_body_video_max_age_hours"]) == 24
+
+
+@pytest.mark.asyncio
+async def test_run_alert_pipeline_blocks_delayed_incident_after_48h_but_allows_new_milestone(
+    monkeypatch, tmp_path
+):
+    """2026-12-28 실사례: 48시간이 지난 한화오션 추락사의 사흘 뒤 해사신문 지연 속보는 7일 기록으로 차단하고 압수수색·구속영장은 통과한다."""
+    real_settings = load_keywords()
+    sent_batches: list[list[str]] = []
+
+    delayed_haesa = Article(
+        title="한화오션 거제사업장서 원청 정규직 노동자 추락 사망…노사, 사고 원인 공방 - 해사신문",
+        url="https://www.google.com/url?url=http://www.haesanews.com/news/articleView.html?idxno=154233",
+        source="구글알리미-경남노동",
+        summary="한화오션 거제사업장에서 원청 정규직 노동자가 추락 사망한 사고를 두고 노사 공방이 벌어지고 있다.",
+        importance=5,
+        classified_ok=True,
+    )
+    new_warrant = Article(
+        title="검찰, 한화오션 거제사업장 추락사 책임자 구속영장 청구",
+        url="https://www.idomin.com/news/articleView.html?idxno=20261229",
+        source="경남도민일보",
+        summary="검찰이 한화오션 거제사업장 중대재해 추락사 관련 책임자에 대해 구속영장을 청구했다.",
+        importance=5,
+        classified_ok=True,
+    )
+    distinct_incident = Article(
+        title="충남 예산 예당산단 화학공장 폭발 사고로 1명 사망",
+        url="https://www.ohmynews.com/NWS_Web/View/at_pg.aspx?CNTN_CD=A0003298322",
+        source="오마이뉴스",
+        summary="충남 예산 예당산단 화학공장에서 폭발 사고가 발생해 노동자 1명이 숨졌다.",
+        importance=5,
+        classified_ok=True,
+    )
+
+    storage = _patch_pipeline(
+        monkeypatch,
+        tmp_path,
+        [delayed_haesa, new_warrant, distinct_incident],
+        _send_true,
+    )
+    monkeypatch.setattr(main_module, "load_keywords", lambda: real_settings)
+    monkeypatch.setattr(
+        main_module,
+        "load_feeds",
+        lambda: [
+            {"name": "경남도민일보", "url": "https://idomin.com/rss", "trusted": True},
+            {"name": "오마이뉴스", "url": "https://ohmynews.com/rss", "trusted": True},
+        ],
+    )
+    monkeypatch.setattr(
+        main_module,
+        "format_alert_message",
+        lambda arts: (sent_batches.append([a.title for a in arts]), "alert")[1],
+    )
+
+    # 3일(72시간) 전 정기 브리핑·속보 발송 기록 삽입 (48시간 조회에는 안 걸리지만 7일 확장 조회에는 포함)
+    three_days_ago = datetime.now() - timedelta(hours=72)
+    three_days_iso = three_days_ago.isoformat()
+    three_days_date = three_days_ago.strftime("%Y-%m-%d")
+    with sqlite3.connect(storage.db_path) as conn:
+        conn.execute(
+            """INSERT INTO articles
+               (url_hash, url, title, source, ai_summary, briefing_date, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                "hanwha_briefing_72h",
+                "https://www.geojenews.co.kr/news/articleView.html?idxno=98552",
+                "성탄절 거제조선소 덮친 비극…한화오션서 40대 노동자 추락사",
+                "거제신문",
+                "성탄절인 12월 25일 경남 거제시 한화오션 거제사업장에서 40대 노동자가 추락해 숨졌다.",
+                three_days_date,
+                three_days_iso,
+            ),
+        )
+        conn.execute(
+            """INSERT INTO alert_seen
+               (url_hash, url, title, importance, sent_alert, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                "hanwha_alert_72h",
+                "https://www.knnews.co.kr/news/articleView.php?idxno=1558342",
+                "거제 조선소서 40대 노동자 추락해 숨져",
+                5,
+                1,
+                three_days_iso,
+            ),
+        )
+        conn.commit()
+
+    # 48시간 조회만으로는 비어 있어야 이 테스트가 7일 확장 경로를 진짜 검증한다
+    assert storage.get_recent_sent_titles(hours=48) == []
+    assert storage.get_recent_sent_alert_titles(hours=48) == []
+
+    await run_alert_pipeline()
+
+    # 해사신문 지연 속보는 차단되고, 구속영장 청구(새 국면)와 예산 공장 폭발(별개 사고)만 발송된다
+    assert len(sent_batches) == 1
+    assert set(sent_batches[0]) == {new_warrant.title, distinct_incident.title}
+    assert delayed_haesa.url_hash not in storage.get_seen_hashes()
+
+    with sqlite3.connect(storage.db_path) as conn:
+        rows = dict(conn.execute("SELECT url_hash, sent_alert FROM alert_seen").fetchall())
+    assert rows[delayed_haesa.url_hash] == 0
+    assert rows[new_warrant.url_hash] == 1
+    assert rows[distinct_incident.url_hash] == 1

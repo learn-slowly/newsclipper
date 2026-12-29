@@ -3325,3 +3325,131 @@ def test_연대정당_노동당_녹색당_성명은_노동_지역정치_시군_�
     # 2. 녹색당 논평(2번)도 하동 지역정치 보도(6번)에 흡수되지 않고 2번에 독립 유지
     assert {a.url for a in by_num[2].articles} == {green_coal.url}
     assert {a.url for a in by_num[6].articles} == {reg_coal.url}
+
+
+def test_is_stale_no_body_video_article_blocks_24h_old_empty_video_and_keeps_kbs_script_and_fresh():
+    """2026-12-25 KBS경남 실사례: 하루(24시간) 넘은 본문 없는 영상은 차단하고, 원고 추출 KBS경남 영상과 최신 영상은 유지한다."""
+    from datetime import datetime, timedelta, timezone
+    from src.collect import extract_video_title_date
+    from src.section_builder import (
+        ArticleGroup,
+        Section,
+        filter_unusable_groups,
+        is_stale_no_body_video_article,
+    )
+
+    kst = timezone(timedelta(hours=9))
+    now_1228_eve = datetime(2026, 12, 28, 18, 14, tzinfo=kst)
+    now_1229_am = datetime(2026, 12, 29, 7, 0, tzinfo=kst)
+
+    # 1. 제목 날짜 추출 검증 (방송 날짜 태그 vs 통계·회고 문구)
+    assert extract_video_title_date("2026.12.25 (금) | 박완수·조규일, 국토부·청와대 찾아 전면 재검토 촉구") == datetime(2026, 12, 25)
+    assert extract_video_title_date("박완수 지사 기자회견 (2026.12.25/뉴스데스크/MBC경남)") == datetime(2026, 12, 25)
+    assert extract_video_title_date("박완수 지사 기자회견 / KBS 2026.12.25.") == datetime(2026, 12, 25)
+    assert extract_video_title_date("박완수 지사 기자회견 ㅣ26년 12월 25일 MBC경남") == datetime(2026, 12, 25)
+    assert extract_video_title_date("2024년 12월 3일 이후 2년, 시민사회 평가") is None
+    assert extract_video_title_date("2020.01.01 대비 수출 실적 변화") is None
+
+    # 2. 실사례: 12/25 KBS경남 본문 없는 영상 (유튜브 업로드 12/28이지만 제목 날짜 2026.12.25) → 차단
+    kbs_1225_empty = Article(
+        title="2026.12.25 (금) | 박완수·조규일, 국토부·청와대 찾아 전면 재검토 촉구",
+        url="https://www.youtube.com/watch?v=2iOFHOirGMA",
+        source="KBS경남",
+        summary="",
+        published_at=datetime(2026, 12, 28, 6, 39, 52),
+        category="regional_politics",
+        importance=5,
+        scope="gyeongnam",
+    )
+    assert is_stale_no_body_video_article(kbs_1225_empty, now=now_1228_eve) is True
+
+    # 3. 예외: 방송 원고(80자 이상)가 정상 추출된 KBS경남 영상은 과거 날짜·24시간 초과여도 유지
+    kbs_1225_with_script = Article(
+        title="2026.12.25 (금) | 박완수·조규일, 국토부·청와대 찾아 전면 재검토 촉구",
+        url="https://www.youtube.com/watch?v=kbsScriptOK",
+        source="KBS경남",
+        summary=(
+            "[앵커] 박완수 경남도지사와 조규일 진주시장이 국토부와 청와대를 찾아 "
+            "2차 공공기관 지방이전 계획의 전면 재검토를 촉구했습니다. [리포트] 경남 홀대 논란이 커지고 있습니다."
+        ),
+        published_at=datetime(2026, 12, 25, 10, 0, 0),
+        category="regional_politics",
+        importance=5,
+        scope="gyeongnam",
+    )
+    assert is_stale_no_body_video_article(kbs_1225_with_script, now=now_1228_eve) is False
+
+    # 4. 제목 날짜는 없지만 published_at이 24시간 이상 지난 본문 없는 영상 → 차단
+    old_published_video = Article(
+        title="창원 산단 노동자 집회 현장 - YouTube",
+        url="https://www.google.com/url?url=https://www.youtube.com/watch?v=oldPub25h",
+        source="구글알리미-창원",
+        summary="짧은 설명",
+        published_at=datetime(2026, 12, 27, 8, 0, 0),  # 12/28 09:14 UTC 대비 25시간 전
+        category="labor",
+        importance=4,
+        scope="gyeongnam",
+    )
+    assert is_stale_no_body_video_article(old_published_video, now=now_1228_eve) is True
+
+    # 5. 어제(12/28) 방송·업로드된 본문 없는 영상은 다음 날 아침(12/29 07:00 KST) 기준 24시간 이내 → 유지
+    fresh_yesterday_video = Article(
+        title='2026.12.28 (월) | 창녕군, 상하수도 요금 인상…"시설 유지 불가피"',
+        url="https://www.youtube.com/watch?v=ruQrSyUhO6c",
+        source="KBS경남",
+        summary="",
+        published_at=datetime(2026, 12, 28, 1, 10, 4),  # 12/28 22:00 UTC 대비 20시간 50분 전
+        category="regional_politics",
+        importance=4,
+        scope="gyeongnam",
+    )
+    assert is_stale_no_body_video_article(fresh_yesterday_video, now=now_1229_am) is False
+
+    # 6. collect_from_feed에서 꼬리 날짜가 제거돼 origin_published_at에 보존된 MBC경남 12/25 빈 영상 → 차단
+    mbc_1225_stripped = Article(
+        title="박완수 지사 기자회견",
+        url="https://www.youtube.com/watch?v=mbcStripped1225",
+        source="MBC경남",
+        summary="",
+        published_at=datetime(2026, 12, 28, 7, 0, 0),
+        origin_published_at=datetime(2026, 12, 25),
+        category="regional_politics",
+        importance=4,
+        scope="gyeongnam",
+    )
+    assert is_stale_no_body_video_article(mbc_1225_stripped, now=now_1228_eve) is True
+
+    # 7. filter_unusable_groups 통합: 단독 노후 빈 영상은 제외, 관련 정상 기사가 있으면 대표 교체 유지
+    normal_article = Article(
+        title="박완수 지사 기자회견 전문 보도",
+        url="https://www.idomin.com/news/articleView.html?idxno=99999",
+        source="경남도민일보",
+        summary="박완수 경남도지사가 기자회견을 열고 2차 공공기관 이전 계획 전면 재검토를 촉구했다. " * 4,
+        category="regional_politics",
+        importance=4,
+        scope="gyeongnam",
+    )
+    sec = Section(
+        number=6,
+        name="경남 지역 정치·선거",
+        emoji="🗳",
+        articles=[kbs_1225_empty, kbs_1225_with_script, old_published_video, mbc_1225_stripped, normal_article],
+        groups=[
+            ArticleGroup(primary=kbs_1225_empty),
+            ArticleGroup(primary=kbs_1225_with_script),
+            ArticleGroup(primary=old_published_video),
+            ArticleGroup(primary=mbc_1225_stripped, related=[normal_article]),
+        ],
+    )
+    updated, dropped = filter_unusable_groups(
+        [sec],
+        trusted_sources={"KBS경남", "MBC경남", "경남도민일보"},
+        no_body_video_max_age_hours=24,
+        now=now_1228_eve,
+    )
+    assert len(updated) == 1
+    assert [g.primary.url for g in updated[0].groups] == [
+        kbs_1225_with_script.url,
+        normal_article.url,
+    ]
+    assert {a.url for a in dropped} == {kbs_1225_empty.url, old_published_video.url}

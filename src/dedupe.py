@@ -289,6 +289,205 @@ _VIDEO_MIN_COVERAGE_RATIO = 0.60
 _VIDEO_MIN_ANCHOR_LENGTH = 3
 _VIDEO_MIN_TOPIC_MATCHES = 2
 
+# ── 단발 산업재해·사고 확장 중복 확인(5~7일) 판별 상수 (2026-12-29 추가) ──
+# 예방·교육·법안 일반 보도 오탐을 막기 위해 검사 전 제거할 복합 표현
+_INCIDENT_PREVENTION_PHRASES: tuple[str, ...] = (
+    "중대재해예방",
+    "중대재해 예방",
+    "중대재해처벌법 교육",
+    "중대재해 처벌법 교육",
+    "중대재해 교육",
+    "산재예방",
+    "산재 예방",
+    "산업재해 예방",
+)
+_INCIDENT_LAW_PHRASES: tuple[str, ...] = (
+    "중대재해처벌법",
+    "중대재해 처벌법",
+    "중처법",
+)
+_INCIDENT_CEREMONY_KEYWORDS: tuple[str, ...] = (
+    "기념식",
+    "시상식",
+    "표창",
+    "예방교육",
+    "안전교육",
+    "캠페인",
+    "수료식",
+    "토론회",
+    "포럼",
+    "세미나",
+    "워크숍",
+)
+# 단독 등장만으로도 단발 사고/산재 기사로 볼 수 있는 명시적 복합어
+_INCIDENT_DIRECT_COMPOUNDS: tuple[str, ...] = (
+    "추락사",
+    "질식사",
+    "감전사",
+    "매몰사",
+    "끼임사",
+    "압사",
+    "산재 사망",
+    "산재사망",
+    "사망사고",
+    "사망 사고",
+    "추락사고",
+    "추락 사고",
+    "끼임사고",
+    "끼임 사고",
+    "깔림사고",
+    "깔림 사고",
+    "붕괴사고",
+    "붕괴 사고",
+    "폭발사고",
+    "폭발 사고",
+    "매몰사고",
+    "매몰 사고",
+    "질식사고",
+    "질식 사고",
+    "감전사고",
+    "감전 사고",
+)
+# 사고 유형어 + 인명 피해/상태어 조합 (예: '추락해 숨져', '폭발 ... 사망', '붕괴 ... 고립')
+_INCIDENT_MECHANISM_KEYWORDS: tuple[str, ...] = (
+    "추락",
+    "끼임",
+    "끼여",
+    "끼어",
+    "끼인",
+    "깔림",
+    "깔려",
+    "깔린",
+    "질식",
+    "감전",
+    "매몰",
+    "붕괴",
+    "폭발",
+    "화재",
+    "떨어져",
+    "맞아",
+    "치여",
+    "치어",
+    "중대재해",
+    "산재",
+    "산업재해",
+)
+_INCIDENT_CASUALTY_KEYWORDS: tuple[str, ...] = (
+    "사망",
+    "숨져",
+    "숨진",
+    "숨졌다",
+    "심정지",
+    "중상",
+    "사상",
+    "시신",
+    "고립",
+    "실종",
+    "참사",
+)
+# 산업현장/노동자 + 구체적 사고·중대재해 조합 (예: '창원 공장서 중대재해 발생', '거제 조선소 폭발')
+_INCIDENT_WORKPLACE_KEYWORDS: tuple[str, ...] = (
+    "노동자",
+    "작업자",
+    "근로자",
+    "하청",
+    "조선소",
+    "사업장",
+    "공장",
+    "공사장",
+    "건설현장",
+    "신축 현장",
+    "신축현장",
+    "산단",
+    "산업단지",
+    "제철소",
+    "발전소",
+    "작업 중",
+    "작업중",
+)
+_INCIDENT_WORKPLACE_EVENT_KEYWORDS: tuple[str, ...] = (
+    "중대재해",
+    "사망",
+    "숨져",
+    "숨진",
+    "숨졌다",
+    "심정지",
+    "중상",
+    "추락",
+    "끼임",
+    "끼여",
+    "끼어",
+    "끼인",
+    "깔림",
+    "깔려",
+    "깔린",
+    "질식",
+    "감전",
+    "매몰",
+    "붕괴",
+    "폭발",
+    "화재",
+    "고립",
+    "실종",
+)
+
+# 단발 사고 후속의 중대한 새 국면 전환 판별 키워드 (압수수색·특별감독·구속영장·기소)
+# 단순 촉구·요구 성명('특별감독 촉구', '구속 처벌하라')이 실제 강제수사·행정처분으로 오인되지 않게 구분한다.
+_ACCIDENT_MILESTONE_DEMAND_KEYWORDS: tuple[str, ...] = (
+    "촉구",
+    "요구",
+    "하라",
+    "해야",
+    "건의",
+    "청원",
+)
+_ACCIDENT_MILESTONE_EXECUTION_KEYWORDS: tuple[str, ...] = (
+    "착수",
+    "실시",
+    "단행",
+    "돌입",
+    "진행",
+    "청구",
+    "신청",
+    "발부",
+    "기각",
+    "영장",
+    "구속기소",
+    "구속 기소",
+    "불구속",
+    "약식기소",
+    "재판에 넘겨",
+    "넘겨",
+    "노동부",
+    "고용부",
+    "고용노동부",
+    "경찰",
+    "검찰",
+    "법원",
+    "수사당국",
+    "중수청",
+)
+_ACCIDENT_WARRANT_ISSUED_KEYWORDS: tuple[str, ...] = (
+    "구속영장 발부",
+    "영장 발부",
+    "구속기소",
+    "구속 기소",
+)
+_ACCIDENT_WARRANT_ANY_KEYWORDS: tuple[str, ...] = (
+    "구속영장",
+    "영장 청구",
+    "영장 신청",
+    "영장 심사",
+    "영장 실질심사",
+    "영장 발부",
+)
+_ACCIDENT_INDICTMENT_KEYWORDS: tuple[str, ...] = (
+    "기소",
+    "재판에 넘겨",
+    "공소제기",
+    "공소 제기",
+)
+
 
 def filter_seen(articles: list[Article], storage: Storage) -> list[Article]:
     """DB에 이미 있는 기사 제거
@@ -333,11 +532,82 @@ def _has_region_conflict(norm_a: str, norm_b: str) -> bool:
     return bool(regions_a and regions_b and not (regions_a & regions_b))
 
 
+def is_single_incident_article(title: str, summary: str = "") -> bool:
+    """기사가 중대재해·추락·끼임·사망 등 단발 산업재해/사고 기사인지 판정한다.
+
+    - 5~7일 확장 중복 확인 대상을 단발 사고 기사로 한정해, 일반 정치·예산·교섭 기사의
+      후속 보도가 48시간을 넘어 오차단되지 않게 한다.
+    - '지지율 추락'·'9위 추락'·'소멸우려 추락' 같은 비유 표현과 '중대재해예방 표창'·
+      '산재 예방교육' 같은 예방·행사 기사는 단발 사고로 보지 않는다.
+    """
+    raw_title = (title or "").strip()
+    if not raw_title:
+        return False
+
+    cleaned = raw_title
+    for phrase in _INCIDENT_PREVENTION_PHRASES:
+        cleaned = cleaned.replace(phrase, " ")
+
+    if any(kw in cleaned for kw in _INCIDENT_DIRECT_COMPOUNDS):
+        return True
+
+    if any(kw in raw_title for kw in _INCIDENT_CEREMONY_KEYWORDS):
+        return False
+
+    if any(kw in cleaned for kw in _INCIDENT_MECHANISM_KEYWORDS) and any(
+        kw in cleaned for kw in _INCIDENT_CASUALTY_KEYWORDS
+    ):
+        return True
+
+    cleaned_no_law = cleaned
+    for phrase in _INCIDENT_LAW_PHRASES:
+        cleaned_no_law = cleaned_no_law.replace(phrase, " ")
+
+    if any(kw in cleaned_no_law for kw in _INCIDENT_WORKPLACE_KEYWORDS) and any(
+        kw in cleaned_no_law for kw in _INCIDENT_WORKPLACE_EVENT_KEYWORDS
+    ):
+        return True
+
+    return False
+
+
+def _extract_accident_major_milestones(title: str) -> set[str]:
+    """사고 후속 기사 제목에서 실제 집행·처분된 중대한 새 국면(압수수색·특별감독·구속영장·기소)을 추출한다.
+
+    단순 촉구·요구 성명('특별감독 촉구', '책임자 구속 처벌하라')처럼 수사·행정 집행 근거가 없는
+    발언 제목은 빈 집합을 돌려준다.
+    """
+    raw = (title or "").strip()
+    if not raw:
+        return set()
+
+    has_demand = any(kw in raw for kw in _ACCIDENT_MILESTONE_DEMAND_KEYWORDS)
+    has_exec = any(kw in raw for kw in _ACCIDENT_MILESTONE_EXECUTION_KEYWORDS)
+    if has_demand and not has_exec:
+        return set()
+
+    milestones: set[str] = set()
+    if "압수수색" in raw:
+        milestones.add("압수수색")
+    if "특별감독" in raw:
+        milestones.add("특별감독")
+    if any(kw in raw for kw in _ACCIDENT_WARRANT_ANY_KEYWORDS):
+        milestones.add("구속영장")
+    if any(kw in raw for kw in _ACCIDENT_WARRANT_ISSUED_KEYWORDS):
+        milestones.add("구속영장")
+        milestones.add("구속영장_발부")
+    if any(kw in raw for kw in _ACCIDENT_INDICTMENT_KEYWORDS):
+        milestones.add("기소")
+    return milestones
+
+
 def is_forward_stage_progression(new_title: str, sent_title: str) -> bool:
     """이미 발송된 기사에서 새 기사로 핵심 전개 반전이 일어났는지 확인한다.
 
     1. 파업·심사 예고/대비 → 잠정합의·타결·파업유보·수정의결 전환
     2. 중대재해·사고 진행/구조 단계(고립·실종·매몰·구조) → 사망 확인·행정조치(사망·숨져·추락사·시신·특별감독·작업중지) 전환
+    3. 단발 사고 기발송 → 압수수색·특별감독·구속영장(청구→발부 포함)·기소 등 중대한 새 국면 전환
+       (양쪽이 같은 국면이거나 단순 경위 재보도·작업 중단·노사 공방은 전환으로 보지 않음)
     """
     new_text = new_title or ""
     sent_text = sent_title or ""
@@ -350,7 +620,23 @@ def is_forward_stage_progression(new_title: str, sent_title: str) -> bool:
     new_is_accident_outcome = has_accident_outcome_keyword(new_text)
     sent_is_accident_outcome = has_accident_outcome_keyword(sent_text)
     sent_is_accident_ongoing = has_accident_ongoing_keyword(sent_text)
-    return new_is_accident_outcome and sent_is_accident_ongoing and not sent_is_accident_outcome
+    if new_is_accident_outcome and sent_is_accident_ongoing and not sent_is_accident_outcome:
+        return True
+
+    is_incident_context = (
+        sent_is_accident_outcome
+        or sent_is_accident_ongoing
+        or is_single_incident_article(sent_text)
+        or is_single_incident_article(new_text)
+    )
+    if is_incident_context:
+        new_milestones = _extract_accident_major_milestones(new_text)
+        if new_milestones:
+            sent_milestones = _extract_accident_major_milestones(sent_text)
+            if new_milestones - sent_milestones:
+                return True
+
+    return False
 
 
 _is_forward_stage_progression = is_forward_stage_progression
@@ -955,13 +1241,17 @@ def deduplicate_similar(
     articles: list[Article],
     recent_titles: Optional[list[str]] = None,
     recent_articles: Optional[list[tuple[str, str]]] = None,
+    recent_incident_articles: Optional[list[tuple[str, str]]] = None,
     trusted_sources: Optional[set[str]] = None,
 ) -> list[Article]:
     """제목 유사도·본문 핵심어 기반 중복 제거 (최근 발송 기사 대비 + 동일 회차 내)
 
     1. recent_articles(또는 recent_titles)가 전달되면 최근 48시간 이내 이미 발송된 기사와
        명백히 같은 사건의 재발송 후보를 먼저 제외한다.
-    2. 남은 기사들 중 동일 회차 안에서 제목이 매우 유사한 중복 쌍이 나오면
+    2. recent_incident_articles가 전달되면 중대재해·추락·끼임·사망 등 단발 산업재해/사고
+       기사에 한해 최근 5~7일 내 이미 발송된 정기 브리핑·속보 기록과 추가 비교해 지연 재보도를
+       차단한다 (진행/구조→사망, 압수수색·특별감독·구속영장·기소 등 새 국면 전환은 통과).
+    3. 남은 기사들 중 동일 회차 안에서 제목이 매우 유사한 중복 쌍이 나오면
        무조건 먼저 나온 기사만 남기지 않고, 본문 충실도·신뢰 매체·경남 지역지 여부·본문 길이를
        비교해 더 나은 기사를 우선 보존한다.
 
@@ -969,6 +1259,7 @@ def deduplicate_similar(
         articles: 기사 리스트
         recent_titles: 최근 발송 완료된 기사 제목 목록 (선택, 하위 호환)
         recent_articles: 최근 발송 완료된 기사의 (제목, AI 요약) 튜플 목록 (선택)
+        recent_incident_articles: 최근 5~7일 발송된 정기 브리핑·속보의 (제목, AI 요약) 목록 (선택)
         trusted_sources: 신뢰 매체 이름 집합 (선택, 미지정 시 설정 파일 기본값 사용)
 
     Returns:
@@ -983,9 +1274,12 @@ def deduplicate_similar(
     if recent_titles:
         sent_entries.extend((t, "") for t in recent_titles)
 
+    incident_entries: list[tuple[str, str]] = list(recent_incident_articles or [])
+
     candidates = articles
-    if sent_entries:
+    if sent_entries or incident_entries:
         filtered: list[Article] = []
+        incident_removed = 0
         for article in articles:
             matched_duplicate = any(
                 is_duplicate_of_sent_title(
@@ -996,7 +1290,7 @@ def deduplicate_similar(
                 )
                 for sent_title, sent_summary in sent_entries
             )
-            if not matched_duplicate:
+            if not matched_duplicate and sent_entries:
                 matched_duplicate = any(
                     is_no_body_video_duplicate_of_sent_text(
                         article,
@@ -1009,15 +1303,45 @@ def deduplicate_similar(
                     logger.debug(
                         f"기발송 글 기사와 중복되는 본문 없는 영상 제외: {article.title[:45]}"
                     )
-            else:
+            elif matched_duplicate:
                 logger.debug(f"최근 발송 기사와 유사 중복 제외: {article.title[:45]}")
+
+            if (
+                not matched_duplicate
+                and incident_entries
+                and is_single_incident_article(article.title, article.summary or "")
+            ):
+                matched_duplicate = any(
+                    is_duplicate_of_sent_title(
+                        article.title,
+                        sent_title,
+                        summary=article.summary or "",
+                        sent_ai_summary=sent_summary,
+                    )
+                    for sent_title, sent_summary in incident_entries
+                )
+                if not matched_duplicate:
+                    matched_duplicate = any(
+                        is_no_body_video_duplicate_of_sent_text(
+                            article,
+                            sent_title,
+                            sent_ai_summary=sent_summary,
+                        )
+                        for sent_title, sent_summary in incident_entries
+                    )
+                if matched_duplicate:
+                    incident_removed += 1
+                    logger.debug(
+                        f"단발 사고 확장 기간 기발송 중복 제외: {article.title[:45]}"
+                    )
 
             if matched_duplicate:
                 continue
             filtered.append(article)
         cross_removed = len(articles) - len(filtered)
         if cross_removed > 0:
-            logger.info(f"최근 발송 기사 유사 중복 {cross_removed}건 제거")
+            incident_note = f" (단발 사고 확장 기간 {incident_removed}건 포함)" if incident_removed else ""
+            logger.info(f"최근 발송 기사 유사 중복 {cross_removed}건 제거{incident_note}")
         candidates = filtered
 
     unique: list[Article] = []

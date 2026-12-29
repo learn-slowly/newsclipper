@@ -1088,3 +1088,148 @@ def test_48시간_및_동일회차_중복제거에서_정의당_경남도당_성
         summary=jp_bnk_summary,
         sent_ai_summary=jp_bnk_summary,
     )
+
+
+def test_is_single_incident_article_distinguishes_real_accidents_from_metaphors_and_prevention():
+    """단발 산업재해/사고 기사는 정확히 판별하고 비유적 추락·예방교육·일반 교섭/예산 기사는 제외한다."""
+    from src.dedupe import is_single_incident_article
+
+    incident_titles = [
+        "성탄절 거제조선소 덮친 비극…한화오션서 40대 노동자 추락사",
+        "거제 조선소 40대 노동자 추락해 숨져…작업 중단 - NEWS > 상세 | MBC경남",
+        "한화오션 거제사업장서 원청 정규직 노동자 추락 사망…노사, 사고 원인 공방 - 해사신문",
+        "은평구서 청소차에 밀린 30대, 앞차 적재장치에 끼여 숨져...노동부 중대재해 조사",
+        "창원 공장서 중대재해 발생…작업자 1명 중상",
+        "평택 위험물 보관 창고서 높이 20m 선반이 ‘쿵’ 노동자 2명 고립",
+        "충남 예산 예당산단 화학공장 폭발 사고로 1명 사망",
+    ]
+    for title in incident_titles:
+        assert is_single_incident_article(title) is True, f"단발 사고로 판별되어야 함: {title}"
+
+    non_incident_titles = [
+        "'134억 쓰고 9위 추락' 한화, 류지현 감독의 반등 해법은?",
+        "‘안정’ 거제마저 ‘소멸우려’ 추락…5년마다 하락 폭 커졌다",
+        "[속보] '김어준 여조'도 민주 지지율 '추락'",
+        "경남도·경남경총, 경영인의 날 기념식…중대재해예방 유공 표창",
+        "마산자유무역지역 기업협회, 산업재해·안전사고 예방교육 열어",
+        "한화오션 거제조선소 원·하청 교섭 ‘제자리’…연말 연대 잇따라",
+        "국회, 중대재해처벌법 개정안 법사위 상정 논의",
+        "경남도의회, 2027년도 본예산안 본회의 통과",
+    ]
+    for title in non_incident_titles:
+        assert is_single_incident_article(title) is False, f"단발 사고 오탐: {title}"
+
+
+def test_incident_extended_dedupe_blocks_delayed_hanwha_resends_and_allows_major_milestones():
+    """2026-12-25~29 실사례: 48시간이 지난 뒤에도 단발 사고 7일 기록으로 지연 재보도는 차단하고 새 국면 전환은 통과한다."""
+    sent_7d_incidents = [
+        (
+            "성탄절 거제조선소 덮친 비극…한화오션서 40대 노동자 추락사",
+            "성탄절인 12월 25일 경남 거제시 한화오션 거제사업장에서 40대 노동자가 고소차에서 추락해 숨졌다.",
+        ),
+        ("거제 조선소서 40대 노동자 추락해 숨져", ""),
+        # 3일 전 일반 비사고 기사도 7일 목록에 섞여 있더라도 일반 기사에는 7일 확장을 적용하지 않는다
+        (
+            "경남도의회, 2027년도 본예산안 수정의결 통과",
+            "경남도의회가 내년도 본예산안을 본회의에서 수정의결로 통과시켰다.",
+        ),
+    ]
+
+    # 1. 48시간이 지난 뒤 들어온 지연 재보도 2건 (해사신문·MBC경남) → 7일 단발 사고 기록으로 차단
+    delayed_haesa = Article(
+        title="한화오션 거제사업장서 원청 정규직 노동자 추락 사망…노사, 사고 원인 공방 - 해사신문",
+        url="https://example.com/haesa-1228",
+        source="구글알리미-경남노동",
+        summary="한화오션 거제사업장에서 원청 정규직 노동자가 추락해 숨진 사고를 두고 노사 공방이 이어지고 있다.",
+    )
+    delayed_mbc = Article(
+        title="거제 조선소 40대 노동자 추락해 숨져…작업 중단 - NEWS > 상세 | MBC경남",
+        url="https://example.com/mbc-1229",
+        source="구글알리미-경남노동",
+        summary="한화오션 거제조선소에서 블록 운반차량과 고소차가 충돌해 40대 노동자가 추락해 숨졌다.",
+    )
+    # 단순 촉구 성명(실제 집행 아님)도 중복 차단
+    rhetoric_only = Article(
+        title="민주노총, 거제 한화오션 추락사 특별감독·책임자 구속 촉구",
+        url="https://example.com/rhetoric-1229",
+        source="경남도민일보",
+        summary="민주노총이 한화오션 추락사 특별감독과 책임자 구속을 촉구했다.",
+    )
+
+    # 2. 중대한 새 국면 전환 4건 (압수수색·특별감독·구속영장·기소) → 통과
+    new_raid = Article(
+        title="고용노동부, 40대 노동자 추락사 한화오션 거제사업장 압수수색",
+        url="https://example.com/raid-1229",
+        source="경남도민일보",
+        summary="고용노동부가 한화오션 거제사업장 압수수색에 착수했다.",
+    )
+    new_supervision = Article(
+        title="노동부, 한화오션 거제조선소 추락사 특별감독 착수",
+        url="https://example.com/sup-1229",
+        source="경향신문",
+        summary="고용노동부가 한화오션 거제조선소에 대한 특별감독에 착수했다.",
+    )
+    new_warrant = Article(
+        title="검찰, 한화오션 거제사업장 추락사 책임자 구속영장 청구",
+        url="https://example.com/warrant-1230",
+        source="한겨레",
+        summary="검찰이 사고 책임자에 대해 구속영장을 청구했다.",
+    )
+    new_indict = Article(
+        title="검찰, 한화오션 거제조선소 추락사 원청 임원 기소",
+        url="https://example.com/indict-1231",
+        source="한겨레",
+        summary="검찰이 한화오션 원청 임원을 중대재해처벌법 위반 혐의로 기소했다.",
+    )
+    # 3. 다른 회사·다른 지역 별개 사고 + 일반 비사고 기사 → 통과
+    other_company = Article(
+        title="거제 삼성중공업 50대 작업자 추락사",
+        url="https://example.com/samsung-1229",
+        source="거제신문",
+        summary="거제 삼성중공업에서 50대 작업자가 추락해 숨졌다.",
+    )
+    non_incident_budget = Article(
+        title="경남도의회, 2027년도 본예산안 수정의결 통과",
+        url="https://example.com/budget-1229",
+        source="경남신문",
+        summary="경남도의회가 내년도 본예산안을 통과시켰다.",
+    )
+
+    kept = deduplicate_similar(
+        [
+            delayed_haesa,
+            delayed_mbc,
+            rhetoric_only,
+            new_raid,
+            new_supervision,
+            new_warrant,
+            new_indict,
+            other_company,
+            non_incident_budget,
+        ],
+        recent_articles=[],
+        recent_incident_articles=sent_7d_incidents,
+    )
+    assert [a.url for a in kept] == [
+        new_raid.url,
+        new_supervision.url,
+        new_warrant.url,
+        new_indict.url,
+        other_company.url,
+        non_incident_budget.url,
+    ]
+
+    # 4. 이미 같은 국면(특별감독·구속영장 발부)이 발송된 뒤의 중복·역방향 기사는 차단
+    assert is_duplicate_of_sent_title(
+        "노동부, 한화오션 거제조선소 추락사 특별감독 실시",
+        "노동부, 한화오션 거제조선소 추락사 특별감독 착수",
+    )
+    assert is_duplicate_of_sent_title(
+        "검찰, 한화오션 거제사업장 추락사 책임자 구속영장 청구",
+        "법원, 한화오션 거제사업장 추락사 책임자 구속영장 발부",
+    )
+    # 반면 구속영장 청구 → 발부 정방향 전환은 통과
+    assert not is_duplicate_of_sent_title(
+        "법원, 한화오션 거제사업장 추락사 책임자 구속영장 발부",
+        "검찰, 한화오션 거제사업장 추락사 책임자 구속영장 청구",
+    )

@@ -787,3 +787,128 @@ async def test_정기브리핑_발송시_send_telegram에_HTML_parse_mode를_전
     assert "<b>도당 차원</b> 현장 점검 필요" in sent_text
     assert "**" not in sent_text
     assert "idxno=999&amp;sc_code=S1N1" in sent_text
+
+
+@pytest.mark.asyncio
+async def test_브리핑_파이프라인이_7일_단발사고_지연재보도와_24시간초과_빈영상을_차단하고_KBS원고영상은_유지한다(monkeypatch):
+    """2026-12-28~29 실사례 통합: 48시간 지난 한화오션 추락사 지연 보도와 12/25 빈 KBS경남 영상은 차단하고 원고 추출 영상·정상 기사는 발송한다."""
+    from contextlib import ExitStack
+    from datetime import datetime
+    from src.collect import Article
+    from src.main import KST, run_pipeline
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-anthropic")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake-bot")
+    monkeypatch.setenv("TELEGRAM_CHANNEL_ID", "fake-chan")
+    monkeypatch.setenv("TELEGRAM_ADMIN_USER_ID", "fake-admin")
+
+    # 1. 72시간 전 기발송 한화오션 추락사의 12/29 지연 재보도 → 7일 단발 사고 중복으로 Step 3에서 차단
+    delayed_hanwha = Article(
+        title="거제 조선소 40대 노동자 추락해 숨져…작업 중단 - NEWS > 상세 | MBC경남",
+        url="https://www.google.com/url?url=https://mbcgn.kr/01_new/new01_view.asp?idx=413199",
+        source="구글알리미-경남노동",
+        summary="한화오션 거제조선소에서 40대 노동자가 추락해 숨져 작업이 중단됐다.",
+    )
+    # 2. 12/25 KBS경남 본문 없는 빈 영상 → 24시간 초과 본문 없는 영상으로 차단
+    stale_empty_kbs = Article(
+        title="2026.12.25 (금) | 박완수·조규일, 국토부·청와대 찾아 전면 재검토 촉구",
+        url="https://www.youtube.com/watch?v=2iOFHOirGMA",
+        source="KBS경남",
+        summary="",
+        published_at=datetime(2026, 12, 28, 6, 39, 52),
+    )
+    # 3. 12/25 KBS경남 방송 원고 정상 추출 영상 → 예외로 통과
+    kbs_with_script = Article(
+        title="2026.12.25 (금) | 강력 반발 ‘후폭풍’…통합본사 유치도 ‘촉각’",
+        url="https://www.youtube.com/watch?v=OCTbZTmDuHQ",
+        source="KBS경남",
+        summary=(
+            "[앵커] 정부의 2차 공공기관 이전 계획에 대한 경남 지역 반발이 거세지고 있습니다. "
+            "[리포트] 자치단체와 도의회가 공동 대응에 나섰습니다. " * 3
+        ),
+        published_at=datetime(2026, 12, 28, 10, 34, 15),
+    )
+    # 4. 정상 최신 기사 → 통과
+    fresh_news = Article(
+        title="경남도, 창원산단 하청 노동자 안전관리 대책 발표",
+        url="https://www.idomin.com/news/articleView.html?idxno=20261229",
+        source="경남도민일보",
+        summary="경상남도가 창원 국가산단 하청 노동자 산재 예방 종합대책을 발표했다. " * 5,
+        published_at=datetime(2026, 12, 28, 21, 0, 0),
+    )
+
+    mock_storage = MagicMock()
+    mock_storage.get_seen_hashes.return_value = set()
+    # 48시간 이내 기록은 비어 있고, 7일 단발 사고 기록에만 12/26 한화오션 추락사가 존재
+    mock_storage.get_recent_sent_articles.return_value = []
+    mock_storage.get_recent_sent_incident_articles.return_value = [
+        (
+            "성탄절 거제조선소 덮친 비극…한화오션서 40대 노동자 추락사",
+            "성탄절인 12월 25일 경남 거제시 한화오션 거제사업장에서 40대 노동자가 추락해 숨졌다.",
+        ),
+        ("거제 조선소서 40대 노동자 추락해 숨져", ""),
+    ]
+    mock_storage.get_monthly_cost.return_value = 0.0
+
+    classified_urls: list[str] = []
+
+    def fake_classify(arts, _key):
+        for a in arts:
+            classified_urls.append(a.url)
+            a.category = "regional_politics" if a.source == "KBS경남" else "labor"
+            a.scope = "gyeongnam"
+            a.importance = 5
+            a.classified_ok = True
+        return arts, 10, 5
+
+    summarized_urls: list[str] = []
+
+    def fake_summarize(arts, _key, _monthly):
+        for a in arts:
+            summarized_urls.append(a.url)
+            a.ai_summary = "정상 요약 완료"
+        return arts, 20, 10
+
+    patches = [
+        patch("src.main.setup_logger"),
+        patch("src.main.load_dotenv"),
+        patch("src.main.get_now_kst", return_value=datetime(2026, 12, 29, 7, 0, tzinfo=KST)),
+        patch("src.main.Storage", return_value=mock_storage),
+        patch(
+            "src.main.load_feeds",
+            return_value=[
+                {"name": "KBS경남", "url": "https://youtube.com/feeds", "trusted": True},
+                {"name": "경남도민일보", "url": "https://idomin.com/rss", "trusted": True},
+            ],
+        ),
+        patch("src.scrape.load_scrape_config", return_value=[]),
+        patch(
+            "src.main.collect_all",
+            return_value=[delayed_hanwha, stale_empty_kbs, kbs_with_script, fresh_news],
+        ),
+        patch("src.main.scrape_all", return_value=[]),
+        patch("src.main.filter_seen", side_effect=lambda arts, _s: arts),
+        patch("src.main.prefilter_articles", side_effect=lambda arts, _t: (arts, 0)),
+        patch(
+            "src.main.enrich_rss_articles_with_body",
+            return_value=MagicMock(attempts=0, failures=0, reasons={}),
+        ),
+        patch("src.main.notify_jina_failures", AsyncMock()),
+        patch("src.main.classify_articles", side_effect=fake_classify),
+        patch("src.main.apply_keyword_boost", side_effect=lambda arts: arts),
+        patch("src.main.apply_trusted_boost", side_effect=lambda arts, _t: arts),
+        patch("src.main.attach_issue_context", side_effect=lambda arts, _s: arts),
+        patch("src.main.enrich_primary_articles_for_summary", return_value=None),
+        patch("src.main.summarize_articles", side_effect=fake_summarize),
+        patch("src.main.send_telegram", AsyncMock(return_value=True)),
+        patch("src.main.send_error_alert", AsyncMock(return_value=True)),
+    ]
+    with ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        await run_pipeline()
+
+    # 지연 재보도(delayed_hanwha)와 24시간 초과 빈 영상(stale_empty_kbs)은 AI 분류·요약에 넘어가지 않는다
+    assert set(classified_urls) == {kbs_with_script.url, fresh_news.url}
+    assert set(summarized_urls) == {kbs_with_script.url, fresh_news.url}
+    mock_storage.get_recent_sent_incident_articles.assert_called_once_with(days=7)
