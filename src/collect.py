@@ -44,6 +44,8 @@ CERTS_DIR = Path(__file__).parent.parent / "config" / "certs"
 EXTRA_INTERMEDIATE_CERTS: dict[str, str] = {
     # 경남도민일보: 2026-11-20부터 Sectigo 중간 인증서를 빠뜨림
     "idomin.com": "sectigo_public_server_authentication_ca_dv_r36.pem",
+    # KNN: 2026-12-26부터 GlobalSign 중간 인증서를 빠뜨림
+    "knn.co.kr": "globalsign_gcc_r46_ov_tls_ca_2025.pem",
 }
 
 

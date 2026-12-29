@@ -669,6 +669,21 @@ def _get_direct_response(
             verify=_legacy_ssl_context(),
         )
 
+    extra_cert_file = _extra_cert_file_for(url)
+    is_mock_transport = isinstance(
+        getattr(client, "_transport", None), httpx.MockTransport
+    )
+    if extra_cert_file and isinstance(client, httpx.Client) and not is_mock_transport:
+        # 중간 인증서를 빠뜨리는 서버(예: 경남도민일보·KNN)는 실패 재시도 없이
+        # 처음부터 보완 컨텍스트로 직접 요청한다.
+        return httpx.get(
+            url,
+            headers=DIRECT_HEADERS,
+            timeout=DIRECT_FETCH_TIMEOUT,
+            follow_redirects=True,
+            verify=_ssl_context_with_intermediate(extra_cert_file),
+        )
+
     try:
         return client.get(url, headers=DIRECT_HEADERS, timeout=DIRECT_FETCH_TIMEOUT)
     except httpx.ConnectError as e:
@@ -1087,7 +1102,13 @@ def fetch_body_directly_with_browser_headers(
             ) as retry_client:
                 response = retry_client.get(url, headers=headers, timeout=timeout)
         else:
-            verify = _legacy_ssl_context() if legacy_ssl else True
+            extra_cert_file = _extra_cert_file_for(url)
+            if legacy_ssl:
+                verify = _legacy_ssl_context()
+            elif extra_cert_file:
+                verify = _ssl_context_with_intermediate(extra_cert_file)
+            else:
+                verify = True
             try:
                 with httpx.Client(
                     http2=False,
@@ -1105,16 +1126,7 @@ def fetch_body_directly_with_browser_headers(
                     ) as retry_client:
                         response = retry_client.get(url, headers=headers, timeout=timeout)
                 else:
-                    cert_file = _extra_cert_file_for(url)
-                    if cert_file and "CERTIFICATE_VERIFY_FAILED" in msg:
-                        with httpx.Client(
-                            http2=False,
-                            follow_redirects=True,
-                            verify=_ssl_context_with_intermediate(cert_file),
-                        ) as retry_client:
-                            response = retry_client.get(url, headers=headers, timeout=timeout)
-                    else:
-                        raise
+                    raise
     except httpx.TimeoutException:
         return "", "error", f"시간초과({timeout}초)"
     except httpx.HTTPError as e:

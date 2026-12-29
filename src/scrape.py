@@ -35,7 +35,9 @@ from src.body_fetch import (
 )
 from src.collect import (
     Article,
+    _extra_cert_file_for,
     _legacy_ssl_context,
+    _ssl_context_with_intermediate,
     extract_explicit_date_from_text,
     extract_real_url,
     is_google_news_article_url,
@@ -1178,6 +1180,8 @@ def scrape_source(
     timeout = source_config.get("timeout", DEFAULT_SCRAPE_TIMEOUT)
     # 낡은 SSL을 쓰는 서버(예: 민중의소리)는 보안 레벨 낮춘 전용 컨텍스트로 요청
     legacy_ssl = source_config.get("legacy_ssl", False)
+    # 중간 인증서를 빠뜨리는 서버(예: KNN)는 저장소 중간 인증서를 더한 컨텍스트로 요청
+    extra_cert_file = _extra_cert_file_for(url)
 
     # 타임아웃은 일시적일 수 있으므로 짧은 백오프 후 SCRAPE_MAX_ATTEMPTS회까지 재시도한다.
     # HTTP 오류·파싱 오류 등은 재시도해도 같으므로 즉시 중단한다.
@@ -1192,6 +1196,16 @@ def scrape_source(
                     follow_redirects=True,
                     headers=req_headers,
                     verify=_legacy_ssl_context(),
+                )
+            elif extra_cert_file:
+                # 중간 인증서를 빠뜨리는 서버(예: KNN)는 그 인증서를 더한
+                # 전용 컨텍스트로 직접 요청한다. 공용 client로는 검증에 실패한다.
+                response = httpx.get(
+                    url,
+                    timeout=timeout,
+                    follow_redirects=True,
+                    headers=req_headers,
+                    verify=_ssl_context_with_intermediate(extra_cert_file),
                 )
             elif client:
                 response = client.get(url, timeout=timeout, headers=req_headers)
