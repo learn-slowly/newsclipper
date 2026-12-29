@@ -792,9 +792,10 @@ async def run_pipeline():
             logger.info("본문 미확보·구기사 제외 후 발송할 기사가 없습니다")
             return
 
-        # 5-c. 본문 보완 직후 정의당(justice_party) 오분류 재검증·섹션 재배치
+        # 5-c. 본문 보완 직후 정의당(justice_party)·연대정당(allied_parties) 오분류 재검증·섹션 재배치
         # 짧은 구글알리미 단계에서는 정당명이 가려져 있었으나 원문 확인 결과
-        # 진보당·노동당·녹색당이거나 정의당 무관 기사인 경우 연대정당 섹션 이동/제외 처리한다.
+        # 노동당·녹색당이거나 정의당·연대정당 무관 기사(진보당·조국혁신당·기본소득당·사회민주당 등 포함)인 경우
+        # 연대정당 섹션 이동/제외 처리한다.
         sections = revalidate_justice_party_sections(sections)
         if not sections:
             logger.info("정당 분류 재검증 후 발송할 기사가 없습니다")

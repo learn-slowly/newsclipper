@@ -2,7 +2,7 @@
 
 발송 기준(중요도 필터)과 연대정당 섹션 활성화를 검증한다.
 2026-07-03 품질 개선: 분량 폭주 방지(min_importance)와
-노동당·녹색당·진보당 섹션(9번) 활성화가 핵심이다.
+노동당·녹색당 섹션(9번) 활성화가 핵심이다.
 """
 
 from src.collect import Article
@@ -246,15 +246,18 @@ def test_전부_기준_미달이면_빈_섹션_생략():
 
 
 def test_연대정당_섹션_활성화():
-    """섹션 9(노동당·녹색당·진보당)가 Phase 1 활성 목록에 포함된다"""
+    """섹션 9(노동당·녹색당 동향)가 Phase 1 활성 목록에 포함되고 진보당은 제목에서 제외된다"""
     assert 9 in PHASE1_ACTIVE
 
-    articles = [_article("진보당 도의원 발의", "allied_parties", 4)]
+    articles = [_article("노동당 경남도당 정책 발표", "allied_parties", 4)]
     sections = build_sections(articles, active_sections=PHASE1_ACTIVE, min_importance=4)
 
     assert len(sections) == 1
     assert sections[0].number == 9
-    assert "진보당" in sections[0].name
+    assert sections[0].name == "노동당·녹색당 동향"
+    assert "노동당" in sections[0].name
+    assert "녹색당" in sections[0].name
+    assert "진보당" not in sections[0].name
 
 
 
@@ -1225,9 +1228,18 @@ def test_같은_중요도에서는_본문길이가_아니라_대응필요도_순
     assert grouped[0].groups[0].primary.source == "경남도민일보"
 
 
-def test_본문보완_후_정의당_섹션_재검증이_연대정당_이동과_기타_제외_빈섹션_정리를_수행한다():
-    """Step 5-b 원문 보완 직후 정의당 오분류 기사는 연대정당 섹션으로 이동하거나 발송에서 제외되고 빈 섹션은 정리된다."""
-    # 1. Step 5 시점에는 요약이 비어 있어 정의당 전국(8)에 임시 배치된 2건 + 정의당 경남(7) 정상 1건
+def test_본문보완_후_정의당_연대정당_섹션_재검증이_노동당녹색당_이동과_비연대정당_제외_빈섹션_정리를_수행한다():
+    """Step 5-b 원문 보완 직후 정의당·연대정당 오분류 기사는 노동당·녹색당만 9번으로 유지/이동하고 진보당·타 정당은 제외된다."""
+    # 1. Step 5 시점에는 요약이 비어 있어 정의당 전국(8)에 임시 배치된 3건 + 정의당 경남(7) 정상 1건 + 연대정당(9) 임시 1건
+    labor_party_misplaced = Article(
+        title="기후·노동 공동행동 제안 발표",
+        url="https://example.com/jp/labor-party",
+        source="구글알리미-정의당",
+        summary="",
+        category="justice_party",
+        importance=4,
+        scope="national",
+    )
     sonsol = Article(
         title="손솔, 법관 집단행동 내막 공개…탄핵 반대 동참 40%뿐 - OBC 더원방송",
         url="https://example.com/jp/sonsol",
@@ -1246,6 +1258,15 @@ def test_본문보완_후_정의당_섹션_재검증이_연대정당_이동과_�
         importance=4,
         scope="national",
     )
+    allied_misplaced_joguk = Article(
+        title="국회 본회의 현안 입장 발표",
+        url="https://example.com/allied/joguk",
+        source="구글알리미",
+        summary="",
+        category="allied_parties",
+        importance=4,
+        scope="national",
+    )
     real_jp_gn = Article(
         title="정의당 경남도당, 공공의료 확충 촉구 논평",
         url="https://example.com/jp/real",
@@ -1257,20 +1278,24 @@ def test_본문보완_후_정의당_섹션_재검증이_연대정당_이동과_�
     )
 
     sections = build_sections(
-        [sonsol, unrelated, real_jp_gn],
+        [labor_party_misplaced, sonsol, unrelated, allied_misplaced_joguk, real_jp_gn],
         active_sections=PHASE1_ACTIVE,
         min_importance=4,
         max_items=None,
     )
-    assert [s.number for s in sections] == [7, 8]
+    assert [s.number for s in sections] == [7, 8, 9]
 
     # 2. Step 5-b 본문 보완 시뮬레이션
+    labor_party_misplaced.summary = "노동당과 녹색당이 기후·노동 공동행동을 제안하는 공식 성명을 발표했다."
+    labor_party_misplaced.body_fetched = True
     sonsol.summary = "손솔 진보당 의원은 8일 국회 법사위 긴급현안질의에서 법관 내부 표결 수치를 공개했다."
     sonsol.body_fetched = True
     unrelated.summary = "개혁신당 지도부가 국회에서 내년도 예산안 관련 기자회견을 열고 입장을 밝혔다."
     unrelated.body_fetched = True
+    allied_misplaced_joguk.summary = "조국혁신당 원내대표가 국회 본회의 현안에 대한 공식 입장을 밝혔다."
+    allied_misplaced_joguk.body_fetched = True
 
-    # 3. 재검증 실행: 손솔→연대정당(9) 이동, 개혁신당→제외(other), 빈 정의당 전국(8) 섹션 제거
+    # 3. 재검증 실행: 노동당→연대정당(9) 이동, 진보당·개혁신당·조국혁신당→제외(other), 빈 정의당 전국(8) 섹션 제거
     revalidated = revalidate_justice_party_sections(sections)
     assert [s.number for s in revalidated] == [7, 9]
 
@@ -1278,9 +1303,11 @@ def test_본문보완_후_정의당_섹션_재검증이_연대정당_이동과_�
     assert [g.primary.url for g in jp_gn.groups] == ["https://example.com/jp/real"]
 
     allied = next(s for s in revalidated if s.number == 9)
-    assert [g.primary.url for g in allied.groups] == ["https://example.com/jp/sonsol"]
-    assert sonsol.category == "allied_parties"
+    assert [g.primary.url for g in allied.groups] == ["https://example.com/jp/labor-party"]
+    assert labor_party_misplaced.category == "allied_parties"
+    assert sonsol.category == "other"
     assert unrelated.category == "other"
+    assert allied_misplaced_joguk.category == "other"
 
 
 def test_대표기사_본문보완_실패시_묶음내_정상본문_기사로_대표를_자동_교체한다():
@@ -3219,3 +3246,82 @@ def test_정의당_경남도당_같은_성명_다매체_보도는_1건_묶음으
     assert len(by_num[7].groups) == 1
     assert {a.url for a in by_num[7].groups[0].all_articles} == {knnews_jp.url, idomin_jp.url}
     assert len(by_num[7].groups[0].related) == 1
+
+
+def test_연대정당_노동당_녹색당_성명은_노동_지역정치_시군_섹션으로_흡수되지_않고_보호된다():
+    """섹션 간 중복 병합에서 노동당·녹색당(섹션 9) 공식 성명·논평은 노동·지역정치 등 타 섹션 묶음에 흡수되지 않고 독립 유지된다."""
+    # 6번(경남 지역 정치·선거) 일반 보도 5점
+    reg_bnk = Article(
+        title="경남도의회, BNK 경남은행·부산은행 강제 합병 반대 결의안 채택",
+        url="https://www.knnews.co.kr/news/allied-prot-100",
+        source="경남신문",
+        summary="경남도의회가 BNK금융지주의 경남은행 합병 움직임에 반대하는 결의안을 채택했다. " * 4,
+        category="regional_politics",
+        importance=5,
+        scope="gyeongnam",
+    )
+    # 1번(노동) 일반 보도 5점 (기존 비정당 섹션 간 1↔6 병합은 그대로 유지돼야 함)
+    labor_bnk = Article(
+        title="경남은행 노조, BNK 경남·부산은행 합병 반대 총력 대응",
+        url="https://www.idomin.com/news/allied-prot-101",
+        source="경남도민일보",
+        summary="경남은행 노조가 BNK금융지주의 경남은행 합병 시도에 맞서 총력 대응을 선언했다. " * 4,
+        category="labor",
+        importance=5,
+        scope="gyeongnam",
+    )
+    # 9번(노동당·녹색당 동향) 공식 성명 2건 (4점) → 1번·6번에 흡수되지 않고 9번 안에서 같은 성명 2건이 1묶음으로 유지돼야 함
+    labor_party_1 = Article(
+        title='노동당 경남도당 "BNK, 경남은행 강제 합병 시도 즉각 중단하라"',
+        url="https://www.idomin.com/news/allied-prot-102",
+        source="경남도민일보",
+        summary="노동당 경남도당은 성명을 내고 BNK금융지주의 경남은행 강제 합병 시도를 즉각 중단하라고 촉구했다. " * 3,
+        category="allied_parties",
+        importance=4,
+        scope="gyeongnam",
+    )
+    labor_party_2 = Article(
+        title="노동당 경남도당 “지역금융 훼손하는 경남은행 합병 추진 철회하라” - 경남일보",
+        url="https://www.gnnews.co.kr/news/allied-prot-103",
+        source="구글알리미",
+        summary="노동당 경남도당이 BNK의 경남은행 통합 추진 철회를 촉구하는 논평을 발표했다. " * 2,
+        category="allied_parties",
+        importance=4,
+        scope="gyeongnam",
+    )
+    # 2번(기후)에 배치된 녹색당 공식 논평(4점)도 6번(지역정치) 일반 보도(5점)에 흡수되지 않도록 보호
+    reg_coal = Article(
+        title="하동군, 석탄화력발전소 폐쇄 대응 정부 지원 촉구",
+        url="https://www.knnews.co.kr/news/allied-prot-200",
+        source="경남신문",
+        summary="하동군이 하동 석탄화력발전소 폐쇄에 따른 지역경제 지원 대책을 정부에 촉구했다. " * 4,
+        category="regional_politics",
+        importance=5,
+        scope="gyeongnam",
+    )
+    green_coal = Article(
+        title='녹색당, "하동 석탄화력발전소 폐쇄, 정의로운 전환 대책 마련하라" 논평',
+        url="https://www.idomin.com/news/allied-prot-201",
+        source="경남도민일보",
+        summary="녹색당이 하동 석탄화력발전소 폐쇄에 따른 노동자·지역사회 정의로운 전환 대책을 촉구하는 논평을 냈다. " * 4,
+        category="climate",
+        importance=4,
+        scope="gyeongnam",
+    )
+
+    sections = build_sections(
+        [reg_bnk, labor_bnk, labor_party_1, labor_party_2, reg_coal, green_coal],
+        active_sections=PHASE1_ACTIVE,
+        min_importance=4,
+        max_items=None,
+    )
+
+    by_num = {s.number: s for s in sections}
+    # 1. 일반 보도(1번·6번 BNK)는 1번으로 정상 교차 병합, 노동당 성명 2건은 9번에 독립 1묶음으로 보호
+    assert {1, 2, 6, 9}.issubset(by_num.keys())
+    assert {a.url for a in by_num[1].articles} == {reg_bnk.url, labor_bnk.url}
+    assert len(by_num[9].groups) == 1
+    assert {a.url for a in by_num[9].articles} == {labor_party_1.url, labor_party_2.url}
+    # 2. 녹색당 논평(2번)도 하동 지역정치 보도(6번)에 흡수되지 않고 2번에 독립 유지
+    assert {a.url for a in by_num[2].articles} == {green_coal.url}
+    assert {a.url for a in by_num[6].articles} == {reg_coal.url}

@@ -12,12 +12,16 @@ import anthropic
 import httpx
 
 from src.classify import (
+    ALLIED_PARTY_KEYWORDS,
     LOW_CONTENT_GUARD,
+    NON_ALLIED_PARTY_KEYWORDS,
     PROMPT_PATH,
     build_classify_request,
     classify_article,
     normalize_source_for_classify,
+    resolve_allied_party_category,
     resolve_justice_party_category,
+    validate_allied_party_category,
     validate_justice_party_category,
 )
 from src.collect import Article
@@ -179,7 +183,7 @@ def test_분류_프롬프트에_정의당_연대정당_시도당_지역위_공�
     assert "대구시 노동감독과 신설" in prompt
     assert "경비노동자 휴게실 전수조사" in prompt
     assert "지방선거 비례대표 후보 미출마" in prompt
-    assert "노동당·녹색당·진보당(allied_parties)" in prompt
+    assert "노동당·녹색당(allied_parties)" in prompt
     assert "단순 행사 참석·안내" in prompt
     assert "단순 홍보성 보도자료" in prompt
     assert "3점 이하" in prompt
@@ -326,9 +330,9 @@ def test_구글알리미_출처는_키워드_꼬리표를_떼고_AI에_전달하
     assert alert_article.source == "구글알리미-정의당"
 
 
-def test_정의당_분류_사후검증이_진보당_노동당_녹색당은_연대정당으로_무관본문은_other로_교정한다():
-    """justice_party 분류 시 본문에 정의당이 없고 진보당·노동당·녹색당이면 allied_parties, 무관 충분 본문이면 other로 교정."""
-    # 1. 12/10 실사례: 손솔 진보당 의원 기사가 justice_party로 분류돼도 allied_parties로 교정
+def test_정의당_분류_사후검증이_노동당_녹색당만_연대정당으로_진보당_및_무관본문은_other로_교정한다():
+    """justice_party 분류 시 본문에 정의당이 없고 노동당·녹색당이면 allied_parties, 진보당 등 타 정당·무관 본문이면 other로 교정."""
+    # 1. 진보당·조국혁신당·기본소득당·사회민주당 기사는 justice_party 오분류 시 allied_parties가 아닌 other로 교정
     client = _make_client(
         text='{"category":"justice_party","importance":4,"scope":"national","response_needed":"none"}'
     )
@@ -339,9 +343,9 @@ def test_정의당_분류_사후검증이_진보당_노동당_녹색당은_연�
         summary="손솔 진보당 의원은 8일 국회 법제사법위원회 긴급현안질의에서 법관 내부 표결 수치를 공개했다. " * 2,
     )
     res_sonsol = classify_article(sonsol, client, _TEMPLATE)
-    assert res_sonsol["category"] == "allied_parties"
+    assert res_sonsol["category"] == "other"
 
-    # 2. 노동당·녹색당 기사도 allied_parties로 교정
+    # 2. 노동당·녹색당 기사만 allied_parties로 교정
     labor_party = Article(
         title="기후위기 대응 공동행동 제안",
         url="http://example.com/lp",
@@ -390,6 +394,76 @@ def test_정의당_분류_사후검증이_진보당_노동당_녹색당은_연�
     assert real_jp.category == "justice_party"
 
 
+def test_연대정당_분류_사후검증이_노동당_녹색당만_유지하고_민주당블럭_정당은_other로_교정한다():
+    """allied_parties는 오직 노동당·녹색당만 유지하고 진보당·조국혁신당·기본소득당·사회민주당은 other로 교정한다."""
+    assert ALLIED_PARTY_KEYWORDS == ("노동당", "녹색당")
+    assert set(NON_ALLIED_PARTY_KEYWORDS) == {"진보당", "조국혁신당", "기본소득당", "사회민주당"}
+
+    client = _make_client(
+        text='{"category":"allied_parties","importance":4,"scope":"national","response_needed":"none"}'
+    )
+
+    # 1. 노동당·녹색당 기사는 allied_parties 유지
+    for party_name in ("노동당", "녹색당"):
+        art = Article(
+            title=f"{party_name}, 노동·기후 정의 실현 촉구 공식 성명",
+            url=f"http://example.com/{party_name}",
+            source="경남도민일보",
+            summary=f"{party_name}이 공식 성명을 발표했다.",
+        )
+        res = classify_article(art, client, _TEMPLATE)
+        assert res["category"] == "allied_parties"
+
+    # 2. 진보당·조국혁신당·기본소득당·사회민주당이 allied_parties로 오분류되면 짧은 요약이어도 즉시 other로 교정
+    for other_party in ("진보당", "조국혁신당", "기본소득당", "사회민주당"):
+        art = Article(
+            title=f"{other_party}, 국회 원내 현안 논평 발표",
+            url=f"http://example.com/{other_party}",
+            source="오마이뉴스",
+            summary="",
+        )
+        res = classify_article(art, client, _TEMPLATE)
+        assert res["category"] == "other", f"{other_party}는 allied_parties에서 제외돼야 함"
+
+    # 3. 정당명 미언급 + 본문 미확보는 Step 5-b 전까지 임시 유지, 본문 보완 후 무관 확인 시 other로 교정
+    short_pending = Article(
+        title="기후정의 공동행동 기자회견",
+        url="http://example.com/allied-pending",
+        source="구글알리미",
+        summary="",
+        category="allied_parties",
+    )
+    assert resolve_allied_party_category(short_pending) == "allied_parties"
+    short_pending.summary = "시민사회단체와 민주당 소속 의원들이 기자회견을 열었다."
+    short_pending.body_fetched = True
+    assert validate_allied_party_category(short_pending) is True
+    assert short_pending.category == "other"
+
+
+def test_분류_프롬프트에_연대정당_정의변경과_정의당_중앙당_공식성명_4점이상_기준이_명시된다():
+    """연대정당(노동당·녹색당만) 정의, 민주당 블럭 제외 규칙, 정의당 중앙당 정치·외교·노동 공식 성명 4점 이상 기준을 검증한다."""
+    prompt = PROMPT_PATH.read_text(encoding="utf-8")
+
+    # 1. 연대정당은 오직 노동당·녹색당만 해당, 진보당·조국혁신당·기본소득당·사회민주당은 민주당 블럭/일반 정당으로 제외
+    assert "오직 노동당·녹색당" in prompt
+    assert "진보당·조국혁신당·기본소득당·사회민주당" in prompt
+    assert "민주당 블럭" in prompt
+    assert "절대 allied_parties에 넣지 말고" in prompt
+    assert "노동당·녹색당·진보당" not in prompt
+
+    # 2. 정의당 중앙당 주요 정치·외교·노동 공식 성명·논평 4점 이상 기준 + 단순 홍보·의전 3점 이하 중립성 유지
+    assert "정의당 중앙당" in prompt
+    assert "주요 정치·외교·노동 공식 성명·논평" in prompt
+    assert "4점 이상으로 분류한다" in prompt
+    assert "단순 홍보·의전" in prompt
+    assert "3점 이하 유지" in prompt
+
+    # 고정 system 프롬프트 규칙(캐싱): 자리표시자 미포함 확인
+    assert "{title}" not in prompt
+    assert "{summary}" not in prompt
+    assert "{source}" not in prompt
+
+
 def test_분류_프롬프트에_경남_핵심산업_지역경제_민생_분류_기준이_있다():
     """12/15 개선: 케이조선 매각 난항·경남 가구 부채 등 지역 핵심 산업·민생 사안의 other 누락 방지 기준을 확인한다."""
     prompt = PROMPT_PATH.read_text(encoding="utf-8")
@@ -420,7 +494,7 @@ def test_분류_프롬프트에_의원_시민사회_공동대응_other_방지_�
     assert "allied_parties" in prompt
     # PR #29 정의당·연대정당 시·도당·지역위 4점 기준도 충돌 없이 유지된다
     assert "시·도당 및 지역위원회의 공식 정책 논평" in prompt
-    assert "노동당·녹색당·진보당(allied_parties)" in prompt
+    assert "노동당·녹색당(allied_parties)" in prompt
 
     messages = build_classify_request(
         Article(
