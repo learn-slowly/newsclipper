@@ -11,7 +11,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from functools import lru_cache
 import re
@@ -28,6 +28,7 @@ from src.collect import (
     DEFAULT_MAX_ORIGIN_AGE_DAYS,
     Article,
     _is_google_redirect_url,
+    extract_video_title_date,
     find_other_region_exclude_reason,
     is_google_news_article_url,
     is_stale_origin_article,
@@ -97,6 +98,10 @@ RICH_CONTENT_LENGTH = 200
 # 요약 직전 본문 보완이 최종 실패한 비신뢰 구글알리미·구글뉴스 기사에 요구하는 최소 본문 길이
 # (이 미만이면 코멘트 없는 반쪽 요약으로 발송하지 않고 묶음 내 정상 기사로 교체하거나 제외한다)
 UNTRUSTED_MIN_BODY_LENGTH = 100
+
+# 본문 없는 영상 링크(유튜브 등)의 정기 브리핑 최대 허용 경과 시간 (기본 24시간)
+DEFAULT_NO_BODY_VIDEO_MAX_AGE_HOURS = 24
+_KST = timezone(timedelta(hours=9))
 
 # 대응 필요도 정렬 가중치 (같은 중요도 내 우선순위: high=2 > medium=1 > none=0)
 RESPONSE_NEEDED_PRIORITY: dict[str, int] = {
@@ -1062,17 +1067,87 @@ def is_other_region_untrusted_gyeongnam_article(
     )
 
 
+def is_stale_no_body_video_article(
+    article: Article,
+    *,
+    max_age_hours: int = DEFAULT_NO_BODY_VIDEO_MAX_AGE_HOURS,
+    now: datetime | None = None,
+) -> bool:
+    """하루(기본 24시간) 이상 지난 본문 없는 영상 링크인지 판정한다.
+
+    - KBS경남처럼 80자 이상 방송 원고가 정상 추출된 영상(_is_no_body_video_article=False)이나
+      일반 글 기사는 제외하지 않는다.
+    - 제목의 방송 날짜(예: '2026.12.25 (금) | ...') 또는 수집 시 보존된 origin_published_at이
+      기준 시각(KST) 대비 하루(max_age_hours) 넘게 지났으면 True를 반환한다.
+      (시각 정보가 없는 날짜 표기는 어제 저녁 뉴스가 다음 날 아침 브리핑에서 오차단되지 않도록
+      해당 날짜 끝(다음 날 00:00 KST)을 기준으로 경과 시간을 계산한다.)
+    - published_at이 기준 시각 대비 max_age_hours 이상 지났으면 True를 반환한다.
+      (feedparser가 만드는 타임존 없는 UTC published_at은 aware 기준 시각을 UTC로 맞춰 비교한다.)
+    """
+    if max_age_hours <= 0:
+        return False
+    if not _is_no_body_video_article(article):
+        return False
+
+    max_delta = timedelta(hours=max_age_hours)
+    if now is None:
+        ref_kst_naive = datetime.now(_KST).replace(tzinfo=None)
+        ref_utc_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+        ref_aware: datetime | None = datetime.now(_KST)
+    elif now.tzinfo is not None:
+        ref_kst_naive = now.astimezone(_KST).replace(tzinfo=None)
+        ref_utc_naive = now.astimezone(timezone.utc).replace(tzinfo=None)
+        ref_aware = now
+    else:
+        ref_kst_naive = now
+        ref_utc_naive = now
+        ref_aware = None
+
+    # 1. 제목 날짜 또는 수집 시 보존된 방송 날짜(origin_published_at) 확인
+    title_date = extract_video_title_date(article.title or "")
+    origin_dt = getattr(article, "origin_published_at", None)
+    for dt in (title_date, origin_dt):
+        if dt is None:
+            continue
+        dt_naive = dt.astimezone(_KST).replace(tzinfo=None) if dt.tzinfo is not None else dt
+        if dt_naive.hour == 0 and dt_naive.minute == 0 and dt_naive.second == 0:
+            # 시각 없는 달력 날짜는 해당 날짜 말(다음 날 00:00) 이후 max_age_hours 경과 시 만료
+            end_of_day = dt_naive + timedelta(days=1)
+            if ref_kst_naive - end_of_day >= max_delta:
+                return True
+        elif ref_kst_naive - dt_naive >= max_delta:
+            return True
+
+    # 2. RSS/유튜브 published_at 경과 시간 확인
+    pub_dt = getattr(article, "published_at", None)
+    if pub_dt is not None:
+        if pub_dt.tzinfo is not None and ref_aware is not None:
+            if ref_aware - pub_dt >= max_delta:
+                return True
+        elif pub_dt.tzinfo is not None:
+            pub_kst_naive = pub_dt.astimezone(_KST).replace(tzinfo=None)
+            if ref_kst_naive - pub_kst_naive >= max_delta:
+                return True
+        else:
+            if ref_utc_naive - pub_dt >= max_delta:
+                return True
+
+    return False
+
+
 def filter_unusable_groups(
     sections: list[Section],
     *,
     trusted_sources: set[str] | None = None,
     max_origin_age_days: int = DEFAULT_MAX_ORIGIN_AGE_DAYS,
+    no_body_video_max_age_hours: int = DEFAULT_NO_BODY_VIDEO_MAX_AGE_HOURS,
     now: datetime | None = None,
     opinion_config: dict | None = None,
     exclude_rules: dict | None = None,
 ) -> tuple[list[Section], list[Article]]:
     """Step 5-b 직후 발송 불가 묶음(본문 보완 실패 100자 미만 비신뢰 구글 기사·오래된 과거 원문 기사·
-    원문 확인 결과 타 시도 또는 울산·부산 단독 정치·시정으로 판별된 비신뢰 경남 알리미 기사)을 정리한다.
+    하루 넘은 본문 없는 영상 링크·원문 확인 결과 타 시도 또는 울산·부산 단독 정치·시정으로 판별된
+    비신뢰 경남 알리미 기사)을 정리한다.
 
     1. 대표 기사가 발송 불가 조건에 해당하면, 같은 묶음(group.related)에 정상 대체 기사가 있을 때
        일반 취재 보도를 우선해 대표 기사를 교체한다.
@@ -1093,6 +1168,12 @@ def filter_unusable_groups(
             max_age_days=max_origin_age_days,
             now=now,
             trusted_sources=trusted_sources,
+        ):
+            return True
+        if is_stale_no_body_video_article(
+            art,
+            max_age_hours=no_body_video_max_age_hours,
+            now=now,
         ):
             return True
         if is_unreadable_untrusted_google_article(art, trusted_sources=trusted_sources):

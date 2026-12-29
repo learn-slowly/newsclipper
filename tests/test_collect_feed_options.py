@@ -351,3 +351,30 @@ def test_collect_from_feed_warns_on_bozo_with_zero_entries():
 
     assert articles_empty == []
     assert warnings_empty == []
+
+
+def test_video_feed_preserves_stripped_trailing_broadcast_date_in_origin_published_at():
+    """MBC경남·KBS경남 유튜브 피드에서 title_remove_pattern이 꼬리 날짜를 지워도 origin_published_at에 보존한다."""
+    with open(FEEDS_PATH, encoding="utf-8") as f:
+        config = yaml.safe_load(f)
+    mbc_feed = next(
+        feed
+        for group in config.values() if isinstance(group, list)
+        for feed in group
+        if feed.get("name") == "MBC경남"
+    )
+    iso_now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    atom_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>MBC경남</title>
+  <entry>
+    <title>박완수 지사 기자회견 (2026.12.25/뉴스데스크/MBC경남)</title>
+    <link rel="alternate" href="https://www.youtube.com/watch?v=mbcDateTest1"/>
+    <published>{iso_now}</published>
+  </entry>
+</feed>""".encode("utf-8")
+
+    articles = _collect(mbc_feed, atom_xml)
+    assert len(articles) == 1
+    assert articles[0].title == "박완수 지사 기자회견"
+    assert articles[0].origin_published_at == datetime(2026, 12, 25)

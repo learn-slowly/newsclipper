@@ -46,6 +46,7 @@ from src.dedupe import (
     filter_seen,
     is_duplicate_of_sent_title,
     is_forward_stage_progression,
+    is_single_incident_article,
 )
 from src.section_builder import (
     DEFAULT_MAX_ITEMS,
@@ -53,6 +54,7 @@ from src.section_builder import (
     DEFAULT_MAX_PER_SECTION,
     DEFAULT_MIN_IMPORTANCE,
     DEFAULT_MIN_PER_SECTION,
+    DEFAULT_NO_BODY_VIDEO_MAX_AGE_HOURS,
     DEFAULT_SIGUN_MAX_PER_REGION,
     DEFAULT_SIGUN_MAX_TOTAL,
     DEFAULT_SIGUN_MIN_PER_REGION,
@@ -60,10 +62,15 @@ from src.section_builder import (
     _is_same_issue,
     build_sections,
     filter_unusable_groups,
+    is_stale_no_body_video_article,
     replace_failed_primary_articles,
     revalidate_justice_party_sections,
 )
-from src.storage import DEFAULT_RECENT_SENT_HOURS, Storage
+from src.storage import (
+    DEFAULT_INCIDENT_DEDUPE_DAYS,
+    DEFAULT_RECENT_SENT_HOURS,
+    Storage,
+)
 from src.summarize import summarize_articles
 from src.telegram_push import (
     format_briefing,
@@ -263,21 +270,31 @@ def is_alert_quiet_hour(now_kst: datetime, quiet_hours: dict | None) -> bool:
     return start <= hour < end
 
 
-def _is_same_alert_topic(article: Article, sent_title: str) -> bool:
+def _is_same_alert_topic(
+    article: Article,
+    sent_title: str,
+    sent_ai_summary: str = "",
+) -> bool:
     """속보 후보 기사가 이미 발송된 속보·정기 브리핑(또는 같은 회차 대표 속보)과 같은 사건·주제인지 판정한다.
 
     - 이미 발송된 기사가 예비 단계(발의·예고·청구 등)이고 새 속보가 결과 확정 단계
       (통과·가결·직무정지·인용·기각·타결·유보·구속 등)로 전환된 경우는 중복 차단하지 않는다.
-    - 이미 발송된 기사가 중대재해·사고 진행/구조 단계(고립·실종·매몰·구조)이고 새 속보가
-      사망 확인·행정조치(사망·숨져·추락사·시신·특별감독·작업중지)로 전환된 경우도 중복 차단하지 않는다.
+    - 이미 발송된 기사가 중대재해·사고 진행/구조 단계(고립·실종·매몰·구조)에서 사망 확인·행정조치로
+      전환되거나, 단발 사고 기발송 후 압수수색·특별감독·구속영장·기소 등 중대한 새 국면으로 전환된
+      경우도 중복 차단하지 않는다.
     """
     if _is_preliminary_to_confirmed_transition(article.title, sent_title):
         return False
     if is_forward_stage_progression(article.title, sent_title):
         return False
-    if is_duplicate_of_sent_title(article.title, sent_title):
+    if is_duplicate_of_sent_title(
+        article.title,
+        sent_title,
+        summary=article.summary or "",
+        sent_ai_summary=sent_ai_summary,
+    ):
         return True
-    sent_stub = Article(title=sent_title, url="", source="")
+    sent_stub = Article(title=sent_title, url="", source="", summary=sent_ai_summary)
     return _is_same_issue(article, sent_stub)
 
 
@@ -285,14 +302,16 @@ def filter_duplicate_urgent_articles(
     urgent_articles: list[Article],
     recent_alert_titles: list[str],
     recent_briefing_titles: list[str] | None = None,
+    recent_incident_articles: list[tuple[str, str]] | None = None,
 ) -> tuple[list[Article], list[Article]]:
-    """속보 후보 중 최근 48시간 이미 발송된 속보·정기 브리핑 주제 및 같은 회차 내 중복 사건을 걸러낸다.
+    """속보 후보 중 최근 48시간(단발 사고는 5~7일) 이미 발송된 속보·정기 브리핑 주제 및 같은 회차 내 중복 사건을 걸러낸다.
 
     - 같은 회차 안에 같은 사건 후보가 여러 건 잡히면 중요도 → 결과 확정 단계(통과·가결·직무정지 등) →
       요약 길이 순으로 대표 1건을 우선 채택한다.
     - 이미 발송된 기사가 예비 단계이고 새 속보가 결과 확정 단계로 전환된 경우,
-      또는 중대재해·사고 진행/구조 단계에서 사망 확인·행정조치 단계로 전환된 경우 발송을 허용하며,
-      확정 단계가 이미 발송된 뒤의 예비·중복 확정 보도는 기존처럼 중복 차단한다.
+      중대재해·사고 진행/구조 단계에서 사망 확인·행정조치 단계로 전환된 경우,
+      또는 단발 사고 기발송 후 압수수색·특별감독·구속영장·기소 등 중대한 새 국면으로 전환된 경우
+      발송을 허용하며, 단순 사고 경위 재보도·지연 보도는 중복 차단한다.
 
     Returns:
         (발송할 속보 목록, 중복으로 제외된 속보 목록)
@@ -316,9 +335,20 @@ def filter_duplicate_urgent_articles(
     seen_titles: list[str] = list(recent_alert_titles)
     if recent_briefing_titles:
         seen_titles.extend(recent_briefing_titles)
+    incident_entries: list[tuple[str, str]] = list(recent_incident_articles or [])
 
     for article in ordered:
-        if any(_is_same_alert_topic(article, prev_title) for prev_title in seen_titles):
+        is_dup = any(_is_same_alert_topic(article, prev_title) for prev_title in seen_titles)
+        if (
+            not is_dup
+            and incident_entries
+            and is_single_incident_article(article.title, article.summary or "")
+        ):
+            is_dup = any(
+                _is_same_alert_topic(article, prev_title, prev_summary)
+                for prev_title, prev_summary in incident_entries
+            )
+        if is_dup:
             skipped_duplicates.append(article)
             logger.info(f"중복 속보 제외: {article.title[:50]}")
             continue
@@ -571,10 +601,26 @@ async def run_pipeline():
 
             # 3. 제목 유사도 중복 제거
             logger.info("🔗 Step 3: 유사 제목 중복 제��")
+            settings = load_keywords()
+            incident_dedupe_days = int(
+                settings.get("incident_dedupe_days", DEFAULT_INCIDENT_DEDUPE_DAYS)
+            )
+            no_body_video_max_age_hours = int(
+                settings.get(
+                    "no_body_video_max_age_hours",
+                    DEFAULT_NO_BODY_VIDEO_MAX_AGE_HOURS,
+                )
+            )
             recent_sent_articles = storage.get_recent_sent_articles()
+            recent_incident_articles = (
+                storage.get_recent_sent_incident_articles(days=incident_dedupe_days)
+                if incident_dedupe_days > 0
+                else []
+            )
             articles = deduplicate_similar(
                 articles,
                 recent_articles=recent_sent_articles,
+                recent_incident_articles=recent_incident_articles,
                 trusted_sources=trusted_sources,
             )
 
@@ -603,27 +649,43 @@ async def run_pipeline():
                     skip_jina=jina_stats.circuit_opened,
                 )
             )
-            # 원문 HTML에서 오래된 과거 작성일이 확인된 비신뢰 수집처 옛날 기사는 AI 분류 전에 제외한다
+            # 원문 HTML에서 오래된 과거 작성일이 확인된 비신뢰 수집처 옛날 기사와
+            # 하루(기본 24시간) 넘은 본문 없는 영상 링크는 AI 분류 전에 제외한다
             now_kst = get_now_kst()
             exclude_cfg = load_collect_exclude_rules()
             max_origin_age_days = int(
                 exclude_cfg.get("max_origin_age_days", DEFAULT_MAX_ORIGIN_AGE_DAYS)
             )
-            fresh_articles = [
-                a for a in articles
-                if not is_stale_origin_article(
-                    a,
+            fresh_articles: list[Article] = []
+            stale_origin_dropped = 0
+            stale_video_dropped = 0
+            for article in articles:
+                if is_stale_origin_article(
+                    article,
                     max_age_days=max_origin_age_days,
                     now=now_kst,
                     trusted_sources=trusted_sources,
+                ):
+                    stale_origin_dropped += 1
+                    continue
+                if is_stale_no_body_video_article(
+                    article,
+                    max_age_hours=no_body_video_max_age_hours,
+                    now=now_kst,
+                ):
+                    stale_video_dropped += 1
+                    continue
+                fresh_articles.append(article)
+            if stale_origin_dropped > 0:
+                logger.info(f"🕰️ 과거 작성 원문 기사 {stale_origin_dropped}건 제외")
+            if stale_video_dropped > 0:
+                logger.info(
+                    f"🎬 {no_body_video_max_age_hours}시간 초과 본문 없는 영상 {stale_video_dropped}건 제외"
                 )
-            ]
-            stale_dropped = len(articles) - len(fresh_articles)
-            if stale_dropped > 0:
-                logger.info(f"🕰️ 과거 작성 원문 기사 {stale_dropped}건 제외")
+            if stale_origin_dropped > 0 or stale_video_dropped > 0:
                 articles = fresh_articles
                 if not articles:
-                    logger.info("과거 기사 제외 후 남은 기사가 없습니다")
+                    logger.info("과거 기사·노후 영상 제외 후 남은 기사가 없습니다")
                     return
         finally:
             await notify_jina_failures(jina_stats, bot_token, admin_id)
@@ -676,7 +738,6 @@ async def run_pipeline():
         # 5. 섹션 구성 — 같은 사건 묶기 + 분량 제한
         # 요약보다 먼저 한다. 발송할 묶음의 대표 기사만 요약하면 되므로 비용이 크게 준다.
         logger.info("📋 Step 5: 섹션 구성 (같은 사건 묶기 + 분량 제한)")
-        settings = load_keywords()
         min_importance = settings.get("min_importance", DEFAULT_MIN_IMPORTANCE)
         max_items = settings.get("max_items", DEFAULT_MAX_ITEMS)
         min_per_section = settings.get("min_per_section", DEFAULT_MIN_PER_SECTION)
@@ -752,6 +813,7 @@ async def run_pipeline():
                 sections,
                 trusted_sources=trusted_sources,
                 max_origin_age_days=max_origin_age_days,
+                no_body_video_max_age_hours=no_body_video_max_age_hours,
                 now=now_kst,
                 opinion_config=opinion_config,
             )
@@ -770,6 +832,7 @@ async def run_pipeline():
                     sections,
                     trusted_sources=trusted_sources,
                     max_origin_age_days=max_origin_age_days,
+                    no_body_video_max_age_hours=no_body_video_max_age_hours,
                     now=now_kst,
                     opinion_config=opinion_config,
                 )
@@ -992,6 +1055,9 @@ async def run_alert_pipeline():
         urgent_soft_exclude_title_keywords = settings.get("urgent_soft_exclude_title_keywords", [])
         urgent_confirmed_event_keywords = settings.get("urgent_confirmed_event_keywords", [])
         alert_dedupe_hours = int(settings.get("alert_dedupe_hours", DEFAULT_RECENT_SENT_HOURS))
+        incident_dedupe_days = int(
+            settings.get("incident_dedupe_days", DEFAULT_INCIDENT_DEDUPE_DAYS)
+        )
 
         keyword_candidates: list[Article] = []
         non_candidates: list[Article] = []
@@ -1119,22 +1185,33 @@ async def run_alert_pipeline():
             logger.info("속보 대상 기사가 없습니다")
             return
 
-        # 최근 48시간 이미 발송된 속보·정기 브리핑 주제 및 같은 회차 내 중복 사건 차단 (대표 1건만 발송)
+        # 최근 48시간(단발 사고는 최근 N일) 이미 발송된 속보·정기 브리핑 주제 및 같은 회차 내 중복 사건 차단 (대표 1건만 발송)
         recent_alert_titles = storage.get_recent_sent_alert_titles(hours=alert_dedupe_hours)
         recent_briefing_titles = storage.get_recent_sent_titles(hours=alert_dedupe_hours)
+        recent_incident_articles = (
+            storage.get_recent_sent_incident_articles(days=incident_dedupe_days)
+            if incident_dedupe_days > 0
+            else []
+        )
         urgent_articles, duplicate_urgent = filter_duplicate_urgent_articles(
             urgent_candidates,
             recent_alert_titles,
             recent_briefing_titles=recent_briefing_titles,
+            recent_incident_articles=recent_incident_articles,
         )
         for dup in duplicate_urgent:
             storage.mark_alert_processed(
                 dup.url_hash, dup.url, dup.title, dup.importance, sent_alert=False
             )
         if duplicate_urgent:
+            incident_note = (
+                f"·단발 사고 {incident_dedupe_days}일"
+                if incident_dedupe_days > 0
+                else ""
+            )
             logger.info(
                 f"🔁 중복 속보 {len(duplicate_urgent)}건 발송 제외 "
-                f"(최근 {alert_dedupe_hours}시간 속보·브리핑 발송·동일 회차 중복, alert_seen 미발송 기록)"
+                f"(최근 {alert_dedupe_hours}시간{incident_note} 속보·브리핑 발송·동일 회차 중복, alert_seen 미발송 기록)"
             )
         if not urgent_articles:
             logger.info("중복 속보 제외 후 발송할 속보 기사가 없습니다")

@@ -296,3 +296,90 @@ def test_get_recent_sent_alert_titles_only_returns_sent_within_hours():
 
         titles = storage.get_recent_sent_alert_titles(hours=48)
         assert titles == ["최근 발송 속보"]
+
+
+def test_get_recent_sent_incident_articles_merges_briefing_and_alerts_within_days():
+    """최근 N일 이내 발송된 정기 브리핑(ai_summary 있음)과 속보(sent_alert=1)를 합쳐 반환한다."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = Path(tmpdir) / "test_recent_incidents.db"
+        storage = Storage(db_path)
+
+        now = datetime.now()
+        within_3d = (now - timedelta(days=3)).isoformat()
+        within_5d = (now - timedelta(days=5)).isoformat()
+        older_9d = (now - timedelta(days=9)).isoformat()
+        day_3 = (now - timedelta(days=3)).strftime("%Y-%m-%d")
+        day_9 = (now - timedelta(days=9)).strftime("%Y-%m-%d")
+
+        conn = sqlite3.connect(db_path)
+        # 3일 전 정기 브리핑 발송 기사 (ai_summary 있음)
+        conn.execute(
+            """INSERT INTO articles
+               (url_hash, url, title, source, ai_summary, briefing_date, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                "b1",
+                "https://example.com/b1",
+                "성탄절 거제조선소 덮친 비극…한화오션서 40대 노동자 추락사",
+                "거제신문",
+                "한화오션 거제사업장에서 40대 노동자가 추락해 숨졌다.",
+                day_3,
+                within_3d,
+            ),
+        )
+        # 3일 전 정기 브리핑 미발송 기사 (ai_summary 비어 있음 → 제외)
+        conn.execute(
+            """INSERT INTO articles
+               (url_hash, url, title, source, ai_summary, briefing_date, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            ("b2", "https://example.com/b2", "미발송 사고 기사", "경남도민일보", "", day_3, within_3d),
+        )
+        # 9일 전 정기 브리핑 발송 기사 (7일 초과 → 제외)
+        conn.execute(
+            """INSERT INTO articles
+               (url_hash, url, title, source, ai_summary, briefing_date, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            ("b3", "https://example.com/b3", "9일 전 발송 사고 기사", "경남도민일보", "오래된 요약", day_9, older_9d),
+        )
+        # 5일 전 속보 발송 기사 (sent_alert=1 → 포함)
+        conn.execute(
+            """INSERT INTO alert_seen (url_hash, url, title, importance, sent_alert, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            ("a1", "https://example.com/a1", "거제 조선소서 40대 노동자 추락해 숨져", 5, 1, within_5d),
+        )
+        # 정기 브리핑과 같은 제목이 속보에도 있으면 AI 요약이 있는 브리핑 항목 1건만 유지
+        conn.execute(
+            """INSERT INTO alert_seen (url_hash, url, title, importance, sent_alert, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                "a_dup",
+                "https://example.com/a_dup",
+                "성탄절 거제조선소 덮친 비극…한화오션서 40대 노동자 추락사",
+                5,
+                1,
+                within_3d,
+            ),
+        )
+        # 미발송 속보(sent_alert=0) 및 9일 전 속보 → 제외
+        conn.execute(
+            """INSERT INTO alert_seen (url_hash, url, title, importance, sent_alert, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            ("a2", "https://example.com/a2", "미발송 속보", 4, 0, within_3d),
+        )
+        conn.execute(
+            """INSERT INTO alert_seen (url_hash, url, title, importance, sent_alert, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            ("a3", "https://example.com/a3", "9일 전 발송 속보", 5, 1, older_9d),
+        )
+        conn.commit()
+        conn.close()
+
+        items = storage.get_recent_sent_incident_articles(days=7)
+        assert items == [
+            (
+                "성탄절 거제조선소 덮친 비극…한화오션서 40대 노동자 추락사",
+                "한화오션 거제사업장에서 40대 노동자가 추락해 숨졌다.",
+            ),
+            ("거제 조선소서 40대 노동자 추락해 숨져", ""),
+        ]
+        assert storage.get_recent_sent_incident_articles(days=0) == []
