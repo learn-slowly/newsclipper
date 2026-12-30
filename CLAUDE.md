@@ -79,7 +79,7 @@ clipboard055/
 │   ├── collect.py         # RSS 수집·비신뢰 필터·구글뉴스 주소 해석
 │   ├── scrape.py          # 웹 스크래핑·본문 보완(직접 읽기 + Jina 보조)
 │   ├── body_fetch.py      # 기사 웹페이지 직접 읽기·HTML 본문 추출
-│   ├── dedupe.py          # 중복 제거 (DB 30일 + 최근 48시간 회차 간)
+│   ├── dedupe.py          # 중복 제거 (DB 30일 + 최근 48시간 회차 간 + 단발 사고 7일)
 │   ├── classify.py        # Haiku 1차 분류 (9 카테고리·중요도·스코프·대응필요도)
 │   ├── claude_api.py      # Claude 모델 이름·응답 해석 공용 도우미
 │   ├── summarize.py       # Sonnet 2차 요약·코멘트
